@@ -35,4 +35,4 @@ agy-bridge wait "$TASK_ID" --timeout 60 --json
 
 目前尚未发布可用的 CLI 和配套插件。首版不读取 Antigravity 数据库，也不调用未公开的 Language Server RPC。后台命令运行期间会话可能显示空闲，用户取消时也可能缺少通知。无法确认执行结果时，Bridge 应保留可供核对的任务信息，避免把进度或其他轮次的回复交给调用方。
 
-详见[需求文档](docs/requirements.md)、[系统设计](docs/design.md)、[首版实现计划](docs/implementation.md)、[联调记录与验证计划](docs/validation.md)和[文档索引](docs/README.md)。
+详见[需求文档](docs/requirements.md)、[系统设计](docs/design.md)、[首版实现计划](docs/implementation/README.md)、[联调记录与验证计划](docs/validation.md)和[文档索引](docs/README.md)。
