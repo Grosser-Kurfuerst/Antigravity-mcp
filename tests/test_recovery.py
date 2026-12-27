@@ -17,6 +17,7 @@ from helpers import (BIN, MockUpstream, isolated_env, make_env,
 import conversations
 import observation
 import sidecar
+import tasks
 from hook import Stop
 
 
@@ -249,6 +250,346 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn("result", status)
                         self.assertEqual(len(create_calls), 1)
                         self.assertIn("c8", app.manager.slots)
+
+    async def test_archived_target_freezes_only_original_task_without_global_stale(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", cfg())
+            write_transcript(home, "c1", simple_history("c1"))
+            archived = [False]
+            send_calls = []
+            create_calls = []
+
+            async def fake_get(cid):
+                if cid == "c1" and archived[0]:
+                    return conversations.parse_conversation("c1", {
+                        "conversation": {
+                            "id": "c1",
+                            "metadata": {"projectId": "p1", "environmentId": "w1"},
+                            "annotations": {"archived": True},
+                            "state": {"runState": "RUN_STATE_IDLE"},
+                        }
+                    })
+                return conversations.Conversation(cid, "p1", "w1", "RUN_STATE_IDLE", ())
+
+            async def fake_send(cid, prompt, *, model):
+                send_calls.append((cid, prompt))
+                return conversations.WriteReceipt("accepted", cid, None, True)
+
+            async def fake_create(project_id, prompt, *, environment_id, title, model):
+                create_calls.append(prompt)
+                cid = f"new{len(create_calls)}"
+                return conversations.WriteReceipt(
+                    "created", cid, None, True,
+                    conversations.Conversation(cid, project_id, environment_id,
+                                               "RUN_STATE_IDLE", ()))
+
+            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+                with isolated_env(home):
+                    app = sidecar.Sidecar(
+                        instance_id="a" * 32, get_conversation=fake_get,
+                        send_message=fake_send, create_conversation=fake_create)
+                    try:
+                        sent = await app.dispatch("send", {
+                            "conversation_id": "c1", "prompt": "归档前"}, req(1))
+                        self.assertEqual(sent["delivery"], "accepted")
+                        append_rows(home, "c1", [
+                            input_row(2, "归档前"), reply_row(3, "不应交付")])
+                        archived[0] = True
+                        app.manager.request_recheck(sent["task_id"])
+                        frozen = await self.wait_for(
+                            app, sent["task_id"],
+                            lambda d: (d["state"], d.get("reason")) ==
+                            ("uncertain", "target_unavailable"))
+                        self.assertFalse(frozen.get("stale", False))
+                        self.assertNotIn("result", frozen)
+                        self.assertNotIn("reply_step", frozen)
+                        self.assertNotIn("c1", app.manager.slots)
+                        self.assertEqual(app.manager.reserved_result_bytes(), 0)
+                        self.assertEqual(app.manager.active_task_count(), 0)
+
+                        # 原任务保持可查询且不交付；不自动改投。
+                        old = await app.dispatch("status", {
+                            "task_id": sent["task_id"]}, req(2))
+                        self.assertEqual((old["state"], old["reason"]),
+                                         ("uncertain", "target_unavailable"))
+                        self.assertNotIn("result", old)
+                        waited = await app.dispatch("wait", {
+                            "task_id": sent["task_id"], "timeout_seconds": 0}, req(3))
+                        self.assertEqual(waited["wait_outcome"], "uncertain")
+                        self.assertNotIn("result", waited)
+
+                        # 其他会话可正常新建，不再被全局 upstream_unavailable 阻断。
+                        for index in (4, 5):
+                            started = await app.dispatch("start", {
+                                "project_id": "p1", "environment_id": "w1",
+                                "prompt": f"无关会话{index}"}, req(index))
+                            self.assertEqual(started["delivery"], "created_only")
+                            self.assertEqual(started["conversation_id"],
+                                             f"new{len(create_calls)}")
+                        self.assertEqual(create_calls, ["无关会话4", "无关会话5"])
+                        self.assertEqual(send_calls, [("c1", "归档前")])
+                        again = await app.dispatch("status", {
+                            "task_id": sent["task_id"]}, req(6))
+                        self.assertEqual((again["state"], again["reason"]),
+                                         ("uncertain", "target_unavailable"))
+                        self.assertNotIn("result", again)
+                    finally:
+                        app.shutdown()
+                        for slot in list(app.manager.slots.values()):
+                            if slot.observe is not None:
+                                slot.observe.cancel()
+                        await asyncio.sleep(0.02)
+
+    async def test_released_ambiguous_tasks_do_not_consume_active_slots_or_result_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", cfg())
+            send_calls = []
+            create_calls = []
+
+            async def fake_get(cid):
+                return conversations.Conversation(cid, "p1", "w1", "RUN_STATE_IDLE", ())
+
+            async def fake_send(cid, prompt, *, model):
+                send_calls.append((cid, prompt))
+                return conversations.WriteReceipt("accepted", cid, None, True)
+
+            async def fake_create(project_id, prompt, *, environment_id, title, model):
+                create_calls.append(prompt)
+                return conversations.WriteReceipt(
+                    "created", "new1", None, True,
+                    conversations.Conversation("new1", project_id, environment_id,
+                                               "RUN_STATE_IDLE", ()))
+
+            limits = tasks.Limits(max_active_tasks=1, max_requests=64,
+                                  max_cursors=2, cursor_idle_seconds=600.0)
+            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+                with isolated_env(home):
+                    app = sidecar.Sidecar(
+                        instance_id="a" * 32, get_conversation=fake_get,
+                        send_message=fake_send, create_conversation=fake_create,
+                        limits=limits)
+                    try:
+                        frozen_ids = []
+                        for index in range(1, 4):
+                            cid = f"c{index}"
+                            write_transcript(home, cid, simple_history(cid))
+                            sent = await app.dispatch("send", {
+                                "conversation_id": cid, "prompt": "流程"},
+                                req(index))
+                            self.assertEqual(sent["delivery"], "accepted")
+                            frozen_ids.append(sent["task_id"])
+                            append_rows(home, cid, [
+                                input_row(2, "流程"), input_row(3, "人工插话")])
+                            await self.stop(app, cid)
+                            frozen = await self.wait_for(
+                                app, sent["task_id"],
+                                lambda d, cid=cid: (
+                                    (d["state"], d.get("reason")) ==
+                                    ("uncertain", "ambiguous_input")
+                                    and cid not in app.manager.slots
+                                    and app.manager.reserved_result_bytes() == 0))
+                            self.assertNotIn("result", frozen)
+                            self.assertEqual(app.manager.active_task_count(), 0)
+                            session = await app.dispatch("status", {
+                                "conversation_id": cid}, req(100 + index))
+                            self.assertIsNone(session["active_task_id"])
+                            old = await app.dispatch("status", {
+                                "task_id": sent["task_id"]}, req(200 + index))
+                            self.assertEqual((old["state"], old["reason"]),
+                                             ("uncertain", "ambiguous_input"))
+                            self.assertNotIn("result", old)
+                            waited = await app.dispatch("wait", {
+                                "task_id": sent["task_id"],
+                                "timeout_seconds": 0}, req(300 + index))
+                            self.assertEqual(waited["wait_outcome"], "uncertain")
+                            self.assertNotIn("result", waited)
+                        self.assertEqual(
+                            send_calls,
+                            [("c1", "流程"), ("c2", "流程"), ("c3", "流程")])
+
+                        # 下一次新建在 max_active_tasks=1 下可以正常写入。
+                        started = await app.dispatch("start", {
+                            "project_id": "p1", "environment_id": "w1",
+                            "prompt": "新会话"}, req(10))
+                        self.assertEqual(started["delivery"], "created_only")
+                        self.assertEqual(started["conversation_id"], "new1")
+                        self.assertEqual(create_calls, ["新会话"])
+                        # 旧记录仍可查，仍不交付结果。
+                        for frozen_id in frozen_ids:
+                            old = await app.dispatch("status", {
+                                "task_id": frozen_id}, req(11))
+                            self.assertEqual((old["state"], old["reason"]),
+                                             ("uncertain", "ambiguous_input"))
+                            self.assertNotIn("result", old)
+                    finally:
+                        app.shutdown()
+                        for slot in list(app.manager.slots.values()):
+                            if slot.observe is not None:
+                                slot.observe.cancel()
+                        await asyncio.sleep(0.02)
+
+    async def test_send_rechecks_global_stale_in_final_commit_with_zero_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", cfg())
+            write_transcript(home, "c1", simple_history("c1"))
+            write_transcript(home, "c2", simple_history("c2"))
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            seen_c1 = [False]
+            fail_c2 = [False]
+            send_calls = []
+
+            async def fake_get(cid):
+                if cid == "c1" and not seen_c1[0]:
+                    seen_c1[0] = True
+                    entered.set()
+                    await release.wait()
+                    return conversations.Conversation(
+                        cid, "p1", "w1", "RUN_STATE_IDLE", ())
+                if cid == "c2" and fail_c2[0]:
+                    raise conversations.ConversationError(
+                        "upstream_unavailable", conversations.UPSTREAM_MESSAGE)
+                return conversations.Conversation(cid, "p1", "w1", "RUN_STATE_IDLE", ())
+
+            async def fake_send(cid, prompt, *, model):
+                send_calls.append((cid, prompt))
+                return conversations.WriteReceipt("accepted", cid, None, True)
+
+            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+                with isolated_env(home):
+                    app = sidecar.Sidecar(
+                        instance_id="a" * 32, get_conversation=fake_get,
+                        send_message=fake_send)
+                    try:
+                        active = await app.dispatch("send", {
+                            "conversation_id": "c2", "prompt": "活跃任务"}, req(1))
+                        self.assertEqual(active["delivery"], "accepted")
+                        blocked = asyncio.create_task(app.dispatch("send", {
+                            "conversation_id": "c1", "prompt": "被拦续发"}, req(2)))
+                        await asyncio.wait_for(entered.wait(), 2)
+                        fail_c2[0] = True
+                        app.manager.request_recheck(active["task_id"])
+                        stale = await self.wait_for(
+                            app, active["task_id"], lambda d: d.get("stale") is True)
+                        self.assertNotIn("result", stale)
+
+                        release.set()
+                        with self.assertRaises(sidecar.SidecarError) as ctx:
+                            await blocked
+                        self.assertEqual(ctx.exception.code, "upstream_unavailable")
+                        self.assertEqual(send_calls, [("c2", "活跃任务")])
+                        self.assertNotIn("c1", app.manager.slots)
+                        self.assertNotIn("c1", app.manager.reservations)
+                        self.assertNotIn("a" * 32 + "." + req(2), app.manager.tasks)
+                        self.assertEqual(app.manager.reserved_result_bytes(),
+                                         app.manager._reservation_size())
+
+                        fail_c2[0] = False
+                        app.manager.request_recheck(active["task_id"])
+                        await self.wait_for(
+                            app, active["task_id"], lambda d: d.get("stale") is False)
+                        recovered = await app.dispatch("send", {
+                            "conversation_id": "c1", "prompt": "恢复后"}, req(3))
+                        self.assertEqual(recovered["delivery"], "accepted")
+                        self.assertEqual(send_calls[-1], ("c1", "恢复后"))
+                        self.assertIn("c1", app.manager.slots)
+                    finally:
+                        release.set()
+                        app.shutdown()
+                        for slot in list(app.manager.slots.values()):
+                            if slot.observe is not None:
+                                slot.observe.cancel()
+                        await asyncio.sleep(0.02)
+
+    async def test_start_rechecks_global_stale_before_create_window_and_registration(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", cfg())
+            write_transcript(home, "c2", simple_history("c2"))
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            seen_list = [False]
+            fail_c2 = [False]
+            create_calls = []
+
+            async def fake_list(project_id, page_size, page_token=None):
+                if project_id == "p9" and not seen_list[0]:
+                    seen_list[0] = True
+                    entered.set()
+                    await release.wait()
+                return conversations.ConversationPage([{
+                    "conversation_id": "c9", "project_id": "p9",
+                    "environment_id": None, "title": "",
+                    "run_state": "RUN_STATE_IDLE",
+                }])
+
+            async def fake_get(cid):
+                if cid == "c2" and fail_c2[0]:
+                    raise conversations.ConversationError(
+                        "upstream_unavailable", conversations.UPSTREAM_MESSAGE)
+                if cid == "c9":
+                    return conversations.Conversation(
+                        cid, "p9", None, "RUN_STATE_IDLE", ())
+                return conversations.Conversation(cid, "p1", "w1", "RUN_STATE_IDLE", ())
+
+            async def fake_send(cid, prompt, *, model):
+                return conversations.WriteReceipt("accepted", cid, None, True)
+
+            async def fake_create(project_id, prompt, *, environment_id, title, model):
+                create_calls.append(prompt)
+                cid = f"new{len(create_calls)}"
+                return conversations.WriteReceipt(
+                    "created", cid, None, True,
+                    conversations.Conversation(cid, project_id, environment_id,
+                                               "RUN_STATE_IDLE", ()))
+
+            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+                with isolated_env(home):
+                    app = sidecar.Sidecar(
+                        instance_id="a" * 32, get_conversation=fake_get,
+                        list_conversations=fake_list, send_message=fake_send,
+                        create_conversation=fake_create)
+                    try:
+                        active = await app.dispatch("send", {
+                            "conversation_id": "c2", "prompt": "活跃任务"}, req(1))
+                        self.assertEqual(active["delivery"], "accepted")
+                        blocked = asyncio.create_task(app.dispatch("start", {
+                            "project_id": "p9", "prompt": "阻塞创建"}, req(2)))
+                        await asyncio.wait_for(entered.wait(), 2)
+                        fail_c2[0] = True
+                        app.manager.request_recheck(active["task_id"])
+                        stale = await self.wait_for(
+                            app, active["task_id"], lambda d: d.get("stale") is True)
+                        self.assertNotIn("result", stale)
+
+                        release.set()
+                        with self.assertRaises(sidecar.SidecarError) as ctx:
+                            await blocked
+                        self.assertEqual(ctx.exception.code, "upstream_unavailable")
+                        self.assertEqual(create_calls, [])
+                        self.assertEqual(app.manager.create_windows, {})
+                        self.assertNotIn("a" * 32 + "." + req(2), app.manager.tasks)
+                        self.assertNotIn("new1", app.manager.slots)
+
+                        fail_c2[0] = False
+                        app.manager.request_recheck(active["task_id"])
+                        await self.wait_for(
+                            app, active["task_id"], lambda d: d.get("stale") is False)
+                        recovered = await app.dispatch("start", {
+                            "project_id": "p9", "prompt": "恢复创建"}, req(3))
+                        self.assertEqual(recovered["delivery"], "created_only")
+                        self.assertEqual(create_calls, ["恢复创建"])
+                        self.assertEqual(recovered["conversation_id"], "new1")
+                    finally:
+                        release.set()
+                        app.shutdown()
+                        for slot in list(app.manager.slots.values()):
+                            if slot.observe is not None:
+                                slot.observe.cancel()
+                        await asyncio.sleep(0.02)
 
 
 class RecoveryProcessTests(unittest.TestCase):

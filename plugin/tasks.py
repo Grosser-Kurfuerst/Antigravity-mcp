@@ -253,6 +253,7 @@ class TaskManager:
         self.create_windows: dict[str, CreateWindow] = {}
         self.known_conversations: dict[str, int] = {}
         self.session_activity: dict[str, str] = {}
+        self.session_clear_witness: dict[str, object] = {}
         self.result_bytes_used = 0
         self._result_reservations: dict[str, int] = {}
         self._orphan_waiters: dict[str, set] = {}
@@ -289,8 +290,13 @@ class TaskManager:
         return len(raw) == record.input_length and hmac.compare_digest(expected, record.input_digest)
 
     def active_task_count(self) -> int:
-        return sum(1 for record in self.tasks.values()
-                   if record.state in ACTIVE_TASK_STATES)
+        active = {slot.task_id for slot in self.slots.values()}
+        active.update(self.create_windows.keys())
+        for task_id, record in self.tasks.items():
+            if (record.state in ACTIVE_TASK_STATES
+                    and task_id in self._result_reservations):
+                active.add(task_id)
+        return len(active)
 
     def reserved_result_bytes(self) -> int:
         return sum(self._result_reservations.values())
@@ -512,7 +518,8 @@ class TaskManager:
         return slot
 
     def release_slot(self, conversation_id: str, task_id: str, *,
-                     activity: str | None = None) -> None:
+                     activity: str | None = None,
+                     clear_witness: object | None = None) -> None:
         slot = self.slots.get(conversation_id)
         if slot is not None and slot.task_id == task_id:
             self.slots.pop(conversation_id, None)
@@ -521,6 +528,10 @@ class TaskManager:
                 self.inboxes.pop(conversation_id, None)
             if activity is not None:
                 self.session_activity[conversation_id] = activity
+                if activity == "clear" and clear_witness is not None:
+                    self.session_clear_witness[conversation_id] = clear_witness
+                else:
+                    self.session_clear_witness.pop(conversation_id, None)
             self._wake_waiters(task_id, extra_slot=slot)
             observing = slot.observe
             slot.observe = None
@@ -602,7 +613,8 @@ class TaskManager:
                            run_state: str | None = None,
                            stale: bool = False,
                            delivery: str | None = None,
-                           release: bool = False) -> None:
+                           release: bool = False,
+                           clear_witness: object | None = None) -> None:
         cid = record.conversation_id
         if background is not None:
             slot.background = set(background)
@@ -616,7 +628,8 @@ class TaskManager:
             slot.version = self._new_slot_version()
             self._wake_waiters(record.task_id)
             if release and cid is not None:
-                self.release_slot(cid, record.task_id, activity=activity)
+                self.release_slot(cid, record.task_id, activity=activity,
+                                  clear_witness=clear_witness)
             return
         if verified_target is not None and record.project_id is None:
             record.project_id, record.environment_id = verified_target
@@ -646,6 +659,7 @@ class TaskManager:
         if state in TERMINAL_TASK_STATES or (
                 state == "uncertain" and reason in (
                     "resource_limit", "sensitive_result", "target_mismatch",
+                    "target_unavailable", "target_unverified",
                     "ambiguous_input", "history_changed", "event_gap")):
             self._release_result(record.task_id)
         if input_step is not None:
@@ -665,7 +679,8 @@ class TaskManager:
         slot.version = self._new_slot_version()
         self._wake_waiters(record.task_id)
         if release and cid is not None:
-            self.release_slot(cid, record.task_id, activity=activity)
+            self.release_slot(cid, record.task_id, activity=activity,
+                              clear_witness=clear_witness)
 
     def begin_observation(self, record: TaskRecord, slot: SessionSlot, inbox: StopInbox):
         """P2 接管入口；由观察器协程在不阻塞派发的前提下持续汇合证据。"""

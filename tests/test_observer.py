@@ -884,6 +884,106 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(waited["state"], "completed")
                     self.assertEqual(waited["result"]["text"], "新后台后的回复")
 
+    async def test_status_session_reuses_clear_only_when_history_tail_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", cfg())
+            write_transcript(home, "c1", simple_history("c1"))
+            send_calls = []
+
+            class CountingReader(transcript.TranscriptReader):
+                refresh_calls = 0
+                baseline_calls = 0
+                verify_calls = 0
+
+                def refresh(self, cursor=None):
+                    type(self).refresh_calls += 1
+                    return super().refresh(cursor)
+
+                def baseline(self):
+                    type(self).baseline_calls += 1
+                    return super().baseline()
+
+                def verify_cursor(self, cursor):
+                    type(self).verify_calls += 1
+                    return super().verify_cursor(cursor)
+
+            async def fake_get(cid):
+                return conversations.Conversation(
+                    cid, "p1", "w1", "RUN_STATE_IDLE", ())
+
+            async def fake_send(cid, prompt, *, model):
+                send_calls.append((cid, prompt))
+                return conversations.WriteReceipt("accepted", cid, None, True)
+
+            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+                with isolated_env(home):
+                    app = sidecar.Sidecar(
+                        instance_id="a" * 32, get_conversation=fake_get,
+                        send_message=fake_send,
+                        transcript_reader=lambda cid: CountingReader(cid))
+                    try:
+                        sent = await app.dispatch("send", {
+                            "conversation_id": "c1", "prompt": "第一轮"}, req(1))
+                        self.assertEqual(sent["delivery"], "accepted")
+                        append_rows(home, "c1", [
+                            input_row(2, "第一轮"), reply_row(3, "第一轮回复")])
+                        await self.stop(app, "c1")
+                        done = await self.wait_for(
+                            app, sent["task_id"], lambda d: d["state"] == "completed")
+                        self.assertEqual(done["result"]["text"], "第一轮回复")
+                        self.assertNotIn("c1", app.manager.slots)
+
+                        # 历史末端未变时可复用 clear，且不重新扫描历史。
+                        CountingReader.refresh_calls = 0
+                        CountingReader.baseline_calls = 0
+                        CountingReader.verify_calls = 0
+                        session = await app.dispatch("status", {
+                            "conversation_id": "c1"}, req(2))
+                        self.assertEqual(session["activity"], "clear")
+                        self.assertIsNone(session["active_task_id"])
+                        self.assertEqual(CountingReader.refresh_calls, 0)
+                        self.assertEqual(CountingReader.baseline_calls, 0)
+                        self.assertEqual(CountingReader.verify_calls, 1)
+
+                        # 桌面继续新一轮并加入未结束后台与进度，服务仍报告 IDLE。
+                        append_rows(home, "c1", [
+                            input_row(4, "桌面新一轮"),
+                            {"step_index": 5, "source": "MODEL", "type": "GENERIC",
+                             "status": "RUNNING",
+                             "content": "Tool is running as a background task "
+                                        "with task id: c1/task-5\nTask Description: new"},
+                            reply_row(6, "进度"),
+                        ])
+                        CountingReader.refresh_calls = 0
+                        CountingReader.baseline_calls = 0
+                        CountingReader.verify_calls = 0
+                        updated = await app.dispatch("status", {
+                            "conversation_id": "c1"}, req(3))
+                        self.assertNotEqual(updated["activity"], "clear")
+                        self.assertIn(updated["activity"], ("unknown", "busy"))
+                        self.assertEqual(CountingReader.refresh_calls, 0)
+                        self.assertEqual(CountingReader.baseline_calls, 0)
+                        self.assertEqual(CountingReader.verify_calls, 1)
+
+                        # 旧快照稳定；实际续发仍走严格基线检查，发现后台未结束则不写。
+                        old = await app.dispatch("status", {
+                            "task_id": sent["task_id"]}, req(4))
+                        self.assertEqual(old["state"], "completed")
+                        self.assertEqual(old["result"]["text"], "第一轮回复")
+                        with self.assertRaises(sidecar.SidecarError) as ctx:
+                            await app.dispatch("send", {
+                                "conversation_id": "c1", "prompt": "尝试续发"}, req(5))
+                        self.assertEqual(ctx.exception.code, "busy")
+                        self.assertEqual(send_calls, [("c1", "第一轮")])
+                        self.assertNotIn("c1", app.manager.slots)
+                    finally:
+                        app.shutdown()
+                        for slot in list(app.manager.slots.values()):
+                            if slot.observe is not None:
+                                slot.observe.cancel()
+                        await asyncio.sleep(0.02)
+
     async def test_result_resource_limit_without_partial_text(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

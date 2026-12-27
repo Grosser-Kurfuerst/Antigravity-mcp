@@ -614,6 +614,8 @@ class Sidecar:
         model = _expand_model(args.get("model"))
         self._ensure_write_upstream()
         await self._resolve_project(project_id, environment_id, need_environment=True)
+        # await 期间其它任务可能已确认全局失联；在创建窗口和任务登记前再次复核。
+        self._ensure_write_upstream()
         if self.manager.active_task_count() >= self.manager.limits.max_active_tasks:
             raise SidecarError("resource_limit")
         try:
@@ -748,6 +750,9 @@ class Sidecar:
                 # 已返回会话 ID 但目标核实暂不可用：保留占位与 Hook，只读重试原 ID。
                 record.stale = True
                 self.manager.begin_observation(record, slot, inbox)
+            elif verification_error in ("target_unavailable", "target_unverified"):
+                # 单一目标已失效/不可核实：冻结为保守未知并释放占位，不影响其它会话。
+                self.manager.release_slot(cid, task_id, activity="unknown")
             else:
                 self.manager.release_result(task_id)
             self.manager.wake_task_waiters(task_id)
@@ -836,8 +841,9 @@ class Sidecar:
             except Exception:
                 raise SidecarError("activity_unknown") from None
             self._ensure_reservation(reservation)
-            # 以下为无 await 的最终提交段。
+            # 以下为无 await 的最终提交段：再次复核全局 stale 后才登记任务/占位。
             self._ensure_reservation(reservation)
+            self._ensure_write_upstream()
             if conversation_id in self.manager.slots:
                 existing = self.manager.slots[conversation_id]
                 if existing.activity == "unknown":
@@ -982,6 +988,25 @@ class Sidecar:
         except TaskError as exc:
             raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
 
+    async def _session_clear_witness_valid(self, conversation_id: str) -> bool:
+        witness = self.manager.session_clear_witness.get(conversation_id)
+        if witness is None:
+            return False
+        try:
+            reader = self._reader_factory(conversation_id)
+        except Exception:
+            return False
+        verify = getattr(reader, "verify_cursor", None)
+        if not callable(verify):
+            return False
+        try:
+            result = verify(witness)
+            if inspect.isawaitable(result):
+                result = await result
+            return result is True
+        except Exception:
+            return False
+
     async def _execute_status_session(self, args: dict) -> dict:
         conversation = await self._get(args["conversation_id"])
         data = conversation.status_data()
@@ -999,7 +1024,11 @@ class Sidecar:
             remembered = self.manager.session_activity.get(args["conversation_id"])
             if conversation.activity == "busy":
                 data["activity"] = "busy"
-            elif remembered in ("busy", "clear", "unknown"):
+            elif remembered == "clear":
+                # 旧 clear 仅在历史末端指纹未变化时复用；不扫描全量历史。
+                data["activity"] = ("clear" if await self._session_clear_witness_valid(
+                    args["conversation_id"]) else "unknown")
+            elif remembered in ("busy", "unknown"):
                 data["activity"] = remembered
         return data
 

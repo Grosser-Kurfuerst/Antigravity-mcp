@@ -481,6 +481,7 @@ class Observation:
         # 2. 异步读取当前会话元数据。
         conversation = None
         stale = False
+        target_error = None
         run_state = None
         fresh_idle = False
         getter_error = None
@@ -488,8 +489,12 @@ class Observation:
         try:
             conversation = await self._getter_call()
         except Exception as exc:
-            stale = True
             getter_error = getattr(exc, "code", None)
+            if getter_error in ("target_unavailable", "target_unverified"):
+                # 单一目标失效/无法核实不是 Server 整体失联，不设置全局 stale。
+                target_error = getter_error
+            else:
+                stale = True
         if conversation is not None:
             run_state = getattr(conversation, "run_state", None)
             fresh_idle = run_state == "RUN_STATE_IDLE"
@@ -525,6 +530,7 @@ class Observation:
             "run_state": run_state,
             "fresh_idle": fresh_idle,
             "stale": stale,
+            "target_error": target_error,
             "rows_new": rows_new,
             "getter_error": getter_error,
             "verified_target": verified_target,
@@ -716,6 +722,7 @@ class Observation:
             run_state = result["run_state"]
             fresh_idle = result["fresh_idle"]
             stale = result["stale"]
+            target_error = result.get("target_error")
             rows_new = result["rows_new"]
             verified_target = result.get("verified_target")
             if stale:
@@ -742,6 +749,9 @@ class Observation:
                 self.retries_done += 1
                 self.retry_at = None
 
+            target_failed = bool(
+                target_error and not receipt_pending and not stale
+                and self.record.state not in TERMINAL_TASK_STATES)
             pending_missing = False
             pending_cancel = False
             cancel_confirmed = self.retries_done >= 1
@@ -752,6 +762,9 @@ class Observation:
                 # 写回执在途：继续增量读取并保留局部证据，但不确认投递、不发布终态、不释放占位。
                 decision = Decision("dispatching", self.record.reason, "busy", None)
                 self.retry_at = None
+            elif target_failed:
+                # 单一目标已失效：只冻结本任务为保守未知并释放占位，不影响其它会话写入。
+                decision = Decision("uncertain", target_error, "unknown", None)
             elif stale:
                 # Server 失联：保留在途状态与已有快照，标记 stale，暂停升级、结算与释放。
                 if self.record.state in TERMINAL_TASK_STATES:
@@ -793,7 +806,7 @@ class Observation:
                 elif not pending_missing:
                     self.retry_at = None
 
-            conflict_target = bool(base_evidence.target_mismatch)
+            conflict_target = bool(base_evidence.target_mismatch) or target_failed
             # 输入已唯一匹配时确认投递事实；回执在途或目标冲突时禁止自动确认。
             upgrade_delivery = None
             if (not receipt_pending and not stale and not conflict_target
@@ -837,10 +850,11 @@ class Observation:
                   and decision.state in ("uncertain", "canceled", "failed")):
                 reply_step = cand.reply_step
 
-            release = (not receipt_pending and not stale
-                       and decision.activity == "clear" and (
-                           decision.state in TERMINAL_TASK_STATES
-                           or decision.reason in ("ambiguous_input", "sensitive_result")))
+            release = (not receipt_pending and not stale and (
+                (target_failed and decision.state == "uncertain")
+                or (decision.activity == "clear" and (
+                    decision.state in TERMINAL_TASK_STATES
+                    or decision.reason in ("ambiguous_input", "sensitive_result")))))
             if (not receipt_pending and not stale
                     and self.record.state in TERMINAL_TASK_STATES
                     and self.record.state == "failed"
@@ -895,6 +909,8 @@ class Observation:
                     stale=stale,
                     delivery=upgrade_delivery,
                     release=release,
+                    clear_witness=(cand.cursor if release
+                                   and decision.activity == "clear" else None),
                 )
             if release:
                 return
