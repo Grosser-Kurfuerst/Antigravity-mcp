@@ -12,6 +12,8 @@ Antigravity Bridge 旨在让 Codex、Pi 等编程助手通过 MCP（模型上下
 
 ## 当前进度
 
-项目处于需求与可行性验证阶段，尚未提供可安装的 MCP 服务。前期调查已验证会话列表和状态查询，新建会话后的桌面同步、原会话续发和按任务取回回复仍待实测。
+已在 Antigravity Server 2.43.1 上用临时 Sidecar 验证了两条路径。在指定的已有项目中新建会话后，桌面端会自动显示。向该项目的已有会话续发时，消息显示为普通用户输入，并能逐轮指定 Neon High 或 XHigh。
 
-详见[需求文档](docs/requirements.md)和[文档索引](docs/README.md)。
+目前只测试了短文本对话，尚未提供可安装的 MCP 服务。下一步将验证桌面端手动创建的会话、真实代码修改，以及用户插话或后台任务运行时能否准确取回本次委派的结果。
+
+详见[需求文档](docs/requirements.md)、[联调记录与验证计划](docs/validation.md)和[文档索引](docs/README.md)。
