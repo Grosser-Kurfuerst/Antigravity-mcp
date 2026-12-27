@@ -8,9 +8,10 @@ from pathlib import Path
 
 from conversations import WriteReceipt
 from ipc import IpcError, parse_json_object
+import limits
 
 SEND_TIMEOUT = 24.0
-OUTPUT_LIMIT = 1024 * 1024
+OUTPUT_LIMIT = limits.MAX_AGENTAPI_OUTPUT_BYTES
 
 
 async def _read_stream(stream, limit: int, overflow: asyncio.Event) -> bytes:

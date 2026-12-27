@@ -10,11 +10,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import files
+import limits
 from hook import conversation_id
 from ipc import IpcError, parse_json_object
 
-MAX_BYTES = 32 * 1024 * 1024
-MAX_LINE_BYTES = 8 * 1024 * 1024
+MAX_BYTES = limits.MAX_TRANSCRIPT_BYTES
+MAX_LINE_BYTES = limits.MAX_TRANSCRIPT_LINE_BYTES
 START = re.compile(
     r"(?:^|\n)Tool is running as a background task with task id: ([A-Za-z0-9_-]+/task-[0-9]+)\r?(?=\n|$)"
 )

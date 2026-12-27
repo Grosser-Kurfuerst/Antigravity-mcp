@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import files
+import limits
+import privacy
 from ipc import IpcError, parse_json_object
 from tasks import CursorStore, Limits, TaskError
 
@@ -47,6 +49,7 @@ def _parse_project(raw: dict) -> dict:
     name = raw.get("name", "")
     if not isinstance(name, str):
         raise ValueError("invalid project name")
+    name = privacy.shorten_public(name, limits.MAX_TITLE_CHARS)
     environments = [dict(DEFAULT_ENVIRONMENT)]
     if "environments" in raw:
         container = raw["environments"]
@@ -70,7 +73,10 @@ def _parse_project(raw: dict) -> dict:
             env_name = entry.get("name", "")
             if not isinstance(env_name, str):
                 raise ValueError("invalid environment name")
-            custom.append({"environment_id": env_id, "name": env_name})
+            custom.append({
+                "environment_id": env_id,
+                "name": privacy.shorten_public(env_name, limits.MAX_TITLE_CHARS),
+            })
         custom.sort(key=lambda item: item["environment_id"])
         environments.extend(custom)
     return {"project_id": project_id, "name": name, "environments": environments}

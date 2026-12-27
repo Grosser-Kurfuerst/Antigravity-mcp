@@ -291,29 +291,37 @@ class StartAndDedupTests(BaseDispatchTest):
             self.assertEqual(data["reason"], "upstream_unavailable")
             self.assertEqual(data["conversation_id"], "c11")
             self.assertIn("c11", app.manager.slots)
+            self.assertTrue(data["stale"])
 
-            # 没有 ID 的未知响应：unknown/uncertain，不能按同名认领。
+            # 已知活动目标失联时暂停新的上游写入。
+            paused = await self.get_error(app.dispatch(
+                "start", {"project_id": "p1", "environment_id": "w1",
+                          "prompt": "暂停"}, req(40)))
+            self.assertEqual(paused.code, "upstream_unavailable")
+
+            # 另起实例验证其余回执形态；无 ID 的未知不能按同名认领。
+            app2 = sidecar.Sidecar(instance_id="b" * 32, create_conversation=fake_create)
             receipts.append(conversations.WriteReceipt("unknown", None, "timeout", False))
-            data = await app.dispatch("start", {"project_id": "p1", "environment_id": "w1",
-                                                "prompt": "x"}, req(4))
+            data = await app2.dispatch("start", {"project_id": "p1", "environment_id": "w1",
+                                                 "prompt": "x"}, req(4))
             self.assertEqual(data["delivery"], "unknown")
             self.assertEqual(data["state"], "uncertain")
             self.assertEqual(data["reason"], "timeout")
             self.assertNotIn("conversation_id", data)
-            self.assertEqual(app.manager.active_windows_for_project("p1"), [])
+            self.assertEqual(app2.manager.active_windows_for_project("p1"), [])
 
             # initial_rejected 保留 ID 和占位，不补发。
             receipts.append(conversations.WriteReceipt(
                 "initial_rejected", "c12", "first_input_rejected", True,
                 conversations.Conversation("c12", "p1", "w1", "RUN_STATE_IDLE", ()),
             ))
-            data = await app.dispatch("start", {"project_id": "p1", "environment_id": "w1",
-                                                "prompt": "x"}, req(5))
+            data = await app2.dispatch("start", {"project_id": "p1", "environment_id": "w1",
+                                                 "prompt": "x"}, req(5))
             self.assertEqual(data["delivery"], "created_only")
             self.assertEqual(data["state"], "failed")
             self.assertEqual(data["reason"], "first_input_rejected")
             self.assertEqual(data["conversation_id"], "c12")
-            self.assertIn("c12", app.manager.slots)
+            self.assertIn("c12", app2.manager.slots)
 
     async def test_binding_conflict_keeps_old_task_and_records_new_facts(self):
         home = self.make_home()

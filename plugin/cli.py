@@ -8,6 +8,8 @@ import re
 import secrets
 import sys
 
+import limits
+import privacy
 from ipc import (
     CONTROL_LIMIT,
     IpcError,
@@ -18,9 +20,9 @@ from ipc import (
 )
 
 PROTOCOL_VERSION = 1
-MAX_PROMPT_BYTES = 64 * 1024
-MAX_TITLE_BYTES = 512
-MAX_CURSOR_BYTES = 1024
+MAX_PROMPT_BYTES = limits.MAX_PROMPT_BYTES
+MAX_TITLE_BYTES = limits.MAX_TITLE_BYTES
+MAX_CURSOR_BYTES = limits.MAX_CURSOR_BYTES
 DEFAULT_PAGE_SIZE = 20
 DEFAULT_OFFSET = 0
 DEFAULT_LIMIT = 4096
@@ -324,7 +326,7 @@ def _validate_request(sock, op: str, args: dict) -> dict:
     if set(handshake) != {"version", "instance_id"}:
         raise IpcError("protocol_mismatch", "握手格式无效。")
     if type(handshake["version"]) is not int or handshake["version"] != PROTOCOL_VERSION:
-        raise IpcError("protocol_mismatch", "协议版本不匹配。")
+        raise IpcError("protocol_mismatch", "协议版本不匹配，请同时更新 CLI 与插件。")
     instance_id = handshake["instance_id"]
     if not isinstance(instance_id, str) or not REQUEST_RE.fullmatch(instance_id):
         raise IpcError("protocol_mismatch", "实例标识无效。")
@@ -373,7 +375,7 @@ def _validate_response(response: dict) -> dict:
     if set(response) not in ({"version", "ok", "data"}, {"version", "ok", "error"}):
         raise IpcError("protocol_mismatch", "响应格式无效。")
     if type(response["version"]) is not int or response["version"] != PROTOCOL_VERSION:
-        raise IpcError("protocol_mismatch", "协议版本不匹配。")
+        raise IpcError("protocol_mismatch", "协议版本不匹配，请同时更新 CLI 与插件。")
     if type(response["ok"]) is not bool:
         raise IpcError("protocol_mismatch", "响应格式无效。")
     if response["ok"]:
@@ -390,8 +392,7 @@ def _validate_response(response: dict) -> dict:
 
 
 def _safe_text(value) -> str:
-    text = str(value)
-    return "".join(ch if 0x20 <= ord(ch) != 0x7f else f"\\x{ord(ch):02x}" for ch in text)
+    return privacy.safe_human_text(value)
 
 
 def _write_stdout(data: bytes) -> None:

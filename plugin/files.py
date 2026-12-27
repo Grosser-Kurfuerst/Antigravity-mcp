@@ -91,6 +91,17 @@ def read_file(path: Path, root: Path, max_bytes: int | None = None) -> bytes | N
             pass
 
 
+def accessible(path: Path, root: Path) -> bool:
+    fd = open_relative(path, root, directory=False)
+    if fd is None:
+        return False
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return True
+
+
 def list_dir(path: Path, root: Path) -> list[str] | None:
     fd = open_relative(path, root, directory=True)
     if fd is None:

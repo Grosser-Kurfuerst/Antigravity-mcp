@@ -11,10 +11,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import files
+import limits
+import privacy
 from ipc import IpcError, parse_json_object
 
-MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-MAX_CONFIG_BYTES = 1024 * 1024
+MAX_RESPONSE_BYTES = limits.MAX_HTTP_RESPONSE_BYTES
+MAX_CONFIG_BYTES = limits.MAX_CONFIG_BYTES
 READ_TIMEOUT = 10.0
 READ_METHODS = frozenset({"GetConversation", "ListConversations"})
 WRITE_METHODS = frozenset({"CreateConversation"})
@@ -22,8 +24,8 @@ METHODS = READ_METHODS | WRITE_METHODS
 SERVICE_PREFIX = "/product.v1.ConversationService/"
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 ADDRESS_RE = re.compile(r"(127\.0\.0\.1|localhost|\[::1\]):([1-9][0-9]{0,4})")
-UPSTREAM_MESSAGE = "上游服务不可用，请检查 App 和插件状态。"
-MAX_TITLE_CHARS = 120
+UPSTREAM_MESSAGE = "上游服务不可用，请检查 App 和插件状态；如凭据过期，请在 App 中重新启用插件（重启会丢失进程内任务）。"
+MAX_TITLE_CHARS = limits.MAX_TITLE_CHARS
 
 # 保留私有函数名，兼容既有调用与测试注入。
 _owner_ok = files.owner_ok
@@ -208,7 +210,11 @@ class WriteAttemptError(Exception):
 
 
 def shorten_title(value: str) -> str:
+    if privacy.contains_secret(value):
+        return ""
     text = " ".join(value.strip().splitlines()).strip()
+    if privacy.contains_secret(text):
+        return ""
     if len(text) > MAX_TITLE_CHARS:
         return text[:MAX_TITLE_CHARS] + "…"
     return text
@@ -274,7 +280,7 @@ def parse_conversation(cid: str, response: dict) -> Conversation:
     state = raw.get("state")
     if isinstance(state, dict):
         value = state.get("runState")
-        if isinstance(value, str) and value:
+        if isinstance(value, str) and value and not privacy.contains_secret(value):
             run_state = value
     return Conversation(cid, project_id, environment_id, run_state, title=_extract_title(raw))
 
@@ -305,9 +311,9 @@ def capability_warnings(project_id: str, cid: str) -> tuple[str, ...]:
     if not _project_config_readable(root, project_id):
         warnings.append("project_config_unreadable")
     logs = root / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs"
-    if files.read_file(logs / "transcript.jsonl", root) is None:
+    if not files.accessible(logs / "transcript.jsonl", root):
         warnings.append("transcript_unreadable")
-    if files.read_file(logs / "transcript_full.jsonl", root) is None:
+    if not files.accessible(logs / "transcript_full.jsonl", root):
         warnings.append("transcript_full_unreadable")
     return tuple(warnings)
 
@@ -411,7 +417,7 @@ async def list_sessions(project_id: str, page_size: int = 20, page_token: str | 
         run_state: str | None = None
         if isinstance(state, dict):
             value = state.get("runState")
-            if isinstance(value, str) and value:
+            if isinstance(value, str) and value and not privacy.contains_secret(value):
                 run_state = value
         title = _extract_title(raw)
         if need_get:

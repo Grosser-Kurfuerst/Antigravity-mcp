@@ -2,5 +2,9 @@
 set -eu
 self=$0
 script_dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)
-plugin_dir=$(CDPATH= cd -- "$script_dir/../plugin" && pwd -P)
+if [ -f "$script_dir/../plugin/__main__.py" ]; then
+    plugin_dir=$(CDPATH= cd -- "$script_dir/../plugin" && pwd -P)
+else
+    plugin_dir=$(CDPATH= cd -- "$script_dir/../../.gemini/config/plugins/antigravity-bridge" && pwd -P)
+fi
 exec python3 -I -B "$plugin_dir" cli "$@"

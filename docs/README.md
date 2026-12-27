@@ -1,6 +1,6 @@
 # 文档索引
 
-- [项目简介](../README.md) — 介绍项目目标、典型使用场景和当前进度。
+- [项目简介](../README.md) — 介绍项目目标、安装与使用示例、行为约定、验收范围和当前进度。
 - [Antigravity 桌面端任务委派需求](requirements.md) — 说明通过 CLI 委派开发任务的使用场景、首版范围、交互要求与验收标准。
 - [Antigravity Bridge 系统设计](design.md) — 说明 CLI 命令契约、插件分工、任务状态与故障恢复。
 - [Antigravity Bridge 首版实现计划](implementation/README.md) — 汇总 CLI 和插件的共同契约、阶段文档与验收顺序。

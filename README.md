@@ -1,38 +1,83 @@
 # Antigravity Bridge
 
-Antigravity Bridge 旨在让你和 Codex、Pi 等编程助手通过同一个命令行工具 `agy-bridge`，把开发任务交给 Antigravity 桌面端的 Gemini。你可以在桌面端的同一条会话里查看进展、补充要求，或随时接手。
+Antigravity Bridge 让终端、Codex、Pi 等编程助手通过同一个命令行工具 `agy-bridge`，把任务交给同机 Antigravity 桌面端的 Gemini。你可以在桌面 App 的同一条会话里查看进展、审批、补充要求或接手。
 
-项目复用桌面端已连接的 Antigravity Server。计划将 Sidecar 和 Stop Hook 打包成一个全局插件。Sidecar 是由 Antigravity 启动的本机进程，负责派发任务、跟踪执行并保存结果。命令退出后，其他终端或助手仍可凭任务 ID 查询同一个 Sidecar 实例。Stop Hook 在执行循环结束时发出通知，Bridge 再结合会话状态和对话记录取回本次回复。
+Sidecar 和 Stop Hook 以全局插件形式安装，由 App 启用和启动。Sidecar 是常驻本机进程，负责派发、观察会话并保留进程内任务和结果快照；命令退出后，其他终端或助手仍可凭任务 ID 查询同一个 Sidecar 实例。
 
-## 典型场景
+## 当前状态与验收范围
 
-1. 你在 Antigravity 里和 Gemini 讨论好方案，再让 Codex 在原会话中委派实现和测试，无需复制聊天记录。
-2. Gemini 执行期间，你可以在桌面端查看改动、处理权限请求，或直接补充要求。
-3. Codex 取回本次任务的回复，独立检查代码和测试结果。发现问题时，它可以在原会话中请 Gemini 继续修复。
+当前工程**可供测试使用，但尚未完成整套真机发布验收**。`docs/implementation/P3-release.md` 第 5 节的 A1–A9 真机验收（独立授权项目、真实桌面操作、真实审批与插话、真实 Server 重启等）需要在用户环境中逐项执行和记录，本仓库不会自动访问真实 Antigravity、用户桌面或全局配置。
 
-## 计划中的命令行用法
+仓库内早期的原型探测记录只反映设计前的接口观察，不能视为本版 CLI 和插件已经通过真机验收。离线模拟测试覆盖派发、观察、等待、故障恢复、资源限制、隐私阻断和安装卸载；模拟通过不等于真实 App、真实 Hook 时序、真实模型回退或长期运行已经验证。
 
-以下示例展示首版接口，命令尚未发布。先从 `projects` 和 `sessions` 的结果中选取项目、环境和会话 ID。任务正文从标准输入读取，`--json` 供脚本和编程助手使用。
+## 安装、启用与卸载
+
+要求 Linux、Python 3.11+，使用当前普通用户运行，**不需要也不会使用 root 或系统服务**。安装只写入以下用户目录内目标，不修改工作区配置、登录脚本、全局审批或其他插件：
+
+- 插件目录：`~/.gemini/config/plugins/antigravity-bridge/`
+- 命令入口：`~/.local/bin/agy-bridge`
+
+```bash
+bash scripts/install.sh install
+# 将 ~/.local/bin 加入 PATH，或直接使用 ~/.local/bin/agy-bridge
+agy-bridge --help
+```
+
+安装脚本会预检平台、Python 版本、用户目录可写、目标路径无符号链接冲突以及三份插件 JSON 清单；按白名单复制运行文件和 CLI 包装脚本，写入安装标识和文件清单，并在同文件系统临时目录准备好后切换。已有非本项目文件、本地修改或链接冲突时会停止，不覆盖；升级失败会恢复原包和入口。磁盘路径包含空格或特殊字符时也按参数边界处理。
+
+初次安装保持插件停用（`plugin.json` 中 `disabled: true`）。脚本不会自动启用插件或修改你的决定。安装后请在 Antigravity App 的插件管理中审阅并启用全局插件及其 Sidecar，核对自动化运行状态，再用 `projects --json` 和 `status --session ID --json` 检查实际运行。若凭据已过期且宿主无法恢复，请从 App 重新启用插件；重新启用或重启会丢失进程内任务，旧任务 ID 不再可用，程序不会自行提取凭据。
+
+卸载前需要先在 App 中停用插件并确认实例已停止：
+
+```bash
+bash scripts/install.sh uninstall
+```
+
+卸载会核对安装标识、文件清单和当前内容，只移除本包写入且未被用户修改的文件、已停止实例的自有套接字和空目录；用户修改过的文件、项目、会话及其他文件会保留，不删除整个配置根。重复卸载安全退出。
+
+## 命令行用法
+
+以下示例中的 `PROJECT_ID`、`ENV_ID`、`SESSION_ID`、`TASK_ID` 都从上一步 JSON 的 `data` 中取得；不要把标题、名称或路径猜成 ID。任务正文从标准输入读取，`--json` 适合脚本和编程助手。
 
 ```bash
 agy-bridge projects --json
-agy-bridge sessions --project "$PROJECT_ID" --json
+agy-bridge sessions --project "$PROJECT_ID" --page-size 1 --json
+printf '%s' '读取工作区标记并报告，不修改文件' | \
+  agy-bridge start --project "$PROJECT_ID" --environment "$ENV_ID" \
+  --title 'Bridge 联调' --model neon-high --stdin --json
+printf '%s' '沿用已讨论的函数名和样例，增加实现与测试并运行测试' | \
+  agy-bridge send --session "$SESSION_ID" --expect-project "$PROJECT_ID" \
+  --model neon-high --stdin --json
 
-# 在桌面已有会话中续发，将返回的 data.task_id 赋给 TASK_ID
-agy-bridge send --session "$SESSION_ID" --model neon-high --stdin --json <<'TASK'
-按刚才的方案实现，运行测试并说明结果。
-TASK
-
-# 在同一主机的任意终端用该 task_id 等待。超时后可重复等待，无需再发消息
+# 保存返回的 data.task_id，先看 ok 和 delivery；不要因未知或超时重复发送
+agy-bridge wait "$TASK_ID" --timeout 0 --json
 agy-bridge wait "$TASK_ID" --timeout 60 --json
+agy-bridge status "$TASK_ID" --json
 ```
 
-如果需要新会话，使用 `start --project "$PROJECT_ID" --stdin`，可指定 `--environment` 和 `--model neon-xhigh`。完整命令和返回约定见[系统设计](docs/design.md#2-对外契约)。
+完整命令、参数和返回字段见[系统设计](docs/design.md#2-对外契约)及[实现手册](docs/implementation/README.md)。
 
-## 当前进度
+## 行为约定
 
-已在 Antigravity Server 2.43.1 上用临时 Sidecar 验证了两条路径。在已有项目中新建会话后，桌面端会自动显示。续发消息可以显示为普通用户输入。在用户手动创建的会话中，Neon High 和 XHigh 已接续完成两轮代码修改和测试。
+- **审批与人工操作。** Bridge 不代替用户批准、拒绝、取消、归档或删除，也不改变执行权限。需要审批或人工处理时，桌面 App 中完成操作；只有在观察证据中存在明确待处理信号时才报告 `needs_input`，没有信号时保持真实运行状态。允许后继续、拒绝后模型正常解释可以作为 `completed` 交付；正在取消只有结合取消记录、停止、无续行和无新插话才可判为 `canceled`，不交付中间文本。仍有后台命令时禁止向同一会话续发。
+- **超时与重等。** `wait --timeout` 默认 30 秒，`0` 为立即检查。单次等待超时退出码为 0，返回 `wait_outcome=timeout`，不取消任务、不改变任务状态、不增加发送次数；之后可用同一个任务 ID 再次 `wait`。CLI 对 `wait` 的响应等待时间会覆盖所请求超时并留出余量。
+- **分页。** `projects` 和 `sessions` 的 `--page-size` 为 1–100，默认 20；通过 `next_cursor` 翻页，`next_cursor=null` 才表示来源已翻完。`status TASK_ID` 支持 `--offset` 和 `--limit`，按 Unicode 码点分页，`limit` 为 1–16,384，默认 4,096；重复查询旧任务返回稳定快照，不受后续会话记录变化影响。
+- **模型与回退。** `neon-high`、`neon-xhigh` 分别展开为完整模型 ID；省略 `--model` 时不传模型，不强制改成默认值。任务记录 `requested_model`、`observed_models`，最终回复的模型作为 `actual_model`；实际模型与请求不一致时保留回复并给出 `model_mismatch` 警告。模型被明确拒绝时任务为 `rejected / failed`，不切换模型重试；任何投递未知或超时都不授权自动重发。
+- **禁用、重启与失联恢复。** 插件必须由用户在 App 中启用或停用；停用或 Sidecar 退出会关闭本机监听并结束或中断等待，已建立连接尽力返回 `unavailable`，否则按 EOF 处理。新 Sidecar 实例不恢复旧任务，旧任务 ID 返回 `task_unavailable`（退出码 3），不能用新会话结果代替旧任务。Server 失联但 Sidecar 存活时，在途任务保留已有事实与快照并标 `stale=true`，暂停新的上游写入；恢复后只读核对项目、环境、会话 ID、输入边界和记录连续性，无法证明连续时保持未知。已完成的旧结果仍可读取；不会擅自重发或把其他会话当作目标。
+- **隐私与安全。** 只调用公开的 `ConversationService` 三个方法和随附 `agentapi send-message --as-user`，不读取 Antigravity 数据库、不调用私有 RPC、不修改全局配置。返回的标题、摘要、模型、诊断和最终正文都会检查是否包含已知服务凭据：命中时阻止相应字段返回，完整回复命中时报 `uncertain / sensitive_result` 且不返回正文。日志只记录稳定错误码和计数，不记录环境变量、请求正文、原始上游错误或记录内容；人读输出转义 ESC 和危险控制字符。
+- **进程参数提示。** `agentapi` 续发会短暂把任务正文作为子进程参数传递，同一主机上具备相应权限的用户可能通过进程列表看到；请勿在任务正文中放入不希望在主机内暴露的敏感信息。CLI 入口本身从标准输入读取正文，不把正文放进 CLI 命令行。
 
-目前尚未发布可用的 CLI 和配套插件。首版不读取 Antigravity 数据库，也不调用未公开的 Language Server RPC。后台命令运行期间会话可能显示空闲，用户取消时也可能缺少通知。无法确认执行结果时，Bridge 应保留可供核对的任务信息，避免把进度或其他轮次的回复交给调用方。
+退出码：`0` 成功或拿到任务快照（未知、已建、失败、取消、等待超时均继续看业务字段）；`2` 参数/正文/编码错误；`3` 业务拒绝、任务不可用或请求冲突；`4` 连接、权限、协议、传输或上游不可用；`130` 用户 Ctrl-C 中断本次调用，不自动重试。派发在写出请求后断开时，错误中尽力附带预分配 `task_id` 和 `delivery="unknown"`，只能查询原 ID。
+
+## 验证
+
+离线测试使用临时 HOME、本地模拟 HTTP/Unix 服务、模拟 `agentapi` 和真实 Hook 子进程，不访问真实 Antigravity 或用户配置：
+
+```bash
+python3 -B -m unittest discover -s tests -v
+bash -n scripts/install.sh
+```
+
+其中 `tests/test_recovery.py` 覆盖失联恢复、等待断线/终止和重启拒绝旧 ID；`tests/test_limits.py` 覆盖并发连接、文件读取并发、字节预算、极限转义与凭据阻断；`tests/test_install.py` 覆盖隔离 HOME 下的安装、冲突/链接拒绝、失败保留旧版本、停用检查和重复卸载。真机 A1–A9 验收仍由用户在独立授权项目中逐项完成并记录，未执行项不能计为通过。
 
 详见[需求文档](docs/requirements.md)、[系统设计](docs/design.md)、[首版实现计划](docs/implementation/README.md)、[联调记录与验证计划](docs/validation.md)和[文档索引](docs/README.md)。

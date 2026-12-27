@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from hook import Stop
+import limits
 
 EVENT_GAP = "event_gap"
-MAX_PENDING_EVENTS = 64
-MAX_SEEN_EVENTS = 1024
+MAX_PENDING_EVENTS = limits.MAX_PENDING_EVENTS
+MAX_SEEN_EVENTS = limits.MAX_SEEN_EVENTS
 
 TERMINAL_STATES = frozenset({"completed", "canceled", "failed"})
 FAILURE_REASONS = frozenset({

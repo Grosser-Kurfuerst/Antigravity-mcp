@@ -11,7 +11,9 @@ import sys
 import time
 
 import conversations
+import limits as limits_cfg
 import observation
+import privacy
 import targets
 import transcript
 from agentapi import send_message as agentapi_send_message
@@ -22,6 +24,7 @@ from ipc import (
     STOP_LIMIT,
     IpcError,
     check_peer,
+    encode_frame,
     listeners,
     read_frame,
     write_frame,
@@ -37,9 +40,9 @@ from tasks import (
 from transcript import Baseline, TranscriptError
 
 PROTOCOL_VERSION = 1
-MAX_PROMPT_BYTES = 64 * 1024
-MAX_TITLE_BYTES = 512
-MAX_CURSOR_BYTES = 1024
+MAX_PROMPT_BYTES = limits_cfg.MAX_PROMPT_BYTES
+MAX_TITLE_BYTES = limits_cfg.MAX_TITLE_BYTES
+MAX_CURSOR_BYTES = limits_cfg.MAX_CURSOR_BYTES
 MAX_INT = 2**31 - 1
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 TASK_RE = re.compile(r"[a-f0-9]{32}\.[a-f0-9]{32}")
@@ -53,7 +56,7 @@ MODEL_ALIASES = {
 MESSAGES = {
     "invalid_request": "请求格式或参数无效。",
     "not_implemented": "当前阶段尚未实现该操作。",
-    "protocol_mismatch": "协议版本或实例不匹配。",
+    "protocol_mismatch": "协议版本或实例不匹配，请同时更新 CLI 与插件。",
     "target_unavailable": "目标会话不存在或不可用。",
     "target_unverified": "无法核实目标会话。",
     "target_mismatch": "目标与预期不一致。",
@@ -245,6 +248,8 @@ class Sidecar:
                               else self._start_observation),
         )
         self.cursors = CursorStore(limits=self.manager.limits, clock=self.manager.clock)
+        self._read_semaphore = asyncio.Semaphore(limits_cfg.MAX_FILE_READS)
+        self._active_controls = 0
 
     def _start_observation(self, record, slot, inbox):
         try:
@@ -254,7 +259,8 @@ class Sidecar:
         if not callable(getattr(reader, "refresh", None)):
             return None
         observer = observation.Observation(
-            self.manager, record, slot, inbox, reader, self._get)
+            self.manager, record, slot, inbox, reader, self._get,
+            read_semaphore=self._read_semaphore)
         return asyncio.create_task(observer.run(),
                                    name=f"observe-{record.conversation_id}")
 
@@ -355,7 +361,8 @@ class Sidecar:
             return await self._execute(op, args, request_id, task_id)
 
         try:
-            return await self.manager.execute(op, args, request_id, runner)
+            result = await self.manager.execute(op, args, request_id, runner)
+            return privacy.sanitize_data(result)
         except TaskError as exc:
             if isinstance(exc, SidecarError):
                 raise
@@ -590,15 +597,29 @@ class Sidecar:
             if not manager.known_before(conversation_id, window.opened_ns):
                 raise SidecarError("busy")
 
+    def _ensure_write_upstream(self) -> None:
+        if self.manager.stale_active():
+            raise SidecarError("upstream_unavailable")
+
+    def shutdown(self) -> None:
+        self.manager.shutdown()
+        for slot in list(self.manager.slots.values()):
+            slot.wake.set()
+
     async def _execute_start(self, args: dict, request_id: str, task_id: str) -> dict:
         project_id = args["project_id"]
         prompt = args["prompt"]
         environment_id = args.get("environment_id")
         title = args.get("title")
         model = _expand_model(args.get("model"))
+        self._ensure_write_upstream()
         await self._resolve_project(project_id, environment_id, need_environment=True)
         if self.manager.active_task_count() >= self.manager.limits.max_active_tasks:
             raise SidecarError("resource_limit")
+        try:
+            self.manager.ensure_result_capacity()
+        except TaskError as exc:
+            raise SidecarError(exc.code, exc.message) from None
         record = None
         window = None
         try:
@@ -610,13 +631,25 @@ class Sidecar:
         except asyncio.CancelledError:
             if window is not None:
                 self.manager.close_create_window(task_id)
+            if record is not None:
+                self.manager.release_result(task_id)
+            raise
+        except TaskError:
+            if window is not None:
+                self.manager.close_create_window(task_id)
+            self.manager.release_result(task_id)
             raise
         except Exception:
-            self.manager.close_create_window(task_id)
+            if window is not None:
+                self.manager.close_create_window(task_id)
+            if record is None:
+                self.manager.release_result(task_id)
+                raise SidecarError("resource_limit") from None
             record.delivery = "unknown"
             record.state = "uncertain"
             record.reason = "transport_error"
             record.last_observed_at = self.manager.timestamp()
+            self.manager.release_result(task_id)
             self.manager.wake_task_waiters(task_id)
             return snapshot(record)
         if receipt.kind == "not_sent":
@@ -638,6 +671,7 @@ class Sidecar:
                 record.state = "uncertain"
                 record.reason = receipt.reason or "missing_id"
             record.last_observed_at = self.manager.timestamp()
+            self.manager.release_result(task_id)
             self.manager.wake_task_waiters(task_id)
             return snapshot(record)
         window = self.manager.close_create_window(task_id)
@@ -654,6 +688,7 @@ class Sidecar:
             record.state = "uncertain"
             record.reason = "binding_conflict"
             record.last_observed_at = self.manager.timestamp()
+            self.manager.release_result(task_id)
             self.manager.wake_task_waiters(task_id)
             raise SidecarError("binding_conflict", extra={
                 "task_id": task_id, "conversation_id": cid}) from None
@@ -693,19 +728,28 @@ class Sidecar:
                 record.state = "uncertain"
                 record.reason = "target_mismatch"
                 slot.activity = "unknown"
+                self.manager.release_result(task_id)
                 self.manager.wake_task_waiters(task_id)
                 return snapshot(record)
             target_verified = True
         if not target_verified:
             record.delivery = "created_only"
+            record.last_observed_at = self.manager.timestamp()
+            slot.activity = "unknown"
             if receipt.kind == "initial_rejected":
                 record.state = "failed"
                 record.reason = receipt.reason or "initial_rejected"
+                self.manager.release_result(task_id)
+                self.manager.wake_task_waiters(task_id)
+                return snapshot(record)
+            record.state = "uncertain"
+            record.reason = verification_error or receipt.reason or "target_unverified"
+            if verification_error in ("upstream_unavailable", "transport_error"):
+                # 已返回会话 ID 但目标核实暂不可用：保留占位与 Hook，只读重试原 ID。
+                record.stale = True
+                self.manager.begin_observation(record, slot, inbox)
             else:
-                record.state = "uncertain"
-                record.reason = verification_error or receipt.reason or "target_unverified"
-            slot.activity = "unknown"
-            record.last_observed_at = self.manager.timestamp()
+                self.manager.release_result(task_id)
             self.manager.wake_task_waiters(task_id)
             return snapshot(record)
         if receipt.kind == "accepted":
@@ -718,6 +762,7 @@ class Sidecar:
             record.state = "failed"
             record.reason = receipt.reason or "initial_rejected"
             slot.activity = "unknown"
+            self.manager.release_result(task_id)
         else:
             record.delivery = "created_only"
             record.state = "uncertain"
@@ -735,6 +780,7 @@ class Sidecar:
         prompt = args["prompt"]
         if prompt.startswith("-"):
             raise SidecarError("invalid_request", "正文不能以连字符开头。")
+        self._ensure_write_upstream()
         model = _expand_model(args.get("model"))
         expected_project_id = args.get("expected_project_id")
         expected_env_present = "expected_environment_id" in args
@@ -759,7 +805,8 @@ class Sidecar:
                 raise SidecarError("activity_unknown")
             reader = self._reader_factory(conversation_id)
             try:
-                baseline = await asyncio.to_thread(reader.baseline)
+                async with self._read_semaphore:
+                    baseline = await asyncio.to_thread(reader.baseline)
             except TranscriptError as exc:
                 raise SidecarError("activity_unknown", exc.message) from None
             except Exception:
@@ -782,7 +829,8 @@ class Sidecar:
             if latest.run_state != "RUN_STATE_IDLE":
                 raise SidecarError("activity_unknown")
             try:
-                await asyncio.to_thread(reader.verify_unchanged, baseline)
+                async with self._read_semaphore:
+                    await asyncio.to_thread(reader.verify_unchanged, baseline)
             except TranscriptError as exc:
                 raise SidecarError("activity_unknown", exc.message) from None
             except Exception:
@@ -799,9 +847,13 @@ class Sidecar:
                                        latest.project_id)
             if self.manager.active_task_count() >= self.manager.limits.max_active_tasks:
                 raise SidecarError("resource_limit")
-            record = self.manager.create_task(
-                task_id, "send", request_id, latest.project_id,
-                latest.environment_id, model, prompt)
+            try:
+                self.manager.create_task(
+                    task_id, "send", request_id, latest.project_id,
+                    latest.environment_id, model, prompt)
+            except TaskError as exc:
+                raise SidecarError(exc.code, exc.message) from None
+            record = self.manager.tasks[task_id]
             record.conversation_id = conversation_id
             record.project_id = latest.project_id
             record.environment_id = latest.environment_id
@@ -833,6 +885,7 @@ class Sidecar:
         record.delivery = "unknown"
         record.state = "uncertain"
         record.reason = "target_mismatch"
+        self.manager.release_result(record.task_id)
         record.actual_model = None
         record.observed_models = []
         record.input_step = None
@@ -952,6 +1005,17 @@ class Sidecar:
 
     async def handle_control(self, reader: asyncio.StreamReader,
                              writer: asyncio.StreamWriter) -> None:
+        if self._active_controls >= limits_cfg.MAX_CONTROL_CONNECTIONS:
+            await _close_writer(writer)
+            return
+        self._active_controls += 1
+        try:
+            await self._handle_control(reader, writer)
+        finally:
+            self._active_controls -= 1
+
+    async def _handle_control(self, reader: asyncio.StreamReader,
+                              writer: asyncio.StreamWriter) -> None:
         try:
             try:
                 async with asyncio.timeout(2):
@@ -1029,7 +1093,18 @@ class Sidecar:
         except Exception:
             _log("error code=internal_error")
             return error("upstream_unavailable")
-        return {"version": PROTOCOL_VERSION, "ok": True, "data": data}
+        payload = {
+            "version": PROTOCOL_VERSION,
+            "ok": True,
+            "data": privacy.sanitize_data(data),
+        }
+        try:
+            encode_frame(payload, CONTROL_LIMIT)
+        except IpcError as exc:
+            if exc.code == "resource_limit":
+                return error("resource_limit", "响应内容过大，请降低分页大小后重试。")
+            return error("protocol_mismatch")
+        return payload
 
     async def handle_stop(self, reader: asyncio.StreamReader,
                           writer: asyncio.StreamWriter) -> None:
@@ -1123,6 +1198,7 @@ async def _run() -> None:
                 upstream = "unavailable"
             _log(f"ready version={PROTOCOL_VERSION} capabilities=control,stop upstream={upstream}")
             await stop_event.wait()
+            app.shutdown()
             control_server.close()
             stop_server.close()
             pending = list(tasks)

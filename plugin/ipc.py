@@ -14,9 +14,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-CONTROL_LIMIT = 1024 * 1024
-STOP_LIMIT = 2 * 1024
-MAX_SUN_PATH = 107
+import limits
+
+CONTROL_LIMIT = limits.CONTROL_FRAME_LIMIT
+STOP_LIMIT = limits.STOP_FRAME_LIMIT
+MAX_SUN_PATH = limits.MAX_SUN_PATH
 
 
 class IpcError(Exception):

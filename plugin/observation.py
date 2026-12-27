@@ -8,6 +8,8 @@ import logging
 import os
 from dataclasses import dataclass, field, replace
 
+import limits
+import privacy
 from observer import (
     Activity,
     Decision,
@@ -28,7 +30,7 @@ from transcript import (
 )
 
 LOGGER = logging.getLogger(__name__)
-BACKOFF = (0.25, 0.5, 1.0, 2.0, 4.0)
+BACKOFF = limits.BACKOFF
 MAX_MISSING_CHECKS = 5
 CLOCK_POLL = 0.05
 WAIT_POLL = 0.05
@@ -77,13 +79,15 @@ class ObservationState:
 
 class Observation:
     def __init__(self, manager, record, slot, inbox: StopInbox, reader,
-                 get_conversation, *, clock=None, backoff=None):
+                 get_conversation, *, clock=None, backoff=None,
+                 read_semaphore=None):
         self.manager = manager
         self.record = record
         self.slot = slot
         self.inbox = inbox
         self.reader = reader
         self.get_conversation = get_conversation
+        self.read_semaphore = read_semaphore
         self.clock = manager.clock if clock is None else clock
         self.backoff = tuple(BACKOFF if backoff is None else backoff)
         baseline = record.baseline if isinstance(record.baseline, Baseline) else None
@@ -109,9 +113,15 @@ class Observation:
         method = getattr(self.reader, name, None)
         if method is None:
             raise TranscriptError("activity_unknown", "记录适配器不支持该操作。")
-        if inspect.iscoroutinefunction(method):
-            return await method(*args)
-        return await asyncio.to_thread(method, *args)
+        semaphore = self.read_semaphore
+        if semaphore is None:
+            if inspect.iscoroutinefunction(method):
+                return await method(*args)
+            return await asyncio.to_thread(method, *args)
+        async with semaphore:
+            if inspect.iscoroutinefunction(method):
+                return await method(*args)
+            return await asyncio.to_thread(method, *args)
 
     async def _getter_call(self):
         value = self.get_conversation(self.record.conversation_id)
@@ -210,9 +220,12 @@ class Observation:
             cand.history_changed = True
             return
         model = row.get("model")
-        if isinstance(model, str) and model:
+        if (isinstance(model, str) and model
+                and not privacy.contains_secret(model)):
             if not any(m == model for _, m in cand.model_steps):
                 cand.model_steps.append((idx, model))
+        elif isinstance(model, str):
+            model = None
 
         if kind == "USER_INPUT":
             if cand.last_canceled_step is not None and idx > cand.last_canceled_step:
@@ -312,9 +325,7 @@ class Observation:
                 else:
                     cand.sensitive_result = False
                     size = len(text.encode("utf-8"))
-                    if (size > self.manager.limits.max_result_bytes
-                            or self.manager.result_bytes_used + size
-                            > self.manager.limits.max_total_result_bytes):
+                    if not self.manager.result_budget_ok(self.record.task_id, size):
                         cand.resource_limit = True
                         cand.reply_text = None
                     else:
@@ -389,7 +400,9 @@ class Observation:
                 if not tools and text.strip():
                     idx = row.get("step_index")
                     cand.reply_step = idx
-                    cand.reply_model = row.get("model") if isinstance(row.get("model"), str) else None
+                    row_model = row.get("model")
+                    cand.reply_model = (row_model if isinstance(row_model, str)
+                                        and not privacy.contains_secret(row_model) else None)
                     cand.result_incomplete = False
                     cand.reply_unresolved_row = None
                     if self._sensitive(text):
@@ -398,9 +411,7 @@ class Observation:
                     else:
                         cand.sensitive_result = False
                         size = len(text.encode("utf-8"))
-                        if (size > self.manager.limits.max_result_bytes
-                                or self.manager.result_bytes_used + size
-                                > self.manager.limits.max_total_result_bytes):
+                        if not self.manager.result_budget_ok(self.record.task_id, size):
                             cand.resource_limit = True
                             cand.reply_text = None
                         else:
@@ -473,6 +484,7 @@ class Observation:
         run_state = None
         fresh_idle = False
         getter_error = None
+        verified_target = None
         try:
             conversation = await self._getter_call()
         except Exception as exc:
@@ -484,12 +496,20 @@ class Observation:
             conv_cid = getattr(conversation, "conversation_id", None)
             conv_project = getattr(conversation, "project_id", None)
             conv_env = getattr(conversation, "environment_id", None)
-            if (conv_cid != self.record.conversation_id
-                    or (self.record.project_id is not None
-                        and conv_project != self.record.project_id)
-                    or (self.record.project_id is not None
-                        and conv_env != self.record.environment_id)):
+            expected_project = self.record.project_id
+            expected_env = self.record.environment_id
+            unverified_start = self.record.project_id is None and self.record.op == "start"
+            if unverified_start:
+                expected_project = self.record.requested_project_id
+                expected_env = self.record.requested_environment_id
+            mismatch = (conv_cid != self.record.conversation_id
+                        or (expected_project is not None
+                            and (conv_project != expected_project
+                                 or conv_env != expected_env)))
+            if mismatch:
                 cand.target_mismatch = True
+            elif unverified_start:
+                verified_target = (conv_project, conv_env)
         # 会话元数据异步读取期间记录若变化，同样丢弃候选。
         if (result is not None and not cand.transcript_missing
                 and isinstance(cand.cursor, TranscriptCursor)
@@ -507,6 +527,7 @@ class Observation:
             "stale": stale,
             "rows_new": rows_new,
             "getter_error": getter_error,
+            "verified_target": verified_target,
             "version": version,
         }
 
@@ -669,6 +690,8 @@ class Observation:
 
     async def _loop(self) -> None:
         while True:
+            if self.manager.closing:
+                return
             if self.manager.slots.get(self.record.conversation_id) is not self.slot:
                 return
             self.cycle += 1
@@ -681,6 +704,8 @@ class Observation:
                 self.state.normal_stop_invalidated = False
             version = self.slot.version
             result = await self._read_cycle(version)
+            if self.manager.closing:
+                return
             if self.manager.slots.get(self.record.conversation_id) is not self.slot:
                 return
             if self.slot.version != version:
@@ -692,12 +717,15 @@ class Observation:
             fresh_idle = result["fresh_idle"]
             stale = result["stale"]
             rows_new = result["rows_new"]
+            verified_target = result.get("verified_target")
+            if stale:
+                verified_target = None
 
             # 版本已在读取后核对；刷新期间的新事件由下一轮合并。
             if (cand.reply_step is not None and cand.reply_text is not None
-                    and self.manager.result_bytes_used
-                    + len(cand.reply_text.encode("utf-8"))
-                    > self.manager.limits.max_total_result_bytes):
+                    and not self.manager.result_budget_ok(
+                        self.record.task_id,
+                        len(cand.reply_text.encode("utf-8")))):
                 cand.resource_limit = True
                 cand.reply_text = None
             stamp = self._stamp(cand, run_state, fresh_idle)
@@ -723,6 +751,15 @@ class Observation:
             if receipt_pending:
                 # 写回执在途：继续增量读取并保留局部证据，但不确认投递、不发布终态、不释放占位。
                 decision = Decision("dispatching", self.record.reason, "busy", None)
+                self.retry_at = None
+            elif stale:
+                # Server 失联：保留在途状态与已有快照，标记 stale，暂停升级、结算与释放。
+                if self.record.state in TERMINAL_TASK_STATES:
+                    decision = decide(base_evidence)
+                else:
+                    activity = "busy" if self.record.state == "dispatching" else "unknown"
+                    decision = Decision(self.record.state, self.record.reason,
+                                        activity, None)
                 self.retry_at = None
             else:
                 decision = decide(base_evidence)
@@ -759,16 +796,19 @@ class Observation:
             conflict_target = bool(base_evidence.target_mismatch)
             # 输入已唯一匹配时确认投递事实；回执在途或目标冲突时禁止自动确认。
             upgrade_delivery = None
-            if (not receipt_pending and not conflict_target
+            if (not receipt_pending and not stale and not conflict_target
                     and cand.input_step is not None
                     and self.record.delivery in (None, "created_only", "unknown")):
                 upgrade_delivery = "accepted"
 
             history_invalid = bool(cand.history_changed)
-            observed_models = ([] if (receipt_pending or conflict_target or history_invalid)
-                               else self._observed_models(cand))
-            actual_model = None
-            if (not receipt_pending and not conflict_target and not history_invalid
+            if stale:
+                observed_models = list(self.record.observed_models)
+            else:
+                observed_models = ([] if (receipt_pending or conflict_target or history_invalid)
+                                   else self._observed_models(cand))
+            actual_model = self.record.actual_model if stale else None
+            if (not receipt_pending and not stale and not conflict_target and not history_invalid
                     and cand.reply_step is not None and cand.input_step is not None
                     and cand.reply_step == cand.last_step
                     and not cand.ambiguous_input):
@@ -779,29 +819,29 @@ class Observation:
                 warnings.append("model_mismatch")
 
             result_text = None
-            reply_step = None
-            if (not receipt_pending
+            reply_step = self.record.reply_step if stale else None
+            if (not receipt_pending and not stale
                     and decision.state == "completed"
                     and decision.candidate_reply_step is not None
                     and cand.reply_text is not None):
                 result_text = cand.reply_text
                 reply_step = decision.candidate_reply_step
-            elif not receipt_pending and decision.state == "completed":
+            elif not receipt_pending and not stale and decision.state == "completed":
                 decision = replace(decision, state="uncertain",
                                    reason="result_incomplete", activity="unknown",
                                    candidate_reply_step=None)
-            elif (not receipt_pending
+            elif (not receipt_pending and not stale
                   and cand.reply_step is not None
                   and not cand.ambiguous_input and not conflict_target
                   and not history_invalid
                   and decision.state in ("uncertain", "canceled", "failed")):
                 reply_step = cand.reply_step
 
-            release = (not receipt_pending
+            release = (not receipt_pending and not stale
                        and decision.activity == "clear" and (
                            decision.state in TERMINAL_TASK_STATES
                            or decision.reason in ("ambiguous_input", "sensitive_result")))
-            if (not receipt_pending
+            if (not receipt_pending and not stale
                     and self.record.state in TERMINAL_TASK_STATES
                     and self.record.state == "failed"
                     and self.record.reason in ("initial_rejected", "first_input_rejected",
@@ -825,6 +865,7 @@ class Observation:
                 or observed_models != self.record.observed_models
                 or warnings != self.record.warnings
                 or self.record.pending_background != len(cand.pending)
+                or (verified_target is not None and self.record.project_id is None)
                 or self.slot.background != set(cand.pending)
                 or self.slot.last_notice_step != cand.last_notice_step
                 or self.slot.activity != decision.activity
@@ -847,6 +888,7 @@ class Observation:
                     actual_model=actual_model,
                     warnings=warnings,
                     pending_background=len(cand.pending),
+                    verified_target=verified_target,
                     background=set(cand.pending),
                     last_notice_step=cand.last_notice_step,
                     run_state=run_state,
@@ -861,6 +903,9 @@ class Observation:
             now = self.clock()
             if self.retry_at is not None:
                 deadline = self.retry_at
+            elif stale:
+                index = min(self.poll_count, len(self.backoff) - 1)
+                deadline = now + self.backoff[index]
             elif (decision.state == "uncertain"
                   and decision.reason in MISSING_REASONS):
                 deadline = now + self.backoff[-1]
@@ -895,6 +940,8 @@ async def wait_task(manager, task_id: str, timeout_seconds: int) -> dict:
     manager.request_recheck(task_id)
     first = True
     while True:
+        if manager.closing:
+            raise TaskError("unavailable", "本机服务不可用。")
         record = manager.get_task(task_id)
         state = record.state
         if state == "completed":

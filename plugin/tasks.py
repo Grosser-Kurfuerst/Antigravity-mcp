@@ -12,6 +12,8 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+import limits
+import privacy
 from hook import Stop
 from observer import StopInbox
 from transcript import Baseline
@@ -22,7 +24,7 @@ ACTIVE_TASK_STATES = frozenset({
     "dispatching", "accepted", "running", "needs_input", "verifying", "uncertain",
 })
 TERMINAL_TASK_STATES = frozenset({"completed", "canceled", "failed"})
-MAX_CREATE_WINDOW_STOPS = 64
+MAX_CREATE_WINDOW_STOPS = limits.MAX_CREATE_WINDOW_STOPS
 
 
 class TaskError(Exception):
@@ -36,12 +38,12 @@ class TaskError(Exception):
 
 @dataclass(frozen=True)
 class Limits:
-    max_active_tasks: int = 16
-    max_requests: int = 1024
-    max_cursors: int = 256
-    cursor_idle_seconds: float = 600.0
-    max_result_bytes: int = 4 * 1024 * 1024
-    max_total_result_bytes: int = 64 * 1024 * 1024
+    max_active_tasks: int = limits.MAX_ACTIVE_TASKS
+    max_requests: int = limits.MAX_REQUESTS
+    max_cursors: int = limits.MAX_CURSORS
+    cursor_idle_seconds: float = limits.CURSOR_IDLE_SECONDS
+    max_result_bytes: int = limits.MAX_RESULT_BYTES
+    max_total_result_bytes: int = limits.MAX_TOTAL_RESULT_BYTES
 
 
 @dataclass
@@ -252,7 +254,9 @@ class TaskManager:
         self.known_conversations: dict[str, int] = {}
         self.session_activity: dict[str, str] = {}
         self.result_bytes_used = 0
+        self._result_reservations: dict[str, int] = {}
         self._orphan_waiters: dict[str, set] = {}
+        self.closing = False
         self._generation = 0
         self._last_slot_version = 0
 
@@ -287,6 +291,56 @@ class TaskManager:
     def active_task_count(self) -> int:
         return sum(1 for record in self.tasks.values()
                    if record.state in ACTIVE_TASK_STATES)
+
+    def reserved_result_bytes(self) -> int:
+        return sum(self._result_reservations.values())
+
+    def _reservation_size(self) -> int:
+        return min(self.limits.max_result_bytes, self.limits.max_total_result_bytes)
+
+    def ensure_result_capacity(self) -> None:
+        need = self._reservation_size()
+        if (self.result_bytes_used + self.reserved_result_bytes() + need
+                > self.limits.max_total_result_bytes):
+            raise TaskError("resource_limit", "结果快照空间不足，请稍后重试。")
+
+    def _reserve_result(self, task_id: str) -> None:
+        self.ensure_result_capacity()
+        self._result_reservations[task_id] = self._reservation_size()
+
+    def _release_result(self, task_id: str) -> None:
+        self._result_reservations.pop(task_id, None)
+
+    def release_result(self, task_id: str) -> None:
+        self._release_result(task_id)
+
+    def result_budget_ok(self, task_id: str, size: int) -> bool:
+        if size < 0 or size > self.limits.max_result_bytes:
+            return False
+        others = sum(value for key, value in self._result_reservations.items()
+                     if key != task_id)
+        return (self.result_bytes_used + others + size
+                <= self.limits.max_total_result_bytes)
+
+    def stale_active(self) -> bool:
+        for record in self.tasks.values():
+            if record.state in ACTIVE_TASK_STATES and record.stale:
+                return True
+        for slot in self.slots.values():
+            record = self.tasks.get(slot.task_id)
+            if record is not None and record.stale:
+                return True
+        return False
+
+    def shutdown(self) -> None:
+        self.closing = True
+        for record in list(self.tasks.values()):
+            self._wake_waiters(record.task_id)
+        for task_id in list(self._orphan_waiters):
+            for event in list(self._orphan_waiters.get(task_id, ())):
+                event.set()
+        for slot in list(self.slots.values()):
+            slot.wake.set()
 
     def _raise_entry_error(self, entry: RequestEntry) -> None:
         if entry.error is not None:
@@ -359,6 +413,7 @@ class TaskManager:
                     project_id: str, environment_id: str | None,
                     model: str | None, prompt: str) -> TaskRecord:
         length, digest = self.digest_input(prompt)
+        self._reserve_result(task_id)
         record = TaskRecord(
             task_id=task_id,
             op=op,
@@ -374,7 +429,9 @@ class TaskManager:
         return record
 
     def remove_task(self, task_id: str) -> None:
+        self._wake_waiters(task_id)
         self.tasks.pop(task_id, None)
+        self._release_result(task_id)
 
     def reserve(self, conversation_id: str, request_id: str) -> Reservation:
         slot = self.slots.get(conversation_id)
@@ -459,6 +516,7 @@ class TaskManager:
         slot = self.slots.get(conversation_id)
         if slot is not None and slot.task_id == task_id:
             self.slots.pop(conversation_id, None)
+            self._release_result(task_id)
             if slot.inbox is not None and self.inboxes.get(conversation_id) is slot.inbox:
                 self.inboxes.pop(conversation_id, None)
             if activity is not None:
@@ -538,6 +596,7 @@ class TaskManager:
                            actual_model: str | None = None,
                            warnings: list[str] | None = None,
                            pending_background: int | None = None,
+                           verified_target: tuple[str, str | None] | None = None,
                            background: set[str] | None = None,
                            last_notice_step: int | None = None,
                            run_state: str | None = None,
@@ -553,17 +612,25 @@ class TaskManager:
         if cid is not None:
             self.session_activity[cid] = activity
         if record.state in TERMINAL_TASK_STATES:
+            self._release_result(record.task_id)
             slot.version = self._new_slot_version()
             self._wake_waiters(record.task_id)
             if release and cid is not None:
                 self.release_slot(cid, record.task_id, activity=activity)
             return
+        if verified_target is not None and record.project_id is None:
+            record.project_id, record.environment_id = verified_target
         if delivery is not None:
             record.delivery = delivery
         if state == "completed" and result_text is not None:
+            self._release_result(record.task_id)
             size = len(result_text.encode("utf-8"))
-            if (size > self.limits.max_result_bytes
-                    or self.result_bytes_used + size > self.limits.max_total_result_bytes):
+            if privacy.contains_secret(result_text):
+                state = "uncertain"
+                reason = "sensitive_result"
+                result_text = None
+                reply_step = None
+            elif not self.result_budget_ok(record.task_id, size):
                 state = "uncertain"
                 reason = "resource_limit"
                 result_text = None
@@ -576,6 +643,11 @@ class TaskManager:
             record.reply_step = reply_step
         record.state = state
         record.reason = reason
+        if state in TERMINAL_TASK_STATES or (
+                state == "uncertain" and reason in (
+                    "resource_limit", "sensitive_result", "target_mismatch",
+                    "ambiguous_input", "history_changed", "event_gap")):
+            self._release_result(record.task_id)
         if input_step is not None:
             record.input_step = input_step
         if observed_models is not None:
