@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import os
@@ -35,11 +36,21 @@ def wrapper_path(home: Path) -> Path:
     return home / ".local" / "bin" / "agy-bridge"
 
 
+def regular_files_snapshot(root: Path) -> dict[str, bytes]:
+    snapshot: dict[str, bytes] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise AssertionError(f"快照目录中出现符号链接: {path}")
+        if path.is_file():
+            snapshot[path.relative_to(root).as_posix()] = path.read_bytes()
+    return snapshot
+
+
 class InstallTests(unittest.TestCase):
     def test_install_help_entry_manifests_and_idempotent_uninstall(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
-            home = base / "home with space 'and;semi'"
+            home = base / "home with space 'and;semi' $dollar \"dq\""
             home.mkdir()
             cwd = base / "another cwd"
             cwd.mkdir()
@@ -55,11 +66,30 @@ class InstallTests(unittest.TestCase):
             manifest = json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))
             self.assertIs(manifest["disabled"], True)
 
+            # 安装入口固定到该 HOME 的插件绝对路径，不探测 ~/.local/plugin 等其他目录。
+            foreign_local = home / ".local" / "plugin"
+            foreign_local.mkdir(parents=True)
+            (foreign_local / "__main__.py").write_text(
+                "print('FOREIGN-LOCAL-PACKAGE')\n", encoding="utf-8")
+            foreign_pythonpath = base / "foreign-pythonpath"
+            foreign_pythonpath.mkdir()
+            (foreign_pythonpath / "__main__.py").write_text(
+                "print('FOREIGN-PYTHONPATH')\n", encoding="utf-8")
+            wrapper_text = wrapper.read_text(encoding="utf-8")
+            self.assertIn(".gemini/config/plugins/antigravity-bridge", wrapper_text)
+            self.assertNotIn("../plugin", wrapper_text)
+            self.assertNotIn(".local/plugin", wrapper_text)
+            self.assertNotIn("script_dir", wrapper_text)
+            self.assertNotIn("$0", wrapper_text)
+
             help_result = subprocess.run(
-                [str(wrapper), "--help"], cwd=str(cwd), env=make_env(home),
+                [str(wrapper), "--help"], cwd=str(cwd),
+                env=make_env(home, {"PYTHONPATH": str(foreign_pythonpath)}),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
             self.assertEqual(help_result.returncode, 0, help_result.stderr)
             self.assertEqual(help_result.stderr, b"")
+            self.assertNotIn(b"FOREIGN-LOCAL-PACKAGE", help_result.stdout)
+            self.assertNotIn(b"FOREIGN-PYTHONPATH", help_result.stdout)
             for command in (b"projects", b"sessions", b"start", b"send", b"status", b"wait"):
                 self.assertIn(command, help_result.stdout)
 
@@ -116,10 +146,83 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(removed.returncode, 0, removed.stderr.decode())
             self.assertFalse(plugin.exists())
             self.assertFalse(wrapper.exists())
+            self.assertTrue(foreign_local.is_dir())
             self.assertTrue((home / ".gemini" / "config" / "projects" / "p1.json").is_file())
             again = run_install(home, "uninstall", cwd=cwd)
             self.assertEqual(again.returncode, 0, again.stderr.decode())
             self.assertTrue((home / ".gemini" / "config" / "projects" / "p1.json").is_file())
+
+    def test_generated_wrapper_pins_plugin_and_checks_home_uid_and_context(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home $price 'quoted' with space"
+            home.mkdir()
+            installed = run_install(home, "install")
+            self.assertEqual(installed.returncode, 0, installed.stderr.decode())
+            wrapper = wrapper_path(home)
+
+            fake_local_pkg = home / ".local" / "plugin"
+            fake_local_pkg.mkdir(parents=True)
+            (fake_local_pkg / "__main__.py").write_text(
+                "print('FOREIGN-LOCAL-PACKAGE')\n", encoding="utf-8")
+            fake_cwd = base / "cwd with space" / "plugin"
+            fake_cwd.mkdir(parents=True)
+            (fake_cwd / "__main__.py").write_text(
+                "print('FOREIGN-CWD-PACKAGE')\n", encoding="utf-8")
+            fake_site = base / "fake-site"
+            fake_site.mkdir()
+            (fake_site / "__main__.py").write_text(
+                "print('FOREIGN-PYTHONPATH')\n", encoding="utf-8")
+            ok = subprocess.run(
+                [str(wrapper), "--help"],
+                cwd=str(fake_cwd.parent),
+                env=make_env(home, {"PYTHONPATH": str(fake_site)}),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn(b"usage: agy-bridge", ok.stdout)
+            self.assertNotIn(b"FOREIGN-", ok.stdout)
+
+            # HOME 不是安装时记录的绝对路径时拒绝运行。
+            other_home = base / "other-home"
+            other_home.mkdir()
+            wrong_home = subprocess.run(
+                [str(wrapper), "--help"], cwd=str(home),
+                env=make_env(other_home), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(wrong_home.returncode, 4)
+            self.assertIn(b"HOME", wrong_home.stderr)
+            self.assertNotIn(b"FOREIGN-", wrong_home.stdout)
+            relative_env = make_env(home)
+            relative_env["HOME"] = "relative/home"
+            relative = subprocess.run(
+                [str(wrapper), "--help"], cwd=str(home), env=relative_env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(relative.returncode, 4)
+
+            # 当前 UID 不是安装时 UID 时拒绝运行（通过 PATH 中的伪造 id 模拟）。
+            fake_bin = base / "fake-bin"
+            fake_bin.mkdir()
+            fake_id = fake_bin / "id"
+            fake_id.write_text("#!/bin/sh\nprintf '65534\\n'\n", encoding="utf-8")
+            fake_id.chmod(0o755)
+            uid_env = make_env(home)
+            uid_env["PATH"] = f"{fake_bin}:{uid_env['PATH']}"
+            wrong_uid = subprocess.run(
+                [str(wrapper), "--help"], cwd=str(home), env=uid_env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(wrong_uid.returncode, 4)
+            self.assertIn("当前用户", wrong_uid.stderr.decode())
+            self.assertNotIn(b"FOREIGN-", wrong_uid.stdout)
+
+            # 源码树入口同样只接受绝对 HOME，并使用 -I -B 从相邻 ../plugin 加载。
+            source_env = make_env(home)
+            source_env["HOME"] = "relative/home"
+            source = subprocess.run(
+                [str(ROOT / "bin" / "agy-bridge"), "--help"], cwd=str(home),
+                env=source_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=10)
+            self.assertEqual(source.returncode, 4)
+            self.assertTrue((home / ".local" / "plugin" / "__main__.py").is_file())
 
     def test_install_rejects_foreign_files_same_name_and_symlinks(self):
         with tempfile.TemporaryDirectory() as td:
@@ -174,7 +277,22 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), "target")
             self.assertFalse(plugin_dir(home4).exists())
 
-    def test_upgrade_rejects_local_modification_preserves_old_on_failure_and_disabled(self):
+            # 插件目录存在但为空且 CLI 入口是其他同名普通文件时，不得覆盖命令。
+            home5 = base / "h5"
+            home5.mkdir()
+            empty_plugin = plugin_dir(home5)
+            empty_plugin.mkdir(parents=True)
+            wrapper5 = wrapper_path(home5)
+            wrapper5.parent.mkdir(parents=True)
+            wrapper5.write_text("foreign wrapper in empty plugin case", encoding="utf-8")
+            result = run_install(home5, "install")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(wrapper5.read_text(encoding="utf-8"),
+                             "foreign wrapper in empty plugin case")
+            self.assertTrue(empty_plugin.is_dir())
+            self.assertEqual(list(empty_plugin.iterdir()), [])
+
+    def test_upgrade_rejects_local_modification_extra_empty_dir_and_disabled(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             first = run_install(home, "install")
@@ -183,6 +301,7 @@ class InstallTests(unittest.TestCase):
             wrapper = wrapper_path(home)
             original_cli = (plugin / "cli.py").read_bytes()
             original_plugin_json = (plugin / "plugin.json").read_bytes()
+            original_manifest = (plugin / ".agy-bridge-files").read_bytes()
 
             def help_ok():
                 result = subprocess.run(
@@ -208,6 +327,16 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(help_ok())
             (plugin / "notes.txt").unlink()
 
+            # 额外非本包空子目录必须拒绝升级并保留原内容。
+            extra_empty = plugin / "extra-empty"
+            (extra_empty / "nested").mkdir(parents=True)
+            extra_result = run_install(home, "install")
+            self.assertNotEqual(extra_result.returncode, 0)
+            self.assertTrue((extra_empty / "nested").is_dir())
+            self.assertEqual((plugin / "cli.py").read_bytes(), original_cli)
+            self.assertTrue(help_ok())
+            shutil.rmtree(extra_empty)
+
             # 升级阶段临时目录创建失败时，旧包和入口保持可用。
             if os.geteuid() != 0:
                 parents = home / ".gemini" / "config" / "plugins"
@@ -221,18 +350,30 @@ class InstallTests(unittest.TestCase):
                 self.assertEqual(
                     (plugin / "cli.py").read_bytes(), original_cli)
 
-            # 插件未停用时拒绝升级与卸载，保留现有文件。
-            (plugin / "plugin.json").write_text(json.dumps({
+            # plugin.json 的 disabled 字段不是默认值时拒绝升级与卸载，
+            # 并说明该字段不能代表 App 实时启用状态。
+            modified_plugin_json = json.dumps({
                 "name": "antigravity-bridge", "displayName": "Antigravity Bridge",
                 "description": "派发并观察指定桌面会话的任务", "disabled": False,
-            }), encoding="utf-8")
+            }).encode("utf-8")
+            (plugin / "plugin.json").write_bytes(modified_plugin_json)
+            manifest_data = json.loads(original_manifest.decode("utf-8"))
+            manifest_data["files"]["plugin.json"] = hashlib.sha256(
+                modified_plugin_json).hexdigest()
+            (plugin / ".agy-bridge-files").write_text(
+                json.dumps(manifest_data, ensure_ascii=False, sort_keys=True) + "\n",
+                encoding="utf-8")
             disabled_install = run_install(home, "install")
             self.assertNotEqual(disabled_install.returncode, 0)
+            self.assertIn("手动停用", disabled_install.stderr.decode())
+            self.assertIn("默认值", disabled_install.stderr.decode())
             disabled_uninstall = run_install(home, "uninstall")
             self.assertNotEqual(disabled_uninstall.returncode, 0)
+            self.assertIn("手动停用", disabled_uninstall.stderr.decode())
             self.assertTrue(plugin.exists())
             self.assertTrue(wrapper.exists())
             (plugin / "plugin.json").write_bytes(original_plugin_json)
+            (plugin / ".agy-bridge-files").write_bytes(original_manifest)
 
             removed = run_install(home, "uninstall")
             self.assertEqual(removed.returncode, 0, removed.stderr.decode())
@@ -265,6 +406,8 @@ class InstallTests(unittest.TestCase):
                 (plugin / "files.py").read_text(encoding="utf-8") + "\n# user modified\n",
                 encoding="utf-8")
             (plugin / "user-note.txt").write_text("user note", encoding="utf-8")
+            user_empty = plugin / "user-empty" / "nested"
+            user_empty.mkdir(parents=True)
 
             removed = run_install(home, "uninstall")
             self.assertEqual(removed.returncode, 0, removed.stderr.decode())
@@ -272,10 +415,12 @@ class InstallTests(unittest.TestCase):
             self.assertIn("# user modified",
                           (plugin / "files.py").read_text(encoding="utf-8"))
             self.assertTrue((plugin / "user-note.txt").is_file())
+            self.assertTrue(user_empty.is_dir())
             self.assertFalse((plugin / "cli.py").exists())
             self.assertFalse((plugin / ".agy-bridge-install").exists())
             self.assertFalse((plugin / ".agy-bridge-files").exists())
             self.assertFalse(wrapper.exists())
+            self.assertFalse((plugin / "sidecars").exists())
             for path in sockets:
                 self.assertFalse(path.exists())
             self.assertTrue((runtime / "user.txt").is_file())
@@ -285,6 +430,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(again.returncode, 0, again.stderr.decode())
             self.assertTrue((plugin / "files.py").is_file())
             self.assertTrue((plugin / "user-note.txt").is_file())
+            self.assertTrue(user_empty.is_dir())
             self.assertTrue((runtime / "user.txt").is_file())
 
         # 用户修改过的 CLI 包装脚本保留，重复卸载安全退出。
@@ -302,6 +448,163 @@ class InstallTests(unittest.TestCase):
             again = run_install(home, "uninstall")
             self.assertEqual(again.returncode, 0, again.stderr.decode())
             self.assertTrue(wrapper.is_file())
+
+    def test_uninstall_rejects_symlinked_subtree_and_manifest_extra_before_deleting(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # 把 sidecars 移到备份后用符号链接替换原位置，卸载必须不跟随链接，
+            # 且在删除任何文件前拒绝。
+            home1 = base / "h1"
+            home1.mkdir()
+            self.assertEqual(run_install(home1, "install").returncode, 0)
+            plugin1 = plugin_dir(home1)
+            wrapper1 = wrapper_path(home1)
+            backup = home1 / "backup-sidecars"
+            os.rename(plugin1 / "sidecars", backup)
+            os.symlink(backup, plugin1 / "sidecars", target_is_directory=True)
+            backup_manifest = backup / "bridge" / "sidecar.json"
+            backup_bytes = backup_manifest.read_bytes()
+            rejected = run_install(home1, "uninstall")
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertTrue((plugin1 / "sidecars").is_symlink())
+            self.assertTrue(backup_manifest.is_file())
+            self.assertEqual(backup_manifest.read_bytes(), backup_bytes)
+            self.assertTrue((plugin1 / "cli.py").is_file())
+            self.assertTrue((plugin1 / ".agy-bridge-install").is_file())
+            self.assertTrue((plugin1 / ".agy-bridge-files").is_file())
+            self.assertTrue(wrapper1.is_file())
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # 清单夹带白名单之外文件时，升级与卸载都必须拒绝且不删除任何内容。
+            home = base / "h2"
+            home.mkdir()
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            plugin = plugin_dir(home)
+            wrapper = wrapper_path(home)
+            smuggled = plugin / "smuggled.txt"
+            smuggled.write_text("extra", encoding="utf-8")
+            manifest_path = plugin / ".agy-bridge-files"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["files"]["smuggled.txt"] = hashlib.sha256(b"extra").hexdigest()
+            manifest_path.write_text(
+                json.dumps(manifest, ensure_ascii=False, sort_keys=True) + "\n",
+                encoding="utf-8")
+            rejected_install = run_install(home, "install")
+            self.assertNotEqual(rejected_install.returncode, 0)
+            rejected_uninstall = run_install(home, "uninstall")
+            self.assertNotEqual(rejected_uninstall.returncode, 0)
+            self.assertTrue(smuggled.is_file())
+            self.assertTrue((plugin / "cli.py").is_file())
+            self.assertTrue((plugin / ".agy-bridge-install").is_file())
+            self.assertTrue(wrapper.is_file())
+
+    def test_uninstall_holds_runtime_lock_until_done(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            plugin = plugin_dir(home)
+            wrapper = wrapper_path(home)
+            runtime = ensure_runtime_dir(home)
+            lock_fd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                blocked_install = run_install(home, "install")
+                self.assertNotEqual(blocked_install.returncode, 0)
+                blocked_uninstall = run_install(home, "uninstall")
+                self.assertNotEqual(blocked_uninstall.returncode, 0)
+                self.assertTrue((plugin / "cli.py").is_file())
+                self.assertTrue((plugin / ".agy-bridge-install").is_file())
+                self.assertTrue(wrapper.is_file())
+            finally:
+                os.close(lock_fd)
+            removed = run_install(home, "uninstall")
+            self.assertEqual(removed.returncode, 0, removed.stderr.decode())
+            self.assertFalse(plugin.exists())
+            self.assertFalse(wrapper.exists())
+            self.assertFalse(runtime.exists())
+
+    def test_upgrade_mid_failure_restores_package_and_wrapper_without_temp_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home"
+            home.mkdir()
+            original = run_install(home, "install")
+            self.assertEqual(original.returncode, 0, original.stderr.decode())
+            plugin = plugin_dir(home)
+            wrapper = wrapper_path(home)
+            old_files = regular_files_snapshot(plugin)
+            old_wrapper = wrapper.read_bytes()
+
+            # 在临时副本中改变新版本内容和入口内容，并只在测试副本中注入
+            # 替换命令之后的失败，不向生产脚本添加环境变量故障开关。
+            repo = base / "repo"
+            shutil.copytree(ROOT / "plugin", repo / "plugin",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            (repo / "bin").mkdir(parents=True)
+            shutil.copy2(ROOT / "bin" / "agy-bridge", repo / "bin" / "agy-bridge")
+            (repo / "scripts").mkdir(parents=True)
+            copied_script = repo / "scripts" / "install.sh"
+            shutil.copy2(SCRIPT, copied_script)
+            with open(repo / "plugin" / "__main__.py", "ab") as stream:
+                stream.write(b"\n# NEW VERSION\n")
+            script_text = copied_script.read_text(encoding="utf-8")
+            wrapper_anchor = (
+                '    lines = [\n'
+                '        "#!/bin/sh",\n'
+                '        "set -eu",\n'
+            )
+            self.assertIn(wrapper_anchor, script_text)
+            script_text = script_text.replace(
+                wrapper_anchor,
+                '    lines = [\n'
+                '        "#!/bin/sh",\n'
+                '        "# NEW-WRAPPER",\n'
+                '        "set -eu",\n',
+                1)
+            fail_anchor = (
+                '                os.replace(stage_wrapper, wrapper)\n'
+                '                installed_new_wrapper = True\n'
+            )
+            self.assertIn(fail_anchor, script_text)
+            script_text = script_text.replace(
+                fail_anchor,
+                fail_anchor
+                + '                raise OSError("injected wrapper replace failure")\n',
+                1)
+            copied_script.write_text(script_text, encoding="utf-8")
+
+            failed = subprocess.run(
+                ["bash", str(copied_script), "install"],
+                cwd=str(repo), env=make_env(home),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("安装失败", failed.stderr.decode())
+            self.assertNotIn("Traceback", failed.stderr.decode())
+            self.assertTrue(plugin.is_dir())
+            self.assertEqual(regular_files_snapshot(plugin), old_files)
+            self.assertNotIn(b"NEW VERSION", (plugin / "__main__.py").read_bytes())
+            self.assertEqual(wrapper.read_bytes(), old_wrapper)
+            self.assertNotIn(b"NEW-WRAPPER", wrapper.read_bytes())
+            self.assertTrue((plugin / "cli.py").is_file())
+
+            help_result = subprocess.run(
+                [str(wrapper), "--help"], cwd=str(home), env=make_env(home),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(help_result.returncode, 0, help_result.stderr)
+            self.assertIn(b"usage: agy-bridge", help_result.stdout)
+
+            plugin_parent = plugin.parent
+            wrapper_parent = wrapper.parent
+            self.assertEqual([entry.name for entry in plugin_parent.iterdir()],
+                             ["antigravity-bridge"])
+            self.assertEqual([entry.name for entry in wrapper_parent.iterdir()],
+                             ["agy-bridge"])
+            for parent in (plugin_parent, wrapper_parent):
+                for entry in parent.iterdir():
+                    self.assertFalse(entry.name.startswith((
+                        ".agy-bridge-stage-", ".antigravity-bridge.bak.",
+                        ".agy-bridge.bak.")))
 
 
 if __name__ == "__main__":

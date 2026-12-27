@@ -1,10 +1,13 @@
 #!/bin/sh
 set -eu
+case "${HOME:-}" in
+    /*) ;;
+    *)
+        printf '%s\n' 'agy-bridge: HOME 必须是绝对路径。' >&2
+        exit 4
+        ;;
+esac
 self=$0
 script_dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)
-if [ -f "$script_dir/../plugin/__main__.py" ]; then
-    plugin_dir=$(CDPATH= cd -- "$script_dir/../plugin" && pwd -P)
-else
-    plugin_dir=$(CDPATH= cd -- "$script_dir/../../.gemini/config/plugins/antigravity-bridge" && pwd -P)
-fi
+plugin_dir=$(CDPATH= cd -- "$script_dir/../plugin" && pwd -P)
 exec python3 -I -B "$plugin_dir" cli "$@"
