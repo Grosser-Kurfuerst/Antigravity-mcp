@@ -59,7 +59,9 @@
 
 选定项目、会话和 worktree 时传确切 ID，不按名称猜测。`start` 省略环境时用项目默认工作区。`send` 省略预期值时仍核对目标会话自身的归属，`--expect-environment default` 用于断言默认工作区。两个列表的 `--page-size` 范围为 1–100，默认 20。`data.items` 返回本页，`data.next_cursor=null` 表示分页结束，`coverage=partial` 另行提示数据源覆盖不完整。
 
-`--stdin` 从标准输入读取 UTF-8 直至 EOF，原文作为 `prompt`，拒绝纯空白、非法编码和 NUL。模型支持 `neon-high`、`neon-xhigh`，分别展开为 `gemini-4-neon-high`、`gemini-4-neon-xhigh`，也可传完整 ID。省略时不传模型，遵循服务规则。记录请求值以及本轮每个可核实的模型 ID，最终回复的 `model` 作为 `actual_model`。别名无法解析或字段缺失时标为未知。完整 ID 不一致时明确警告，保留实际回复，绝不自动重派。
+`--stdin` 从标准输入读取 UTF-8 直至 EOF，原文作为 `prompt`，拒绝纯空白、非法编码和 NUL。当前上游 `agentapi` 续发仍需把正文作为子进程参数传入，具备进程查看权限的本机用户可能看到正文。
+
+模型支持 `neon-high`、`neon-xhigh`，分别展开为 `gemini-4-neon-high`、`gemini-4-neon-xhigh`，也可传完整 ID。省略时不传模型，遵循服务规则。记录请求值以及本轮每个可核实的模型 ID，最终回复的 `model` 作为 `actual_model`。别名无法解析或字段缺失时标为未知。完整 ID 不一致时明确警告，保留实际回复，绝不自动重派。
 
 默认输出便于人阅读。`--json` 模式下，成功响应为 `{"version":1,"ok":true,"data":{...}}`，失败响应为 `{"version":1,"ok":false,"error":{"code":"...","message":"..."}}`。标准输出只有一个 UTF-8 JSON 对象和换行，诊断走标准错误。`--help` 和进程被中断除外。
 
@@ -67,7 +69,7 @@
 | --- | --- | --- |
 | `0` | 成功获得列表或快照，包括任务失败、取消、投递未知或本次等待超时 | 读取 `data.delivery`、`data.state`、`data.wait_outcome` 等适用字段，不能据此断定开发任务通过 |
 | `2` | 参数或输入错误 | 本地修正输入，未派发 |
-| `3` | Sidecar 明确拒绝请求，或查不到有效任务 | 查 `error.code`，如 `busy`、`target_mismatch`、`task_unavailable` |
+| `3` | Sidecar 在提交前拒绝请求，或查不到有效任务 | 查 `error.code`，如 `busy`、`target_mismatch`、`task_unavailable` |
 | `4` | 本机连接、权限、协议或通信错误 | 若请求可能已写出，保留 `error.task_id` 及 `error.delivery="unknown"`，只查询原任务 |
 | `130` | CLI 收到 Ctrl-C | 仅停止本次调用，派发可能已发生，不能自动重发 |
 
@@ -92,9 +94,9 @@
 ```
 
 - `environment_id=null` 表示已核对的默认工作区。实际归属尚未核实时省略该字段，单列请求的目标。按会话查询只返回当前元数据和活动，不替调用方选择某次任务的正文。
-- `offset` 和 `limit` 按 Unicode 码点计，默认从 0 取 4,096 个，单页最多 16,384 个。区分接口分页与源文件截断。只从已确认的完整快照切片，调用方按 `next_offset` 继续读，直到为 `null`。越界或非法参数明确报错。
+- `offset` 和 `limit` 按 Unicode 码点计，默认从 0 取 4,096 个。起点从 0 到正文长度，单页大小为 1–16,384。区分接口分页与源文件截断。只从已确认的完整快照切片，调用方按 `next_offset` 继续读，直到为 `null`。越界或非法参数明确报错。
 - `wait` 默认等待 30 秒，`--timeout` 接受非负整数秒，0 立即检查。终态对应 `finished`，`needs_input` 对应 `attention`，`uncertain` 对应同名等待结果，其余状态在截止时返回 `timeout`。超时不写入任务状态。中断调用只移除该等待者，共享观察任务不受影响。
-- 无副作用的拒绝返回稳定错误码和可操作说明，例如 `target_mismatch`、`busy`、`permission_denied`、`unavailable`。本机请求可能已发出而响应丢失时，用退出码 4 报告投递未知。Sidecar 已知投递不确定或仅创建成功时返回快照及已知 ID。连接完全断开时客户端可能没有拿到 ID，绝不据此重发。
+- 提交前的拒绝返回稳定错误码和可操作说明，例如 `target_mismatch`、`busy`、`permission_denied`、`unavailable`。本机请求可能已发出而响应丢失时，用退出码 4 报告投递未知。一旦提交给上游并获得任务快照，CLI 就以退出码 0 返回快照和已知 ID，即使上游明确拒绝或只能确认会话已建。连接完全断开时客户端可能没有拿到 ID，绝不据此重发。
 
 ## 3. 目标查找和派发
 
@@ -189,7 +191,7 @@ Hook 文档提供普通 `transcript.jsonl` 路径。对目标步骤检查 `trunc
 
 ## 6. 分阶段实施与验收
 
-以下估算按首版运行代码总量计算，包含可复用的初稿，不含测试、打包脚本和文档。各阶段先用可重复的记录回放覆盖异常，再用真实入口确认可见行为。代码行数仅供安排工作。
+具体文件、开发顺序和测试方法见[首版实现计划](implementation.md)。以下估算按首版运行代码总量计算，包含可复用的初稿，不含测试、打包脚本和文档。各阶段先用可重复的记录回放覆盖异常，再用真实入口确认可见行为。代码行数仅供安排工作。
 
 | 阶段 | 主要改动与规模 | 完成条件 |
 | --- | --- | --- |
