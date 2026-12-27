@@ -11,6 +11,7 @@ import sys
 import time
 
 import conversations
+import observation
 import targets
 import transcript
 from agentapi import send_message as agentapi_send_message
@@ -240,9 +241,22 @@ class Sidecar:
             limits=limits,
             clock=clock,
             wall_clock=wall_clock,
-            observer_factory=observer_factory,
+            observer_factory=(observer_factory if observer_factory is not None
+                              else self._start_observation),
         )
         self.cursors = CursorStore(limits=self.manager.limits, clock=self.manager.clock)
+
+    def _start_observation(self, record, slot, inbox):
+        try:
+            reader = self._reader_factory(record.conversation_id)
+        except Exception:
+            return None
+        if not callable(getattr(reader, "refresh", None)):
+            return None
+        observer = observation.Observation(
+            self.manager, record, slot, inbox, reader, self._get)
+        return asyncio.create_task(observer.run(),
+                                   name=f"observe-{record.conversation_id}")
 
     def register_inbox(self, inbox: StopInbox) -> None:
         if not isinstance(inbox, StopInbox):
@@ -263,7 +277,10 @@ class Sidecar:
             return False
         inbox = self.inboxes.get(stop.conversation)
         if inbox is not None:
-            return inbox.receive(stop)
+            accepted = inbox.receive(stop)
+            if accepted or inbox.has_signal():
+                self.manager.notify_stop(stop.conversation, inbox)
+            return accepted
         return self.manager.retain_early_stop(stop)
 
     async def _maybe_await(self, value):
@@ -358,7 +375,7 @@ class Sidecar:
                 return await self._execute_status_session(args)
             return self._execute_status_task(args)
         if op == "wait":
-            raise _error("not_implemented")
+            return await self._execute_wait(args)
         raise _error("not_implemented")
 
     async def _verify_project_via_list(self, project_id: str, environment_id: str | None, *,
@@ -767,6 +784,9 @@ class Sidecar:
             # 以下为无 await 的最终提交段。
             self._ensure_reservation(reservation)
             if conversation_id in self.manager.slots:
+                existing = self.manager.slots[conversation_id]
+                if existing.activity == "unknown":
+                    raise SidecarError("activity_unknown")
                 raise SidecarError("busy")
             self._create_windows_block(self.manager, conversation_id,
                                        latest.project_id)
@@ -792,12 +812,22 @@ class Sidecar:
             except TaskError:
                 self.manager.remove_task(task_id)
                 raise SidecarError("busy") from None
+            self.manager.begin_observation(record, slot, inbox)
             upgraded = True
             reservation = None
         finally:
             if reservation is not None and not upgraded:
                 self.manager.release_reservation(reservation)
         receipt = await self._send(conversation_id, prompt, model=model)
+        return self._apply_send_receipt(record, slot, inbox, receipt,
+                                        conversation_id, request_id, task_id)
+
+    def _apply_send_receipt(self, record, slot, inbox, receipt,
+                            conversation_id: str, request_id: str,
+                            task_id: str) -> dict:
+        # 迟到回执不得改写观察器已提交的终态。
+        if record.state in ("completed", "canceled", "failed"):
+            return snapshot(record)
         record.last_observed_at = self.manager.timestamp()
         if receipt.kind == "not_sent":
             self.manager.release_slot(conversation_id, task_id)
@@ -810,6 +840,7 @@ class Sidecar:
             record.state = "uncertain"
             record.reason = "target_mismatch"
             slot.activity = "unknown"
+            self.manager.bump_slot(slot)
             return snapshot(record)
         if receipt.kind == "rejected":
             record.delivery = "rejected"
@@ -819,11 +850,17 @@ class Sidecar:
             self.manager.release_slot(conversation_id, task_id)
             return snapshot(record)
         if receipt.kind == "accepted" and receipt.target_verified:
-            record.delivery = "accepted"
-            record.state = "accepted"
-            record.reason = None
-            slot.activity = "busy"
-            self.manager.begin_observation(record, slot, inbox)
+            if record.state == "dispatching":
+                record.delivery = "accepted"
+                record.state = "accepted"
+                record.reason = None
+                slot.activity = "busy"
+            elif record.delivery in (None, "created_only", "unknown"):
+                record.delivery = "accepted"
+            self.manager.bump_slot(slot)
+            return snapshot(record)
+        if record.delivery == "accepted" or record.input_step is not None:
+            self.manager.bump_slot(slot)
             return snapshot(record)
         record.delivery = "unknown"
         record.state = "uncertain"
@@ -834,16 +871,25 @@ class Sidecar:
         else:
             record.reason = receipt.reason or "unknown"
         slot.activity = "unknown"
-        if record.reason != "target_mismatch":
-            self.manager.begin_observation(record, slot, inbox)
+        self.manager.bump_slot(slot)
         return snapshot(record)
+
+    async def _execute_wait(self, args: dict) -> dict:
+        timeout_seconds = args.get("timeout_seconds", 30)
+        try:
+            return await observation.wait_task(
+                self.manager, args["task_id"], timeout_seconds)
+        except TaskError as exc:
+            raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
 
     def _execute_status_task(self, args: dict) -> dict:
         try:
             record = self.manager.get_task(args["task_id"])
+            self.manager.request_recheck(record.task_id)
+            return snapshot(record, offset=args.get("offset", 0),
+                            limit=args.get("limit", 4096))
         except TaskError as exc:
             raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
-        return snapshot(record)
 
     async def _execute_status_session(self, args: dict) -> dict:
         conversation = await self._get(args["conversation_id"])
@@ -851,10 +897,19 @@ class Sidecar:
         slot = self.manager.slots.get(args["conversation_id"])
         if slot is not None:
             data["active_task_id"] = slot.task_id
+            self.manager.request_recheck(slot.task_id)
             if conversation.activity == "busy" or slot.activity == "busy":
                 data["activity"] = "busy"
             else:
-                data["activity"] = slot.activity
+                data["activity"] = (slot.activity
+                                    if slot.activity in ("busy", "clear", "unknown")
+                                    else "unknown")
+        else:
+            remembered = self.manager.session_activity.get(args["conversation_id"])
+            if conversation.activity == "busy":
+                data["activity"] = "busy"
+            elif remembered in ("busy", "clear", "unknown"):
+                data["activity"] = remembered
         return data
 
     async def handle_control(self, reader: asyncio.StreamReader,
@@ -873,7 +928,31 @@ class Sidecar:
                     request = await read_frame(reader, CONTROL_LIMIT)
             except (IpcError, OSError, TimeoutError):
                 return
-            response = await self._respond(request)
+            if (isinstance(request, dict) and request.get("op") == "wait"
+                    and set(request) == {"version", "instance_id", "request_id", "op", "args"}):
+                response_task = asyncio.create_task(self._respond(request))
+                disconnect_task = asyncio.create_task(reader.read(1))
+                try:
+                    done, pending = await asyncio.wait(
+                        {response_task, disconnect_task},
+                        return_when=asyncio.FIRST_COMPLETED)
+                    if disconnect_task in done and not response_task.done():
+                        response_task.cancel()
+                        await asyncio.gather(response_task, return_exceptions=True)
+                        return
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    response = response_task.result()
+                finally:
+                    for task in (response_task, disconnect_task):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(response_task, disconnect_task,
+                                         return_exceptions=True)
+            else:
+                response = await self._respond(request)
             try:
                 await write_frame(writer, response, CONTROL_LIMIT)
             except (IpcError, OSError, TimeoutError):

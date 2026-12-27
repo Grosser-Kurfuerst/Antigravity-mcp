@@ -29,6 +29,7 @@ MAX_INT = 2**31 - 1
 CONNECT_TIMEOUT = 2.0
 FIRST_FRAME_TIMEOUT = 2.0
 RESPONSE_TIMEOUT = 45.0
+WAIT_RESPONSE_MARGIN = 10.0
 DISPATCH_OPS = frozenset({"start", "send"})
 
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -309,6 +310,14 @@ def _preallocated_stderr(task_id: str) -> None:
         pass
 
 
+def _response_timeout(op: str, args: dict) -> float:
+    if op == "wait":
+        timeout = args.get("timeout_seconds", DEFAULT_TIMEOUT)
+        if type(timeout) is int and timeout >= 0:
+            return max(RESPONSE_TIMEOUT, float(timeout) + WAIT_RESPONSE_MARGIN)
+    return RESPONSE_TIMEOUT
+
+
 def _validate_request(sock, op: str, args: dict) -> dict:
     sock.settimeout(FIRST_FRAME_TIMEOUT)
     handshake = recv_frame(sock, CONTROL_LIMIT)
@@ -340,7 +349,7 @@ def _validate_request(sock, op: str, args: dict) -> dict:
             raise IpcError(exc.code, exc.message, extra=extra) from None
         raise
     try:
-        sock.settimeout(RESPONSE_TIMEOUT)
+        sock.settimeout(_response_timeout(op, args))
         return _validate_response(recv_frame(sock, CONTROL_LIMIT))
     except KeyboardInterrupt:
         if task_id is not None:

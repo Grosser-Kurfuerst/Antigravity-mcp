@@ -592,7 +592,8 @@ class SendStateAndRaceTests(BaseDispatchTest):
 
                 with isolated_env(home):
                     app = sidecar.Sidecar(instance_id="a" * 32,
-                                          create_conversation=fake_create)
+                                          create_conversation=fake_create,
+                                          transcript_reader=lambda cid: FakeTranscript())
                     task = asyncio.create_task(app.dispatch(
                         "start", {"project_id": "p1", "prompt": "x"}, req(1)))
                     await create_started.wait()
@@ -723,9 +724,11 @@ class DispatchSafetyTests(BaseDispatchTest):
                 error = await self.get_error(app.dispatch(
                     "status", {"task_id": missing}, req(100 + index)))
                 self.assertEqual(error.code, "task_unavailable")
-            wait_error = await self.get_error(app.dispatch(
-                "wait", {"task_id": known_id, "timeout_seconds": 0}, req(200)))
-            self.assertEqual(wait_error.code, "not_implemented")
+            waited = await app.dispatch(
+                "wait", {"task_id": known_id, "timeout_seconds": 0}, req(200))
+            self.assertEqual(waited["wait_outcome"], "uncertain")
+            self.assertEqual(waited["state"], "uncertain")
+            self.assertNotIn("result", waited)
             known = await app.dispatch("status", {"task_id": known_id}, req(201))
             self.assertEqual(known, created)
             self.assertEqual(len(app.manager.requests), 1)
@@ -1409,7 +1412,7 @@ class SidecarIntegrationTests(unittest.TestCase):
                     self.assertEqual(task["delivery"], "created_only")
                     self.assertEqual(task["state"], "uncertain")
                     self.assertEqual(counts.get("CreateConversation"), 1)
-                    self.assertEqual(counts.get("GetConversation"), 1)
+                    self.assertGreaterEqual(counts.get("GetConversation", 0), 1)
 
                     mode[0] = "error"
                     failed = run_cli(home, [

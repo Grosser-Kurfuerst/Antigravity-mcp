@@ -40,6 +40,8 @@ class Limits:
     max_requests: int = 1024
     max_cursors: int = 256
     cursor_idle_seconds: float = 600.0
+    max_result_bytes: int = 4 * 1024 * 1024
+    max_total_result_bytes: int = 64 * 1024 * 1024
 
 
 @dataclass
@@ -130,6 +132,7 @@ class TaskRecord:
     input_step: int | None = None
     reply_step: int | None = None
     result: dict | None = None
+    result_text: str | None = None
     run_state: str | None = None
     last_observed_at: str | None = None
     stale: bool = False
@@ -155,6 +158,8 @@ class SessionSlot:
     observe: asyncio.Task | None = None
     waiters: set = field(default_factory=set)
     baseline: Baseline | None = None
+    last_notice_step: int | None = None
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass
@@ -175,7 +180,7 @@ class CreateWindow:
         self.stops.append(stop)
 
 
-def snapshot(record: TaskRecord) -> dict:
+def snapshot(record: TaskRecord, *, offset: int = 0, limit: int = 4096) -> dict:
     data = {
         "task_id": record.task_id,
         "state": record.state,
@@ -206,10 +211,24 @@ def snapshot(record: TaskRecord) -> dict:
         data["stale"] = record.stale
     if record.pending_background is not None:
         data["pending_background"] = record.pending_background
+    if record.reply_step is not None:
+        data["reply_step"] = record.reply_step
     if record.state == "completed":
-        if record.reply_step is not None:
-            data["reply_step"] = record.reply_step
-        if record.result is not None:
+        if record.result_text is not None:
+            if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
+                raise TaskError("invalid_offset", "分页参数无效。")
+            text = record.result_text
+            if offset > len(text):
+                raise TaskError("invalid_offset", "起点超出正文长度。")
+            page = text[offset:offset + limit]
+            end = offset + len(page)
+            truncated = end < len(text)
+            data["result"] = {
+                "text": page,
+                "truncated": truncated,
+                "next_offset": end if truncated else None,
+            }
+        elif record.result is not None:
             data["result"] = record.result
     return data
 
@@ -231,6 +250,9 @@ class TaskManager:
         self.slots: dict[str, SessionSlot] = {}
         self.create_windows: dict[str, CreateWindow] = {}
         self.known_conversations: dict[str, int] = {}
+        self.session_activity: dict[str, str] = {}
+        self.result_bytes_used = 0
+        self._orphan_waiters: dict[str, set] = {}
         self._generation = 0
         self._last_slot_version = 0
 
@@ -256,6 +278,11 @@ class TaskManager:
     def digest_input(self, prompt: str) -> tuple[int, str]:
         raw = prompt.encode("utf-8")
         return len(raw), hmac.new(self._secret, raw, hashlib.sha256).hexdigest()
+
+    def input_matches(self, record: TaskRecord, value: str) -> bool:
+        raw = value.encode("utf-8")
+        expected = hmac.new(self._secret, raw, hashlib.sha256).hexdigest()
+        return len(raw) == record.input_length and hmac.compare_digest(expected, record.input_digest)
 
     def active_task_count(self) -> int:
         return sum(1 for record in self.tasks.values()
@@ -350,7 +377,13 @@ class TaskManager:
         self.tasks.pop(task_id, None)
 
     def reserve(self, conversation_id: str, request_id: str) -> Reservation:
-        if conversation_id in self.slots or conversation_id in self.reservations:
+        slot = self.slots.get(conversation_id)
+        if slot is not None:
+            if slot.activity == "unknown":
+                raise TaskError("activity_unknown",
+                                "无法确认会话当前活动，请在桌面核实后重试。")
+            raise TaskError("busy", "会话仍在执行。")
+        if conversation_id in self.reservations:
             raise TaskError("busy", "会话仍在执行。")
         self._generation += 1
         reservation = Reservation(conversation_id, request_id, self._generation)
@@ -421,15 +454,146 @@ class TaskManager:
             self.inboxes[conversation_id] = inbox
         return slot
 
-    def release_slot(self, conversation_id: str, task_id: str) -> None:
+    def release_slot(self, conversation_id: str, task_id: str, *,
+                     activity: str | None = None) -> None:
         slot = self.slots.get(conversation_id)
         if slot is not None and slot.task_id == task_id:
             self.slots.pop(conversation_id, None)
             if slot.inbox is not None and self.inboxes.get(conversation_id) is slot.inbox:
                 self.inboxes.pop(conversation_id, None)
+            if activity is not None:
+                self.session_activity[conversation_id] = activity
+            self._wake_waiters(task_id)
+            observing = slot.observe
+            slot.observe = None
+            if observing is not None:
+                try:
+                    current = asyncio.current_task()
+                except RuntimeError:
+                    current = None
+                if observing is not current and not observing.done():
+                    observing.cancel()
+            slot.wake.set()
+
+    def bump_slot(self, slot: SessionSlot) -> None:
+        slot.version = self._new_slot_version()
+        slot.wake.set()
+
+    def notify_stop(self, conversation_id: str, inbox: StopInbox) -> None:
+        slot = self.slots.get(conversation_id)
+        if slot is not None and slot.inbox is inbox:
+            self.bump_slot(slot)
+
+    def request_recheck(self, task_id: str) -> None:
+        record = self.tasks.get(task_id)
+        if record is None or record.conversation_id is None:
+            return
+        slot = self.slots.get(record.conversation_id)
+        if slot is not None and slot.task_id == task_id:
+            slot.wake.set()
+
+    def attach_waiter(self, record: TaskRecord, event: asyncio.Event):
+        cid = record.conversation_id
+        slot = self.slots.get(cid) if cid is not None else None
+        if slot is not None and slot.task_id == record.task_id:
+            slot.waiters.add(event)
+            return slot
+        self._orphan_waiters.setdefault(record.task_id, set()).add(event)
+        return ("orphan", record.task_id)
+
+    def detach_waiter(self, handle, event: asyncio.Event) -> None:
+        if isinstance(handle, SessionSlot):
+            handle.waiters.discard(event)
+        elif isinstance(handle, tuple) and len(handle) == 2 and handle[0] == "orphan":
+            waiters = self._orphan_waiters.get(handle[1])
+            if waiters is not None:
+                waiters.discard(event)
+                if not waiters:
+                    self._orphan_waiters.pop(handle[1], None)
+
+    def _wake_waiters(self, task_id: str) -> None:
+        record = self.tasks.get(task_id)
+        cid = record.conversation_id if record is not None else None
+        slot = self.slots.get(cid) if cid is not None else None
+        events = []
+        if slot is not None and slot.task_id == task_id:
+            events.extend(list(slot.waiters))
+        events.extend(list(self._orphan_waiters.get(task_id, ())))
+        for event in events:
+            event.set()
+
+    def wake_task_waiters(self, task_id: str) -> None:
+        self._wake_waiters(task_id)
+
+    def commit_observation(self, record: TaskRecord, slot: SessionSlot, *,
+                           state: str, reason: str | None, activity: str,
+                           input_step: int | None = None,
+                           reply_step: int | None = None,
+                           reply_model: str | None = None,
+                           result_text: str | None = None,
+                           observed_models: list[str] | None = None,
+                           actual_model: str | None = None,
+                           warnings: list[str] | None = None,
+                           pending_background: int | None = None,
+                           background: set[str] | None = None,
+                           last_notice_step: int | None = None,
+                           run_state: str | None = None,
+                           stale: bool = False,
+                           delivery: str | None = None,
+                           release: bool = False) -> None:
+        cid = record.conversation_id
+        if background is not None:
+            slot.background = set(background)
+        if last_notice_step is not None:
+            slot.last_notice_step = last_notice_step
+        slot.activity = activity
+        if cid is not None:
+            self.session_activity[cid] = activity
+        if record.state in TERMINAL_TASK_STATES:
+            slot.version = self._new_slot_version()
+            self._wake_waiters(record.task_id)
+            if release and cid is not None:
+                self.release_slot(cid, record.task_id, activity=activity)
+            return
+        if delivery is not None:
+            record.delivery = delivery
+        if state == "completed" and result_text is not None:
+            size = len(result_text.encode("utf-8"))
+            if (size > self.limits.max_result_bytes
+                    or self.result_bytes_used + size > self.limits.max_total_result_bytes):
+                state = "uncertain"
+                reason = "resource_limit"
+                result_text = None
+                reply_step = None
+            else:
+                self.result_bytes_used += size
+                record.result_text = result_text
+                record.reply_step = reply_step
+        elif state != "completed":
+            record.reply_step = reply_step
+        record.state = state
+        record.reason = reason
+        if input_step is not None:
+            record.input_step = input_step
+        if observed_models is not None:
+            record.observed_models = list(observed_models)
+        if warnings is not None:
+            record.warnings = list(warnings)
+        if actual_model is not None or state in ("completed", "canceled", "failed", "uncertain"):
+            record.actual_model = actual_model
+        if run_state is not None:
+            record.run_state = run_state
+        record.stale = stale
+        record.last_observed_at = self.timestamp()
+        if pending_background is not None:
+            record.pending_background = pending_background
+        slot.version = self._new_slot_version()
+        self._wake_waiters(record.task_id)
+        if release and cid is not None:
+            self.release_slot(cid, record.task_id, activity=activity)
 
     def begin_observation(self, record: TaskRecord, slot: SessionSlot, inbox: StopInbox):
-        """P2 接管入口；P1 未注入观察器时保持无操作，不伪造交付结果。"""
+        """P2 接管入口；由观察器协程在不阻塞派发的前提下持续汇合证据。"""
         if self._observer_factory is None:
             return None
         result = self._observer_factory(record, slot, inbox)

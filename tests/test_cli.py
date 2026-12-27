@@ -265,6 +265,33 @@ class CliProcessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             self.assertGreater(cli.RESPONSE_TIMEOUT, 24.0)
+            self.assertGreater(cli._response_timeout("wait", {"timeout_seconds": 120}),
+                               120.0)
+            self.assertEqual(cli._response_timeout("status", {"task_id": TASK_ID}),
+                             cli.RESPONSE_TIMEOUT)
+
+            class RecordingSocket:
+                def __init__(self):
+                    self.timeouts = []
+                    self.calls = 0
+
+                def settimeout(self, value):
+                    self.timeouts.append(value)
+
+                def sendall(self, data):
+                    pass
+
+                def recv(self, size):
+                    self.calls += 1
+                    if self.calls == 1:
+                        return ipc.encode_frame({"version": 1, "instance_id": "a" * 32})
+                    return ipc.encode_frame({"version": 1, "ok": True, "data": {}})
+
+            sock = RecordingSocket()
+            cli._validate_request(sock, "wait", {
+                "task_id": TASK_ID, "timeout_seconds": 120})
+            self.assertGreater(sock.timeouts[-1], 120.0)
+
             result = run_cli(home, ["send", "--session", "c1", "--stdin", "--json"],
                              stdin=b"-model")
             self.assertEqual(result.returncode, 2, result.stderr)

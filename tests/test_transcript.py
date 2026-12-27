@@ -262,6 +262,140 @@ class TranscriptTests(unittest.TestCase):
                 baseline = transcript.baseline("c1", root=home)
                 self.assertEqual(baseline.pending, frozenset({"c1/task-2"}))
 
+    def test_extract_user_request_preserves_whitespace_and_external_blocks(self):
+        body = "  首行\n次行  \n\n"
+        content = ("<USER_REQUEST>\n" + body + "\n</USER_REQUEST>\n"
+                   "<ADDITIONAL_METADATA>\n{\"a\": 1}\n</ADDITIONAL_METADATA>\n"
+                   "<USER_SETTINGS_CHANGE>{\"b\": 2}</USER_SETTINGS_CHANGE>\n")
+        self.assertEqual(transcript.extract_user_request(content), body)
+        self.assertEqual(
+            transcript.extract_user_request("<USER_REQUEST>\n  a  \n</USER_REQUEST>"),
+            "  a  ")
+        self.assertEqual(
+            transcript.extract_user_request("<USER_REQUEST>\n\n</USER_REQUEST>"),
+            "")
+        for bad in (
+            "  <USER_REQUEST>\n x\n</USER_REQUEST>",
+            "<USER_REQUEST>\n x\n</USER_REQUEST> tail",
+            "<USER_REQUEST>\n x\n</USER_REQUEST>\n<OTHER>x</OTHER>",
+            "<USER_REQUEST>\n x\n</USER_REQUEST>\n<USER_REQUEST>\n y\n</USER_REQUEST>",
+            "<USER_REQUEST>\n x\n</USER_REQUEST>\n<ADDITIONAL_METADATA>unclosed",
+            "x <USER_REQUEST>\n x\n</USER_REQUEST>",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(transcript.extract_user_request(bad))
+
+    def test_refresh_incremental_partial_duplicate_and_history_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            logs = write_transcript(home, "c1", SAMPLE[:2])
+            path = logs / "transcript.jsonl"
+            partial_row = json.dumps(SAMPLE[2], ensure_ascii=False,
+                                     separators=(",", ":")).encode("utf-8")
+            split = len(partial_row) // 2 + 1
+            with open(path, "ab") as stream:
+                stream.write(partial_row[:split])
+            reader = transcript.TranscriptReader("c1", root=home)
+            first = reader.refresh()
+            self.assertEqual([row["step_index"] for row in first.rows], [0, 1])
+            self.assertFalse(first.complete)
+            cursor = first.cursor
+            self.assertEqual(reader.refresh(cursor).rows, [])
+
+            with open(path, "ab") as stream:
+                stream.write(partial_row[split:])
+            second = reader.refresh(cursor)
+            self.assertEqual(second.rows, [])
+            self.assertFalse(second.complete)
+            self.assertEqual(second.cursor.consumed, cursor.consumed)
+            cursor = second.cursor
+
+            with open(path, "ab") as stream:
+                stream.write(b"\n")
+            third = reader.refresh(cursor)
+            self.assertEqual([row["step_index"] for row in third.rows], [2])
+            self.assertTrue(third.complete)
+            cursor = third.cursor
+            self.assertTrue(reader.verify_cursor(cursor))
+
+            with open(path, "ab") as stream:
+                stream.write(json.dumps(SAMPLE[2], ensure_ascii=False,
+                                        separators=(",", ":")).encode("utf-8") + b"\n")
+            dup = reader.refresh(cursor)
+            self.assertEqual(dup.rows, [])
+            cursor = dup.cursor
+            original = path.read_bytes()
+            conflict_row = dict(SAMPLE[2]) | {"content": "rewritten"}
+            with open(path, "ab") as stream:
+                stream.write(json.dumps(conflict_row, ensure_ascii=False,
+                                        separators=(",", ":")).encode("utf-8") + b"\n")
+            with self.assertRaises(transcript.TranscriptError) as ctx:
+                reader.refresh(cursor)
+            self.assertEqual(ctx.exception.code, "history_changed")
+
+            path.write_bytes(b"\n".join(original.split(b"\n")[:1]) + b"\n")
+            with self.assertRaises(transcript.TranscriptError) as ctx:
+                reader.refresh(cursor)
+            self.assertEqual(ctx.exception.code, "history_changed")
+
+            path.write_bytes(original)
+            cursor3 = reader.refresh(cursor).cursor
+            changed_old = original.replace(b'"step_index":0', b'"step_index":9', 1)
+            path.write_bytes(changed_old)
+            with self.assertRaises(transcript.TranscriptError) as ctx:
+                reader.refresh(cursor3)
+            self.assertEqual(ctx.exception.code, "history_changed")
+
+            path.write_bytes(original)
+            cursor4 = reader.refresh().cursor
+            replacement = logs / "replacement.tmp"
+            replacement.write_bytes(original)
+            replacement.replace(path)
+            with self.assertRaises(transcript.TranscriptError) as ctx:
+                reader.refresh(cursor4)
+            self.assertEqual(ctx.exception.code, "history_changed")
+
+    def test_refresh_missing_and_verify_cursor_detects_tail_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            logs = write_transcript(home, "c1", simple_history("c1"))
+            reader = transcript.TranscriptReader("c1", root=home)
+            result = reader.refresh()
+            self.assertEqual([row["step_index"] for row in result.rows], [0, 1])
+            cursor = result.cursor
+            self.assertTrue(reader.verify_cursor(cursor))
+            with open(logs / "transcript.jsonl", "a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "content": "尾部变化",
+                }, ensure_ascii=False) + "\n")
+            self.assertFalse(reader.verify_cursor(cursor))
+            refreshed = reader.refresh(cursor)
+            self.assertEqual([row["step_index"] for row in refreshed.rows], [2])
+            path = logs / "transcript.jsonl"
+            path.unlink()
+            missing = reader.refresh(cursor)
+            self.assertTrue(missing.missing)
+            self.assertFalse(missing.complete)
+            self.assertEqual(missing.rows, [])
+
+    def test_read_full_duplicate_same_row_and_conflicts(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            full = simple_history("c1", reply="完整正文")
+            main = [dict(row) for row in full]
+            main[1] = {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                       "status": "DONE", "content": "截断", "truncated_fields": ["content"]}
+            write_transcript(home, "c1", main, full_rows=full + [full[1]])
+            reader = transcript.TranscriptReader("c1", root=home)
+            row = reader.read_full(1, main[1])
+            self.assertEqual(row["content"], "完整正文")
+            conflict = dict(full[1]) | {"content": "不同"}
+            write_transcript(home, "c1", main, full_rows=[full[0], full[1], conflict])
+            with self.assertRaises(transcript.TranscriptError) as ctx:
+                reader.read_full(1, main[1])
+            self.assertEqual(ctx.exception.code, "result_incomplete")
+
     def test_verify_unchanged_and_unsafe_files(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

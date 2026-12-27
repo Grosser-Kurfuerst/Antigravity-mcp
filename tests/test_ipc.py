@@ -491,7 +491,7 @@ class SidecarDispatchTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(sidecar.SidecarError) as ctx:
             await app.dispatch("wait", {"task_id": task_id, "timeout_seconds": 0}, "d" * 32)
-        self.assertEqual(ctx.exception.code, "not_implemented")
+        self.assertEqual(ctx.exception.code, "task_unavailable")
         for index, args in enumerate([
             {"task_id": task_id},
             {"task_id": task_id, "offset": 0, "limit": 10},
