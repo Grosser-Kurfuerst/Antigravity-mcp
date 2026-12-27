@@ -22,6 +22,8 @@
 
 ### 2.1 已确定的接入方式
 
+进程分工、接口参数、状态转换与实施阶段见[系统设计](design.md)。
+
 - 通过 Antigravity 全局插件安装 Sidecar 和 Stop Hook。调用方通过本机 MCP 服务连接插件，不要求给每个项目添加配置。
 - 使用随应用提供的 `ConversationService` 查找、核对和新建会话。通过 Sidecar 内的 `agentapi send-message --as-user` 续发普通用户消息。只在需要时读取本机项目配置以核对项目和环境。
 - Stop Hook 提供终止原因和后台活动信号。结合会话状态与本次新增的 transcript 步骤判断结束、取消和回复归属。插件只观察，不改变执行或审批决定。
