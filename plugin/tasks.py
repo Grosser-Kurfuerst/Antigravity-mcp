@@ -463,7 +463,7 @@ class TaskManager:
                 self.inboxes.pop(conversation_id, None)
             if activity is not None:
                 self.session_activity[conversation_id] = activity
-            self._wake_waiters(task_id)
+            self._wake_waiters(task_id, extra_slot=slot)
             observing = slot.observe
             slot.observe = None
             if observing is not None:
@@ -474,6 +474,7 @@ class TaskManager:
                 if observing is not current and not observing.done():
                     observing.cancel()
             slot.wake.set()
+            slot.waiters.clear()
 
     def bump_slot(self, slot: SessionSlot) -> None:
         slot.version = self._new_slot_version()
@@ -511,13 +512,15 @@ class TaskManager:
                 if not waiters:
                     self._orphan_waiters.pop(handle[1], None)
 
-    def _wake_waiters(self, task_id: str) -> None:
+    def _wake_waiters(self, task_id: str, *, extra_slot: SessionSlot | None = None) -> None:
         record = self.tasks.get(task_id)
         cid = record.conversation_id if record is not None else None
         slot = self.slots.get(cid) if cid is not None else None
         events = []
         if slot is not None and slot.task_id == task_id:
             events.extend(list(slot.waiters))
+        if extra_slot is not None and extra_slot.task_id == task_id:
+            events.extend(list(extra_slot.waiters))
         events.extend(list(self._orphan_waiters.get(task_id, ())))
         for event in events:
             event.set()

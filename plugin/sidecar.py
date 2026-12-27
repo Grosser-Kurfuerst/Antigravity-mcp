@@ -617,9 +617,11 @@ class Sidecar:
             record.state = "uncertain"
             record.reason = "transport_error"
             record.last_observed_at = self.manager.timestamp()
+            self.manager.wake_task_waiters(task_id)
             return snapshot(record)
         if receipt.kind == "not_sent":
             self.manager.close_create_window(task_id)
+            self.manager.wake_task_waiters(task_id)
             self.manager.remove_task(task_id)
             error = self._receipt_error(receipt.reason)
             self.manager.cache_request_error(request_id, error)
@@ -636,6 +638,7 @@ class Sidecar:
                 record.state = "uncertain"
                 record.reason = receipt.reason or "missing_id"
             record.last_observed_at = self.manager.timestamp()
+            self.manager.wake_task_waiters(task_id)
             return snapshot(record)
         window = self.manager.close_create_window(task_id)
         record.conversation_id = cid
@@ -651,6 +654,7 @@ class Sidecar:
             record.state = "uncertain"
             record.reason = "binding_conflict"
             record.last_observed_at = self.manager.timestamp()
+            self.manager.wake_task_waiters(task_id)
             raise SidecarError("binding_conflict", extra={
                 "task_id": task_id, "conversation_id": cid}) from None
         if window is not None:
@@ -689,6 +693,7 @@ class Sidecar:
                 record.state = "uncertain"
                 record.reason = "target_mismatch"
                 slot.activity = "unknown"
+                self.manager.wake_task_waiters(task_id)
                 return snapshot(record)
             target_verified = True
         if not target_verified:
@@ -701,6 +706,7 @@ class Sidecar:
                 record.reason = verification_error or receipt.reason or "target_unverified"
             slot.activity = "unknown"
             record.last_observed_at = self.manager.timestamp()
+            self.manager.wake_task_waiters(task_id)
             return snapshot(record)
         if receipt.kind == "accepted":
             record.delivery = "accepted"
@@ -721,6 +727,7 @@ class Sidecar:
                 record.reason = receipt.reason
             slot.activity = "unknown"
         self.manager.begin_observation(record, slot, inbox)
+        self.manager.wake_task_waiters(task_id)
         return snapshot(record)
 
     async def _execute_send(self, args: dict, request_id: str, task_id: str) -> dict:
@@ -822,9 +829,35 @@ class Sidecar:
         return self._apply_send_receipt(record, slot, inbox, receipt,
                                         conversation_id, request_id, task_id)
 
+    def _freeze_send_target_mismatch(self, record, slot) -> dict:
+        record.delivery = "unknown"
+        record.state = "uncertain"
+        record.reason = "target_mismatch"
+        record.actual_model = None
+        record.observed_models = []
+        record.input_step = None
+        record.reply_step = None
+        record.result_text = None
+        record.result = None
+        record.last_observed_at = self.manager.timestamp()
+        slot.activity = "unknown"
+        self.manager.bump_slot(slot)
+        self.manager.wake_task_waiters(record.task_id)
+        return snapshot(record)
+
     def _apply_send_receipt(self, record, slot, inbox, receipt,
                             conversation_id: str, request_id: str,
                             task_id: str) -> dict:
+        # 明确目标冲突或未核实目标的回执始终优先处理，禁止自动确认或交付正文。
+        if receipt.kind != "not_sent":
+            conflict = (
+                (receipt.conversation_id is not None
+                 and receipt.conversation_id != conversation_id)
+                or receipt.reason == "target_mismatch"
+                or receipt.target_verified is not True
+            )
+            if conflict:
+                return self._freeze_send_target_mismatch(record, slot)
         # 迟到回执不得改写观察器已提交的终态。
         if record.state in ("completed", "canceled", "failed"):
             return snapshot(record)
@@ -835,43 +868,48 @@ class Sidecar:
             error = self._receipt_error(receipt.reason)
             self.manager.cache_request_error(request_id, error)
             raise error
-        if receipt.conversation_id and receipt.conversation_id != conversation_id:
-            record.delivery = "unknown"
-            record.state = "uncertain"
-            record.reason = "target_mismatch"
-            slot.activity = "unknown"
-            self.manager.bump_slot(slot)
-            return snapshot(record)
         if receipt.kind == "rejected":
             record.delivery = "rejected"
             record.state = "failed"
             record.reason = receipt.reason or "rejected"
+            record.actual_model = None
+            record.observed_models = []
+            record.input_step = None
+            record.reply_step = None
+            record.result_text = None
+            record.result = None
             slot.activity = "unknown"
+            self.manager.wake_task_waiters(task_id)
             self.manager.release_slot(conversation_id, task_id)
             return snapshot(record)
         if receipt.kind == "accepted" and receipt.target_verified:
-            if record.state == "dispatching":
+            if record.state == "dispatching" or record.delivery is None:
                 record.delivery = "accepted"
                 record.state = "accepted"
                 record.reason = None
                 slot.activity = "busy"
-            elif record.delivery in (None, "created_only", "unknown"):
+            elif record.delivery in ("created_only", "unknown"):
                 record.delivery = "accepted"
             self.manager.bump_slot(slot)
             return snapshot(record)
-        if record.delivery == "accepted" or record.input_step is not None:
+        if record.delivery == "accepted":
             self.manager.bump_slot(slot)
+            return snapshot(record)
+        if record.input_step is not None and record.state == "dispatching":
+            # 普通未知且无目标冲突：已有唯一匹配输入时据此恢复投递确认，继续汇合其余证据。
+            record.delivery = "accepted"
+            record.state = "accepted"
+            record.reason = None
+            slot.activity = "busy"
+            self.manager.bump_slot(slot)
+            self.manager.wake_task_waiters(task_id)
             return snapshot(record)
         record.delivery = "unknown"
         record.state = "uncertain"
-        if receipt.reason == "target_mismatch":
-            record.reason = "target_mismatch"
-        elif not receipt.target_verified:
-            record.reason = receipt.reason or "target_unverified"
-        else:
-            record.reason = receipt.reason or "unknown"
+        record.reason = receipt.reason or "unknown"
         slot.activity = "unknown"
         self.manager.bump_slot(slot)
+        self.manager.wake_task_waiters(task_id)
         return snapshot(record)
 
     async def _execute_wait(self, args: dict) -> dict:

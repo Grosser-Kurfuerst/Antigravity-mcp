@@ -11,7 +11,10 @@ from helpers import (isolated_env, simple_history, write_project_config,
 
 import conversations
 import sidecar
+import tasks
 from hook import Stop
+from observer import StopInbox
+from transcript import Baseline
 
 
 def req(number: int) -> str:
@@ -139,6 +142,27 @@ class SnapshotOrderTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(again, snapshot1)
                 self.assertEqual(again["result"]["text"], "第一轮结果")
                 self.assertEqual(again["actual_model"], "gemini-4-neon-high")
+
+
+class ReleaseWakeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_release_slot_wakes_waiters_belonging_to_removed_slot(self):
+        manager = tasks.TaskManager("a" * 32, inboxes={})
+        task_id = "a" * 32 + "." + req(1)
+        baseline = Baseline.empty("c1")
+        record = manager.create_task(
+            task_id, "send", req(1), "p1", None, None, "x")
+        record.conversation_id = "c1"
+        inbox = StopInbox("c1", started_ns=0)
+        manager.bind_slot("c1", task_id, started_ns=0,
+                          baseline=baseline, inbox=inbox)
+        event = asyncio.Event()
+        handle = manager.attach_waiter(record, event)
+        self.assertFalse(event.is_set())
+        manager.release_slot("c1", task_id, activity="clear")
+        self.assertTrue(event.is_set())
+        self.assertNotIn("c1", manager.slots)
+        self.assertEqual(manager.session_activity["c1"], "clear")
+        manager.detach_waiter(handle, event)
 
 
 if __name__ == "__main__":

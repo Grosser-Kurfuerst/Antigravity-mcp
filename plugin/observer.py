@@ -284,6 +284,8 @@ def decide(evidence) -> Decision:
         return Decision("uncertain", "ambiguous_input", activity, None)
     if _value(evidence, "resource_limit", False):
         return Decision("uncertain", "resource_limit", "unknown", None)
+    if delivery is None:
+        return Decision("dispatching", _value(evidence, "reason"), "busy", None)
 
     stops = _activities(evidence)
     latest = stops[-1] if stops else None

@@ -306,5 +306,242 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(send_calls), 2)
 
 
+    async def test_receipt_reject_and_not_sent_wake_inflight_waiters(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", cfg())
+            for index, kind in enumerate(("rejected", "not_sent"), start=1):
+                with self.subTest(kind=kind):
+                    cid = f"c{index}"
+                    write_transcript(home, cid, simple_history(cid))
+                    entered = asyncio.Event()
+                    gate = asyncio.Event()
+
+                    async def fake_get(conversation_id):
+                        return conversations.Conversation(
+                            conversation_id, "p1", "w1", "RUN_STATE_IDLE", ())
+
+                    async def fake_send(conversation_id, prompt, *, model):
+                        entered.set()
+                        await gate.wait()
+                        if kind == "rejected":
+                            return conversations.WriteReceipt(
+                                "rejected", conversation_id, "model_rejected", True)
+                        return conversations.WriteReceipt(
+                            "not_sent", conversation_id, "upstream_unavailable", True)
+
+                    instance_id = f"{index:032x}"
+                    task_id = instance_id + "." + req(1)
+                    app = sidecar.Sidecar(
+                        instance_id=instance_id, get_conversation=fake_get,
+                        send_message=fake_send)
+                    with mock.patch.object(observation, "WAIT_POLL", 5.0):
+                        with isolated_env(home):
+                            send_task = asyncio.create_task(app.dispatch("send", {
+                                "conversation_id": cid, "prompt": "回执拒绝"}, req(1)))
+                            await asyncio.wait_for(entered.wait(), 2)
+                            wait_task = asyncio.create_task(app.dispatch("wait", {
+                                "task_id": task_id, "timeout_seconds": 30}, req(2)))
+                            deadline = time.monotonic() + 2
+                            while (not app.manager.slots[cid].waiters
+                                   and time.monotonic() < deadline):
+                                await asyncio.sleep(0.005)
+                            self.assertTrue(app.manager.slots[cid].waiters)
+                            gate.set()
+                            if kind == "rejected":
+                                data = await send_task
+                                self.assertEqual(data["delivery"], "rejected")
+                                self.assertEqual(data["state"], "failed")
+                                waited = await asyncio.wait_for(wait_task, 1.0)
+                                self.assertEqual(waited["wait_outcome"], "finished")
+                                self.assertEqual((waited["state"], waited["reason"]),
+                                                 ("failed", "model_rejected"))
+                                self.assertEqual(waited["delivery"], "rejected")
+                                self.assertNotIn("result", waited)
+                                self.assertNotIn(cid, app.manager.slots)
+                            else:
+                                with self.assertRaises(sidecar.SidecarError) as ctx:
+                                    await send_task
+                                self.assertEqual(ctx.exception.code, "upstream_unavailable")
+                                with self.assertRaises(sidecar.SidecarError) as wctx:
+                                    await asyncio.wait_for(wait_task, 1.0)
+                                self.assertEqual(wctx.exception.code, "task_unavailable")
+                                self.assertNotIn(task_id, app.manager.tasks)
+                                self.assertNotIn(cid, app.manager.slots)
+
+    async def test_start_unknown_and_rejected_wake_inflight_waiters(self):
+        cases = [
+            ("unknown_no_id", conversations.WriteReceipt(
+                "unknown", None, "timeout", False),
+             "uncertain", "unknown", "timeout",
+             "uncertain", "timeout"),
+            ("rejected_no_id", conversations.WriteReceipt(
+                "rejected", None, "model_rejected", False),
+             "failed", "rejected", "model_rejected",
+             "finished", "model_rejected"),
+        ]
+        for label, receipt, state0, delivery0, reason0, outcome, reason1 in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    home = Path(td)
+                    write_project_config(home, "p1.json", cfg())
+                    entered = asyncio.Event()
+                    gate = asyncio.Event()
+
+                    async def fake_get(conversation_id):
+                        return conversations.Conversation(
+                            conversation_id, "p1", "w1", "RUN_STATE_IDLE", ())
+
+                    async def fake_create(project_id, prompt, *, environment_id,
+                                          title, model):
+                        entered.set()
+                        await gate.wait()
+                        return receipt
+
+                    task_id = "a" * 32 + "." + req(1)
+                    app = sidecar.Sidecar(
+                        instance_id="a" * 32, get_conversation=fake_get,
+                        create_conversation=fake_create)
+                    with mock.patch.object(observation, "WAIT_POLL", 5.0):
+                        with isolated_env(home):
+                            start_task = asyncio.create_task(app.dispatch("start", {
+                                "project_id": "p1", "environment_id": "w1",
+                                "prompt": "创建拒绝"}, req(1)))
+                            await asyncio.wait_for(entered.wait(), 2)
+                            wait_task = asyncio.create_task(app.dispatch("wait", {
+                                "task_id": task_id, "timeout_seconds": 30}, req(2)))
+                            deadline = time.monotonic() + 2
+                            while (task_id not in app.manager._orphan_waiters
+                                   and time.monotonic() < deadline):
+                                await asyncio.sleep(0.005)
+                            self.assertIn(task_id, app.manager._orphan_waiters)
+                            gate.set()
+                            data = await start_task
+                            self.assertEqual(data["state"], state0)
+                            self.assertEqual(data["delivery"], delivery0)
+                            self.assertEqual(data["reason"], reason0)
+                            self.assertNotIn("conversation_id", data)
+                            waited = await asyncio.wait_for(wait_task, 1.0)
+                            self.assertEqual(waited["wait_outcome"], outcome)
+                            self.assertEqual(waited["state"], state0)
+                            self.assertEqual(waited["delivery"], delivery0)
+                            if outcome == "finished":
+                                self.assertEqual(waited["reason"], reason1)
+                            else:
+                                self.assertEqual(waited["reason"], reason0)
+
+    async def test_start_initial_rejected_and_binding_conflict_wake_inflight_waiters(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", cfg())
+            entered = asyncio.Event()
+            gate = asyncio.Event()
+
+            async def fake_get(conversation_id):
+                return conversations.Conversation(
+                    conversation_id, "p1", "w1", "RUN_STATE_IDLE", ())
+
+            async def fake_create(project_id, prompt, *, environment_id, title, model):
+                entered.set()
+                await gate.wait()
+                return conversations.WriteReceipt(
+                    "initial_rejected", "c9", "first_input_rejected", True,
+                    conversations.Conversation(
+                        "c9", "p1", "w1", "RUN_STATE_IDLE", ()))
+
+            app = sidecar.Sidecar(
+                instance_id="a" * 32, get_conversation=fake_get,
+                create_conversation=fake_create)
+            task_id = "a" * 32 + "." + req(1)
+            with mock.patch.object(observation, "WAIT_POLL", 5.0):
+                with isolated_env(home):
+                    start_task = asyncio.create_task(app.dispatch("start", {
+                        "project_id": "p1", "environment_id": "w1",
+                        "prompt": "首条拒绝"}, req(1)))
+                    await asyncio.wait_for(entered.wait(), 2)
+                    wait_task = asyncio.create_task(app.dispatch("wait", {
+                        "task_id": task_id, "timeout_seconds": 30}, req(2)))
+                    deadline = time.monotonic() + 2
+                    while (task_id not in app.manager._orphan_waiters
+                           and time.monotonic() < deadline):
+                        await asyncio.sleep(0.005)
+                    self.assertIn(task_id, app.manager._orphan_waiters)
+                    gate.set()
+                    data = await start_task
+                    self.assertEqual(data["delivery"], "created_only")
+                    self.assertEqual((data["state"], data["reason"]),
+                                     ("failed", "first_input_rejected"))
+                    waited = await asyncio.wait_for(wait_task, 1.0)
+                    self.assertEqual(waited["wait_outcome"], "finished")
+                    self.assertEqual(waited["delivery"], "created_only")
+                    self.assertEqual((waited["state"], waited["reason"]),
+                                     ("failed", "first_input_rejected"))
+                    self.assertNotIn("result", waited)
+
+            # 绑定冲突：已有会话占位时，第二个任务进入 uncertain/binding_conflict，等待者应及时唤醒。
+            home2_dir = tempfile.TemporaryDirectory()
+            self.addCleanup(home2_dir.cleanup)
+            home2 = Path(home2_dir.name)
+            write_project_config(home2, "p1.json", cfg())
+            calls = [0]
+            binding_entered = asyncio.Event()
+            binding_gate = asyncio.Event()
+
+            async def conflict_create(project_id, prompt, *, environment_id,
+                                      title, model):
+                calls[0] += 1
+                if calls[0] == 1:
+                    return conversations.WriteReceipt(
+                        "created", "c1", None, True,
+                        conversations.Conversation(
+                            "c1", "p1", "w1", "RUN_STATE_IDLE", ()))
+                binding_entered.set()
+                await binding_gate.wait()
+                return conversations.WriteReceipt(
+                    "created", "c1", None, True,
+                    conversations.Conversation(
+                        "c1", "p1", "w1", "RUN_STATE_IDLE", ()))
+
+            app2 = sidecar.Sidecar(
+                instance_id="b" * 32, get_conversation=fake_get,
+                create_conversation=conflict_create)
+            with mock.patch.object(observation, "WAIT_POLL", 5.0):
+                with isolated_env(home2):
+                    first = await app2.dispatch("start", {
+                        "project_id": "p1", "environment_id": "w1",
+                        "prompt": "占用"}, req(10))
+                    self.assertIn("c1", app2.manager.slots)
+                    self.assertEqual(app2.manager.slots["c1"].task_id,
+                                     first["task_id"])
+                    second_id = "b" * 32 + "." + req(11)
+                    second = asyncio.create_task(app2.dispatch("start", {
+                        "project_id": "p1", "environment_id": "w1",
+                        "prompt": "冲突"}, req(11)))
+                    await asyncio.wait_for(binding_entered.wait(), 2)
+                    second_wait = asyncio.create_task(app2.dispatch("wait", {
+                        "task_id": second_id, "timeout_seconds": 30}, req(12)))
+                    deadline = time.monotonic() + 2
+                    while (second_id not in app2.manager._orphan_waiters
+                           and time.monotonic() < deadline):
+                        await asyncio.sleep(0.005)
+                    self.assertIn(second_id, app2.manager._orphan_waiters)
+                    binding_gate.set()
+                    with self.assertRaises(sidecar.SidecarError) as ctx:
+                        await second
+                    self.assertEqual(ctx.exception.code, "binding_conflict")
+                    data = await app2.dispatch("status", {
+                        "task_id": second_id}, req(13))
+                    self.assertEqual(data["delivery"], "created_only")
+                    self.assertEqual((data["state"], data["reason"]),
+                                     ("uncertain", "binding_conflict"))
+                    waited = await asyncio.wait_for(second_wait, 1.0)
+                    self.assertEqual(waited["wait_outcome"], "uncertain")
+                    self.assertEqual(waited["delivery"], "created_only")
+                    self.assertEqual((waited["state"], waited["reason"]),
+                                     ("uncertain", "binding_conflict"))
+                    self.assertEqual(app2.manager.slots["c1"].task_id,
+                                     first["task_id"])
+
+
 if __name__ == "__main__":
     unittest.main()

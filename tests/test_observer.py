@@ -15,6 +15,7 @@ from helpers import (MockUpstream, isolated_env, read_recorded_args, run_cli,
 import conversations
 import observation
 import sidecar
+import transcript
 from hook import Stop
 from observer import Activity, Evidence, decide
 
@@ -229,7 +230,8 @@ class DecideTests(unittest.TestCase):
 
 class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
     def make_app(self, home, cid="c1", *, send_receipt=None, send_gate=None,
-                 get_conversation=None, start_receipt=None, limits=None):
+                 get_conversation=None, start_receipt=None, limits=None,
+                 transcript_reader=None):
         async def fake_create(project_id, prompt, *, environment_id, title, model):
             if start_receipt is not None:
                 return await start_receipt(project_id, prompt)
@@ -250,9 +252,13 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                 return await send_receipt(conversation_id, prompt)
             return conversations.WriteReceipt("accepted", conversation_id, None, True)
 
+        options = {}
+        if transcript_reader is not None:
+            options["transcript_reader"] = transcript_reader
         return sidecar.Sidecar(
             instance_id="a" * 32, create_conversation=fake_create,
-            get_conversation=fake_get, send_message=fake_send, limits=limits)
+            get_conversation=fake_get, send_message=fake_send, limits=limits,
+            **options)
 
     async def stop(self, app, cid="c1", fully_idle=True, reason="NO_TOOL_CALL"):
         inbox = app.inboxes[cid]
@@ -408,13 +414,22 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("c1", app.manager.slots)
                 self.assertGreaterEqual(calls[0], 2)
 
-    async def test_send_begins_observation_before_receipt_and_late_receipt_cannot_rewrite_terminal(self):
+    async def test_send_collects_evidence_while_receipt_pending_then_delivers_after_normal_receipt(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
             write_transcript(home, "c1", simple_history("c1"))
             send_gate = asyncio.Event()
             send_entered = asyncio.Event()
+            observed = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            class SignalingReader(transcript.TranscriptReader):
+                def refresh(self, cursor=None):
+                    result = super().refresh(cursor)
+                    if result.rows:
+                        loop.call_soon_threadsafe(observed.set)
+                    return result
 
             async def fake_send(cid, prompt, *, model=None):
                 send_entered.set()
@@ -422,7 +437,9 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                 return conversations.WriteReceipt("accepted", cid, None, True)
 
             with isolated_env(home):
-                app = self.make_app(home, send_receipt=fake_send)
+                app = self.make_app(
+                    home, send_receipt=fake_send,
+                    transcript_reader=lambda cid: SignalingReader(cid))
                 task_id = "a" * 32 + "." + req(1)
                 send_task = asyncio.create_task(app.dispatch("send", {
                     "conversation_id": "c1", "prompt": "回执前完成"}, req(1)))
@@ -432,16 +449,206 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     reply_row(3, "提前完成的结果"),
                 ])
                 await self.stop(app)
-                before_receipt = await self.wait_for(
-                    app, task_id,
-                    lambda d: d["state"] == "completed")
-                self.assertEqual(before_receipt["result"]["text"], "提前完成的结果")
+                await asyncio.wait_for(observed.wait(), 2)
+                deadline = time.monotonic() + 2
+                while app.inboxes["c1"].has_signal() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.005)
+
+                # 回执在途：证据已收集，但状态仍为 dispatching，不能自动确认、发布终态或释放占位。
+                pending = await self.wait_for(
+                    app, task_id, lambda d: d["state"] == "dispatching")
+                self.assertNotIn("delivery", pending)
+                self.assertNotIn("result", pending)
+                self.assertIn("c1", app.manager.slots)
+                pending_wait = await app.dispatch("wait", {
+                    "task_id": task_id, "timeout_seconds": 0}, req(2))
+                self.assertEqual(pending_wait["wait_outcome"], "timeout")
+                self.assertEqual(pending_wait["state"], "dispatching")
+                self.assertNotIn("result", pending_wait)
+
+                waiter = asyncio.create_task(app.dispatch("wait", {
+                    "task_id": task_id, "timeout_seconds": 2}, req(3)))
+                waiter_loop = time.monotonic() + 2
+                while not app.manager.slots["c1"].waiters and time.monotonic() < waiter_loop:
+                    await asyncio.sleep(0.005)
+                self.assertTrue(app.manager.slots["c1"].waiters)
+                await asyncio.sleep(0.02)
+                self.assertFalse(waiter.done())
+
                 send_gate.set()
                 data = await send_task
-                self.assertEqual(data["state"], "completed")
                 self.assertEqual(data["delivery"], "accepted")
-                self.assertEqual(data["result"]["text"], "提前完成的结果")
-                self.assertEqual(data["reply_step"], 3)
+                self.assertNotEqual(data["state"], "dispatching")
+                waited = await asyncio.wait_for(waiter, 2)
+                self.assertEqual(waited["wait_outcome"], "finished")
+                self.assertEqual(waited["delivery"], "accepted")
+                self.assertEqual(waited["state"], "completed")
+                self.assertEqual(waited["reply_step"], 3)
+                self.assertEqual(waited["result"]["text"], "提前完成的结果")
+                final = await app.dispatch("status", {"task_id": task_id}, req(4))
+                self.assertEqual(final["state"], "completed")
+                self.assertEqual(final["result"]["text"], "提前完成的结果")
+                self.assertNotIn("c1", app.manager.slots)
+
+    async def test_send_receipt_unknown_recovers_with_matching_collected_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", cfg())
+            write_transcript(home, "c1", simple_history("c1"))
+            send_gate = asyncio.Event()
+            send_entered = asyncio.Event()
+            observed = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            class SignalingReader(transcript.TranscriptReader):
+                def refresh(self, cursor=None):
+                    result = super().refresh(cursor)
+                    if result.rows:
+                        loop.call_soon_threadsafe(observed.set)
+                    return result
+
+            async def fake_send(cid, prompt, *, model=None):
+                send_entered.set()
+                await send_gate.wait()
+                return await _unknown_receipt(cid)
+
+            with isolated_env(home):
+                app = self.make_app(
+                    home, send_receipt=fake_send,
+                    transcript_reader=lambda cid: SignalingReader(cid))
+                task_id = "a" * 32 + "." + req(1)
+                send_task = asyncio.create_task(app.dispatch("send", {
+                    "conversation_id": "c1", "prompt": "未知后可恢复"}, req(1)))
+                await asyncio.wait_for(send_entered.wait(), 2)
+                append_rows(home, "c1", [
+                    input_row(2, "未知后可恢复"),
+                    reply_row(3, "匹配恢复的结果"),
+                ])
+                await self.stop(app)
+                await asyncio.wait_for(observed.wait(), 2)
+                deadline = time.monotonic() + 2
+                while app.inboxes["c1"].has_signal() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.005)
+                pending = await app.dispatch("status", {"task_id": task_id}, req(2))
+                self.assertEqual(pending["state"], "dispatching")
+                self.assertNotIn("result", pending)
+                send_gate.set()
+                data = await send_task
+                self.assertEqual(data["delivery"], "accepted")
+                self.assertNotEqual(data["state"], "uncertain")
+                waited = await app.dispatch("wait", {
+                    "task_id": task_id, "timeout_seconds": 2}, req(3))
+                self.assertEqual(waited["wait_outcome"], "finished")
+                self.assertEqual(waited["delivery"], "accepted")
+                self.assertEqual(waited["state"], "completed")
+                self.assertEqual(waited["reply_step"], 3)
+                self.assertEqual(waited["result"]["text"], "匹配恢复的结果")
+                self.assertNotIn("c1", app.manager.slots)
+
+    async def test_send_receipt_conflicts_freeze_target_mismatch_and_block_delivery(self):
+        variants = [
+            ("different_id", lambda cid: conversations.WriteReceipt(
+                "unknown", "different", "target_mismatch", False)),
+            ("same_id_reason", lambda cid: conversations.WriteReceipt(
+                "unknown", cid, "target_mismatch", False)),
+            ("accepted_unverified", lambda cid: conversations.WriteReceipt(
+                "accepted", cid, None, False)),
+            ("rejected_unverified", lambda cid: conversations.WriteReceipt(
+                "rejected", cid, "model_rejected", False)),
+        ]
+        for label, receipt_factory in variants:
+            with self.subTest(variant=label):
+                with tempfile.TemporaryDirectory() as td:
+                    home = Path(td)
+                    write_project_config(home, "p1.json", cfg())
+                    write_transcript(home, "c1", simple_history("c1"))
+                    send_gate = asyncio.Event()
+                    send_entered = asyncio.Event()
+                    observed = asyncio.Event()
+                    loop = asyncio.get_running_loop()
+
+                    class SignalingReader(transcript.TranscriptReader):
+                        def refresh(self, cursor=None):
+                            result = super().refresh(cursor)
+                            if result.rows:
+                                loop.call_soon_threadsafe(observed.set)
+                            return result
+
+                    async def fake_send(cid, prompt, *, model=None):
+                        send_entered.set()
+                        await send_gate.wait()
+                        return receipt_factory(cid)
+
+                    with isolated_env(home):
+                        app = self.make_app(
+                            home, send_receipt=fake_send,
+                            transcript_reader=lambda cid: SignalingReader(cid))
+                        task_id = "a" * 32 + "." + req(1)
+                        send_task = asyncio.create_task(app.dispatch("send", {
+                            "conversation_id": "c1", "prompt": "冲突场景"}, req(1)))
+                        await asyncio.wait_for(send_entered.wait(), 2)
+                        append_rows(home, "c1", [
+                            input_row(2, "冲突场景"),
+                            reply_row(3, "不应交付的正文"),
+                        ])
+                        await self.stop(app)
+                        await asyncio.wait_for(observed.wait(), 2)
+                        deadline = time.monotonic() + 2
+                        while app.inboxes["c1"].has_signal() and time.monotonic() < deadline:
+                            await asyncio.sleep(0.005)
+                        pending = await self.wait_for(
+                            app, task_id, lambda d: d["state"] == "dispatching")
+                        self.assertNotIn("delivery", pending)
+                        self.assertNotIn("result", pending)
+                        pending_wait = await app.dispatch("wait", {
+                            "task_id": task_id, "timeout_seconds": 0}, req(2))
+                        self.assertEqual(pending_wait["wait_outcome"], "timeout")
+                        self.assertEqual(pending_wait["state"], "dispatching")
+
+                        with mock.patch.object(observation, "WAIT_POLL", 5.0):
+                            waiter = asyncio.create_task(app.dispatch("wait", {
+                                "task_id": task_id, "timeout_seconds": 30}, req(3)))
+                            waiter_loop = time.monotonic() + 2
+                            while (not app.manager.slots["c1"].waiters
+                                   and time.monotonic() < waiter_loop):
+                                await asyncio.sleep(0.005)
+                            self.assertTrue(app.manager.slots["c1"].waiters)
+                            send_gate.set()
+                            data = await send_task
+                            self.assertEqual(data["delivery"], "unknown")
+                            self.assertEqual((data["state"], data["reason"]),
+                                             ("uncertain", "target_mismatch"))
+                            self.assertNotIn("result", data)
+                            self.assertNotIn("input_step", data)
+                            self.assertNotIn("reply_step", data)
+                            self.assertEqual(data["observed_models"], [])
+                            waited = await asyncio.wait_for(waiter, 2)
+                        self.assertEqual(waited["wait_outcome"], "uncertain")
+                        self.assertEqual(waited["delivery"], "unknown")
+                        self.assertEqual((waited["state"], waited["reason"]),
+                                         ("uncertain", "target_mismatch"))
+                        self.assertNotIn("result", waited)
+                        self.assertNotIn("input_step", waited)
+                        self.assertNotIn("reply_step", waited)
+                        self.assertIn("c1", app.manager.slots)
+                        status = await app.dispatch("status", {"task_id": task_id}, req(4))
+                        self.assertEqual(status["delivery"], "unknown")
+                        self.assertEqual((status["state"], status["reason"]),
+                                         ("uncertain", "target_mismatch"))
+                        self.assertNotIn("result", status)
+                        self.assertEqual(status["observed_models"], [])
+                        session = await app.dispatch("status", {
+                            "conversation_id": "c1"}, req(5))
+                        self.assertEqual(session["activity"], "unknown")
+                        self.assertEqual(session["active_task_id"], task_id)
+                        await asyncio.sleep(0.05)
+                        again = await app.dispatch("status", {"task_id": task_id}, req(6))
+                        self.assertEqual((again["state"], again["reason"]),
+                                         ("uncertain", "target_mismatch"))
+                        self.assertEqual(again["delivery"], "unknown")
+                        self.assertNotIn("result", again)
+                        self.assertNotIn("input_step", again)
+                        self.assertNotIn("reply_step", again)
 
     async def test_start_early_stop_before_create_receipt_replayed_into_observation(self):
         with tempfile.TemporaryDirectory() as td:

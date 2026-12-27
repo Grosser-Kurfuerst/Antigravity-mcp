@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 
 from observer import (
     Activity,
+    Decision,
     EVENT_GAP,
     Evidence,
     MISSING_REASONS,
@@ -707,60 +708,70 @@ class Observation:
                 self.poll_count = 0
                 if drained:
                     self.poll_count = 0
+            receipt_pending = (self.record.delivery is None
+                               and self.record.state not in TERMINAL_TASK_STATES)
             if self.retry_at is not None and self.clock() >= self.retry_at:
                 self.retries_done += 1
                 self.retry_at = None
 
+            pending_missing = False
+            pending_cancel = False
             cancel_confirmed = self.retries_done >= 1
             base_evidence = self._evidence(
                 cand, run_state=run_state, fresh_idle=fresh_idle,
                 retry_exhausted=False, cancel_confirmed=cancel_confirmed)
-            decision = decide(base_evidence)
-
-            pending_missing = False
-            pending_cancel = False
-            if (decision.state == "uncertain" and decision.reason in MISSING_REASONS):
-                pass
-            elif self._end_candidate(cand, base_evidence, run_state, fresh_idle):
-                exhausted_evidence = replace(base_evidence, retry_budget_exhausted=True)
-                exhausted_decision = decide(exhausted_evidence)
-                if (exhausted_decision.state == "uncertain"
-                        and exhausted_decision.reason in MISSING_REASONS
-                        and decision.state in ("verifying", "accepted", "uncertain")):
-                    pending_missing = True
-                    if self.retries_done >= MAX_MISSING_CHECKS:
-                        decision = exhausted_decision
-                    else:
-                        pending_missing = True
-                elif (decision.state == "verifying"
-                      and not cancel_confirmed
-                      and base_evidence.canceled_step is not None):
-                    pending_cancel = True
-                elif decision.state == "verifying":
-                    pending_missing = True
-
-            if pending_missing and self.retries_done < MAX_MISSING_CHECKS:
-                if self.retry_at is None:
-                    index = min(self.retries_done, len(self.backoff) - 1)
-                    self.retry_at = self.clock() + self.backoff[index]
-            elif pending_cancel:
-                if self.retry_at is None:
-                    self.retry_at = self.clock() + self.backoff[0]
-            elif not pending_missing:
+            if receipt_pending:
+                # 写回执在途：继续增量读取并保留局部证据，但不确认投递、不发布终态、不释放占位。
+                decision = Decision("dispatching", self.record.reason, "busy", None)
                 self.retry_at = None
+            else:
+                decision = decide(base_evidence)
+                if (decision.state == "uncertain" and decision.reason in MISSING_REASONS):
+                    pass
+                elif self._end_candidate(cand, base_evidence, run_state, fresh_idle):
+                    exhausted_evidence = replace(base_evidence, retry_budget_exhausted=True)
+                    exhausted_decision = decide(exhausted_evidence)
+                    if (exhausted_decision.state == "uncertain"
+                            and exhausted_decision.reason in MISSING_REASONS
+                            and decision.state in ("verifying", "accepted", "uncertain")):
+                        pending_missing = True
+                        if self.retries_done >= MAX_MISSING_CHECKS:
+                            decision = exhausted_decision
+                        else:
+                            pending_missing = True
+                    elif (decision.state == "verifying"
+                          and not cancel_confirmed
+                          and base_evidence.canceled_step is not None):
+                        pending_cancel = True
+                    elif decision.state == "verifying":
+                        pending_missing = True
 
-            # 输入已唯一匹配时确认投递事实。
+                if pending_missing and self.retries_done < MAX_MISSING_CHECKS:
+                    if self.retry_at is None:
+                        index = min(self.retries_done, len(self.backoff) - 1)
+                        self.retry_at = self.clock() + self.backoff[index]
+                elif pending_cancel:
+                    if self.retry_at is None:
+                        self.retry_at = self.clock() + self.backoff[0]
+                elif not pending_missing:
+                    self.retry_at = None
+
+            conflict_target = bool(base_evidence.target_mismatch)
+            # 输入已唯一匹配时确认投递事实；回执在途或目标冲突时禁止自动确认。
             upgrade_delivery = None
-            if (cand.input_step is not None
-                    and self.record.delivery in (None, "created_only", "unknown")
-                    and not cand.target_mismatch):
+            if (not receipt_pending and not conflict_target
+                    and cand.input_step is not None
+                    and self.record.delivery in (None, "created_only", "unknown")):
                 upgrade_delivery = "accepted"
 
-            observed_models = self._observed_models(cand)
+            history_invalid = bool(cand.history_changed)
+            observed_models = ([] if (receipt_pending or conflict_target or history_invalid)
+                               else self._observed_models(cand))
             actual_model = None
-            if (cand.reply_step is not None and cand.input_step is not None
+            if (not receipt_pending and not conflict_target and not history_invalid
+                    and cand.reply_step is not None and cand.input_step is not None
                     and cand.reply_step == cand.last_step
-                    and not cand.ambiguous_input and not cand.target_mismatch):
+                    and not cand.ambiguous_input):
                 actual_model = cand.reply_model
             warnings = [w for w in self.record.warnings if w != "model_mismatch"]
             if (actual_model is not None and self.record.requested_model
@@ -769,24 +780,29 @@ class Observation:
 
             result_text = None
             reply_step = None
-            if (decision.state == "completed"
+            if (not receipt_pending
+                    and decision.state == "completed"
                     and decision.candidate_reply_step is not None
                     and cand.reply_text is not None):
                 result_text = cand.reply_text
                 reply_step = decision.candidate_reply_step
-            elif decision.state == "completed":
+            elif not receipt_pending and decision.state == "completed":
                 decision = replace(decision, state="uncertain",
                                    reason="result_incomplete", activity="unknown",
                                    candidate_reply_step=None)
-            elif (cand.reply_step is not None
-                  and not cand.ambiguous_input and not cand.target_mismatch
+            elif (not receipt_pending
+                  and cand.reply_step is not None
+                  and not cand.ambiguous_input and not conflict_target
+                  and not history_invalid
                   and decision.state in ("uncertain", "canceled", "failed")):
                 reply_step = cand.reply_step
 
-            release = decision.activity == "clear" and (
-                decision.state in TERMINAL_TASK_STATES
-                or decision.reason in ("ambiguous_input", "sensitive_result"))
-            if (self.record.state in TERMINAL_TASK_STATES
+            release = (not receipt_pending
+                       and decision.activity == "clear" and (
+                           decision.state in TERMINAL_TASK_STATES
+                           or decision.reason in ("ambiguous_input", "sensitive_result")))
+            if (not receipt_pending
+                    and self.record.state in TERMINAL_TASK_STATES
                     and self.record.state == "failed"
                     and self.record.reason in ("initial_rejected", "first_input_rejected",
                                                "rejected")
@@ -795,13 +811,16 @@ class Observation:
                 release = True
                 decision = replace(decision, activity="clear")
 
+            published_input_step = (None if (
+                conflict_target or cand.ambiguous_input or cand.history_changed)
+                else cand.input_step)
             needs_commit = (
                 release
                 or decision.state != self.record.state
                 or decision.reason != self.record.reason
                 or upgrade_delivery is not None
-                or (cand.input_step is not None
-                    and self.record.input_step != cand.input_step)
+                or (published_input_step is not None
+                    and self.record.input_step != published_input_step)
                 or actual_model != self.record.actual_model
                 or observed_models != self.record.observed_models
                 or warnings != self.record.warnings
@@ -820,9 +839,9 @@ class Observation:
                     state=decision.state,
                     reason=decision.reason,
                     activity=decision.activity,
-                    input_step=cand.input_step,
+                    input_step=published_input_step,
                     reply_step=reply_step,
-                    reply_model=cand.reply_model,
+                    reply_model=cand.reply_model if not conflict_target else None,
                     result_text=result_text,
                     observed_models=observed_models,
                     actual_model=actual_model,
