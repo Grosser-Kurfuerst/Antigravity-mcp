@@ -5,3 +5,4 @@
 - [Antigravity Bridge 系统设计](design.md) — 说明 CLI 命令契约、插件分工、任务状态与故障恢复。
 - [Antigravity Bridge 首版实现计划](implementation/README.md) — 汇总 CLI 和插件的共同契约、阶段文档与验收顺序。
 - [联调记录与验证计划](validation.md) — 记录跨项目派发、桌面交互、结果回收的实测行为、接口取舍和后续验证步骤。
+- [P0 真机 Stop 计数验证挂接](stop-probe.md) — 说明独立验收时仅测试用、明确目标会话且有界的 Stop 计数挂接方法。

@@ -1,0 +1,1 @@
+{"display_name":"Antigravity Bridge","command":"python3","args":["-I","-B","../..","sidecar"],"restart_policy":"on-failure"}

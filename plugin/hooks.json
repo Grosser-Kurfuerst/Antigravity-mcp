@@ -1,0 +1,1 @@
+{"antigravity-bridge":{"Stop":[{"type":"command","command":"python3 -I -B . hook","timeout":2}]}}

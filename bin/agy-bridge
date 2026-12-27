@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+self=$0
+script_dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)
+plugin_dir=$(CDPATH= cd -- "$script_dir/../plugin" && pwd -P)
+exec python3 -I -B "$plugin_dir" cli "$@"
