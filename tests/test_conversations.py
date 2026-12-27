@@ -233,7 +233,7 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
 
         before = len(self.upstream.requests)
         with self.assertRaises(conversations.ConversationError) as ctx:
-            conversations.post("CreateConversation", {"x": 1})
+            conversations.post("DeleteConversation", {"x": 1})
         self.assertEqual(ctx.exception.code, "invalid_request")
         self.assertEqual(len(self.upstream.requests), before)
 

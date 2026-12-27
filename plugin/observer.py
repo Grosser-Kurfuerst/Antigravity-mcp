@@ -49,6 +49,10 @@ class StopInbox:
         self._pending.clear()
         self._ready.set()
 
+    def report_gap(self) -> None:
+        """由创建窗口溢出等外部原因显式报告事件缺口。"""
+        self._mark_gap()
+
     def receive(self, stop: Stop) -> bool:
         """同步校验并放入一个窗口内的信号；返回是否入队。"""
         if not isinstance(stop, Stop):

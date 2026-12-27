@@ -1,0 +1,333 @@
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from helpers import isolated_env, write_project_config
+
+import conversations
+import sidecar
+import targets
+
+
+def config(pid, name="", environments=None):
+    value = {"id": pid, "name": name}
+    if environments is not None:
+        value["environments"] = {
+            "environments": [{"id": env_id, "name": env_name}
+                             for env_id, env_name in environments]
+        }
+    return value
+
+
+class TargetCatalogTests(unittest.TestCase):
+    def test_projects_listing_sorting_defaults_and_partial(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p2.json", config("p2", "同名"))
+            write_project_config(home, "p3.json", config("p3", "同名"))
+            write_project_config(home, "p1.json", config("p1", "无会话"))
+            write_project_config(home, "p4.json", config("p4", "两环境", [("w2", "二"), ("w1", "一")]))
+            write_project_config(home, "broken.json", "{bad")
+            with isolated_env(home):
+                data = targets.projects(page_size=20)
+            self.assertEqual(data["coverage"], "partial")
+            self.assertEqual(data["reason"], "invalid_config")
+            self.assertIsNone(data["next_cursor"])
+            ids = [item["project_id"] for item in data["items"]]
+            self.assertEqual(ids, ["p1", "p2", "p3", "p4"])
+            by_id = {item["project_id"]: item for item in data["items"]}
+            self.assertEqual(by_id["p1"]["environments"],
+                             [{"environment_id": None, "name": "default"}])
+            self.assertEqual(by_id["p2"]["name"], "同名")
+            self.assertEqual(by_id["p3"]["name"], "同名")
+            self.assertEqual(by_id["p4"]["environments"], [
+                {"environment_id": None, "name": "default"},
+                {"environment_id": "w1", "name": "一"},
+                {"environment_id": "w2", "name": "二"},
+            ])
+            with isolated_env(home):
+                self.assertEqual(targets.verify_target("p4", "w2")["project_id"], "p4")
+                self.assertEqual(targets.verify_target("p1", None)["project_id"], "p1")
+                with self.assertRaises(targets.TargetError) as ctx:
+                    targets.verify_target("p4", "missing")
+                self.assertEqual(ctx.exception.code, "target_unverified")
+
+    def test_missing_directory_and_conflicting_duplicate_ids(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            with isolated_env(home):
+                data = targets.projects()
+            self.assertEqual(data["items"], [])
+            self.assertEqual(data["coverage"], "partial")
+            self.assertEqual(data["reason"], "config_unavailable")
+
+            write_project_config(home, "a.json", config("dup", "甲"))
+            write_project_config(home, "b.json", config("dup", "乙"))
+            write_project_config(home, "ok.json", config("ok", "正常"))
+            with isolated_env(home):
+                data = targets.projects()
+                self.assertEqual([item["project_id"] for item in data["items"]], ["ok"])
+                self.assertEqual(data["coverage"], "partial")
+                self.assertIn("duplicate_project_id", data["reason"])
+                with self.assertRaises(targets.TargetError) as ctx:
+                    targets.verify_target("dup", None)
+                self.assertEqual(ctx.exception.code, "target_unverified")
+                with self.assertRaises(targets.TargetError) as ctx:
+                    targets.projects(project_id="dup")
+                self.assertEqual(ctx.exception.code, "target_unverified")
+
+
+class SessionParsingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_list_sessions_body_filters_titles_and_get_fallback(self):
+        bodies = []
+        raw_response = {
+            "conversations": [
+                {"id": "c1", "metadata": {"projectId": "p1", "parentConversationId": "",
+                                          "environmentId": "w1"},
+                 "annotations": {"title": "标题一"}, "state": {"runState": "RUN_STATE_IDLE"}},
+                {"id": "child", "metadata": {"projectId": "p1", "parentConversationId": "c1"},
+                 "annotations": {}},
+                {"id": "arch", "metadata": {"projectId": "p1"},
+                 "annotations": {"archived": True}},
+                {"id": "other", "metadata": {"projectId": "p2"}, "annotations": {}},
+                {"id": "c2", "state": {"runState": "RUN_STATE_IDLE",
+                                       "summary": "来自摘要的标题"}},
+                {"id": "c3", "metadata": {}},
+                {"id": "c4", "metadata": {"projectId": "p1"}},
+            ],
+            "nextPageToken": "opaque-upstream",
+        }
+
+        def fake_post(method, body):
+            bodies.append((method, body))
+            return raw_response
+
+        async def fake_get(cid):
+            if cid == "c2":
+                return conversations.Conversation("c2", "p1", "wx", "RUN_STATE_RUNNING", (), "完整标题")
+            if cid == "c4":
+                return conversations.Conversation("c4", "p1", None, "RUN_STATE_IDLE", ())
+            raise conversations.ConversationError("target_unverified", "无法核实。")
+
+        page = await conversations.list_sessions("p1", 20, post_fn=fake_post, get_fn=fake_get)
+        self.assertEqual(bodies, [("ListConversations", {
+            "projectId": "p1", "parentConversationId": "",
+            "includeArchived": False, "pageSize": 20,
+        })])
+        self.assertEqual(page.next_token, "opaque-upstream")
+        self.assertEqual(page.partial_reason, "item_unverified")
+        self.assertEqual(page.items, [
+            {"conversation_id": "c1", "project_id": "p1", "environment_id": "w1",
+             "title": "标题一", "run_state": "RUN_STATE_IDLE"},
+            {"conversation_id": "c2", "project_id": "p1", "environment_id": "wx",
+             "title": "来自摘要的标题", "run_state": "RUN_STATE_RUNNING"},
+            {"conversation_id": "c4", "project_id": "p1", "environment_id": None,
+             "title": "", "run_state": None},
+        ])
+
+        bodies.clear()
+        calls = []
+
+        async def token_get(cid):
+            calls.append(cid)
+            return conversations.Conversation(cid, "p1", None, "RUN_STATE_IDLE", ())
+
+        page2 = await conversations.list_sessions(
+            "p1", 5, "up-token",
+            post_fn=lambda method, body: (bodies.append((method, body)) or {"conversations": []}),
+            get_fn=token_get,
+        )
+        self.assertEqual(bodies[0][1], {
+            "projectId": "p1", "parentConversationId": "",
+            "includeArchived": False, "pageSize": 5, "pageToken": "up-token",
+        })
+        self.assertEqual(page2.items, [])
+        self.assertIsNone(page2.next_token)
+
+    async def test_empty_middle_page_keeps_next_cursor(self):
+        bodies = []
+
+        def fake_post(method, body):
+            bodies.append(body)
+            return {"conversations": [], "nextPageToken": "next-token"}
+
+        page = await conversations.list_sessions("p1", 20, post_fn=fake_post)
+        self.assertEqual(page.items, [])
+        self.assertEqual(page.next_token, "next-token")
+
+
+class CursorAndTargetDispatchTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._clock = [1000.0]
+
+    def clock(self):
+        return self._clock[0]
+
+    async def test_projects_cursor_misuse_expiry_instance_and_disappear(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            for index in range(1, 6):
+                write_project_config(home, f"p{index}.json", config(f"p{index}", f"项目{index}"))
+            with isolated_env(home):
+                app = sidecar.Sidecar(instance_id="a" * 32, clock=self.clock)
+                first = await app.dispatch("projects", {"page_size": 2}, "1" * 32)
+                self.assertEqual([item["project_id"] for item in first["items"]], ["p1", "p2"])
+                token = first["next_cursor"]
+                self.assertIsNotNone(token)
+                self.assertNotIn("p3", json.dumps(first))
+
+                with self.assertRaises(sidecar.SidecarError) as ctx:
+                    await app.dispatch("projects", {"page_size": 3, "cursor": token}, "2" * 32)
+                self.assertEqual(ctx.exception.code, "invalid_cursor")
+                with self.assertRaises(sidecar.SidecarError) as ctx:
+                    await app.dispatch("projects", {"project_id": "p1", "page_size": 2,
+                                                    "cursor": token}, "3" * 32)
+                self.assertEqual(ctx.exception.code, "invalid_cursor")
+                with self.assertRaises(sidecar.SidecarError) as ctx:
+                    await app.dispatch("sessions", {"project_id": "p1", "page_size": 2,
+                                                    "cursor": token}, "4" * 32)
+                self.assertEqual(ctx.exception.code, "invalid_cursor")
+
+                other = sidecar.Sidecar(instance_id="b" * 32, clock=self.clock)
+                with self.assertRaises(sidecar.SidecarError) as ctx:
+                    await other.dispatch("projects", {"page_size": 2, "cursor": token}, "5" * 32)
+                self.assertEqual(ctx.exception.code, "invalid_cursor")
+
+                self._clock[0] += 601
+                with self.assertRaises(sidecar.SidecarError) as ctx:
+                    await app.dispatch("projects", {"page_size": 2, "cursor": token}, "6" * 32)
+                self.assertEqual(ctx.exception.code, "invalid_cursor")
+
+                second = await app.dispatch("projects", {"page_size": 2}, "7" * 32)
+                next_token = second["next_cursor"]
+                (home / ".gemini" / "config" / "projects" / "p3.json").unlink()
+                third = await app.dispatch("projects", {"page_size": 2, "cursor": next_token}, "8" * 32)
+                self.assertEqual([item["project_id"] for item in third["items"]], ["p4"])
+                self.assertEqual(third["coverage"], "partial")
+                self.assertEqual(third["reason"], "project_disappeared")
+                self.assertIsNotNone(third["next_cursor"])
+                fourth = await app.dispatch(
+                    "projects", {"page_size": 2, "cursor": third["next_cursor"]}, "9" * 32)
+                self.assertEqual([item["project_id"] for item in fourth["items"]], ["p5"])
+
+    async def test_sessions_cursor_filtering_empty_page_disappear_and_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", config("p1", "项目"))
+            calls = []
+            pages = [
+                conversations.ConversationPage([
+                    {"conversation_id": "c1", "project_id": "p1", "environment_id": None,
+                     "title": "会话一", "run_state": "RUN_STATE_IDLE"},
+                ], "up-1", None),
+                conversations.ConversationPage([], "up-2", None),
+                conversations.ConversationPage([
+                    {"conversation_id": "c2", "project_id": "p1", "environment_id": "w1",
+                     "title": "", "run_state": None},
+                ], None, None),
+            ]
+
+            async def fake_list(project_id, page_size, page_token):
+                calls.append((project_id, page_size, page_token))
+                return pages.pop(0)
+
+            async def fake_get(cid):
+                return conversations.Conversation(cid, "p1", None, "RUN_STATE_IDLE", ())
+
+            with isolated_env(home):
+                app = sidecar.Sidecar(instance_id="a" * 32, list_conversations=fake_list,
+                                      get_conversation=fake_get)
+                first = await app.dispatch(
+                    "sessions", {"project_id": "p1", "page_size": 1}, "1" * 32)
+                self.assertEqual(calls, [("p1", 1, None)])
+                self.assertEqual(first["items"][0]["conversation_id"], "c1")
+                self.assertEqual(first["coverage"], "complete")
+                token = first["next_cursor"]
+                self.assertNotEqual(token, "up-1")
+
+                with self.assertRaises(sidecar.SidecarError) as ctx:
+                    await app.dispatch(
+                        "sessions", {"project_id": "p2", "page_size": 1, "cursor": token}, "2" * 32)
+                self.assertEqual(ctx.exception.code, "invalid_cursor")
+
+                second = await app.dispatch(
+                    "sessions", {"project_id": "p1", "page_size": 1, "cursor": token}, "3" * 32)
+                self.assertEqual(second["items"], [])
+                self.assertIsNotNone(second["next_cursor"])
+                self.assertEqual(calls[-1], ("p1", 1, "up-1"))
+
+                (home / ".gemini" / "config" / "projects" / "p1.json").unlink()
+                third = await app.dispatch(
+                    "sessions", {"project_id": "p1", "page_size": 1,
+                                 "cursor": second["next_cursor"]}, "4" * 32)
+                self.assertEqual(third["coverage"], "partial")
+                self.assertEqual(third["reason"], "project_disappeared")
+                self.assertEqual(calls[-1], ("p1", 1, "up-2"))
+
+            # 缺少配置时通过会话候选与独立 get 核实项目；空列表不能证明。
+            with isolated_env(home):
+                fallback_calls = []
+                fallback_pages = [
+                    conversations.ConversationPage([
+                        {"conversation_id": "c9", "project_id": "p9",
+                         "environment_id": "w1", "title": "候选",
+                         "run_state": "RUN_STATE_IDLE"},
+                    ], None, None),
+                    conversations.ConversationPage([], None, None),
+                ]
+
+                async def fallback_list(project_id, page_size, page_token):
+                    fallback_calls.append((project_id, page_size, page_token))
+                    return fallback_pages.pop(0)
+
+                async def fallback_get(cid):
+                    return conversations.Conversation(cid, "p9", "w1", "RUN_STATE_IDLE", ())
+
+                app2 = sidecar.Sidecar(instance_id="c" * 32,
+                                       list_conversations=fallback_list,
+                                       get_conversation=fallback_get)
+                data = await app2.dispatch("sessions", {"project_id": "p9"}, "5" * 32)
+                self.assertEqual(data["items"][0]["conversation_id"], "c9")
+                self.assertEqual(fallback_calls[0], ("p9", 20, None))
+                with self.assertRaises(sidecar.SidecarError) as ctx:
+                    await app2.dispatch("sessions", {"project_id": "p9"}, "6" * 32)
+                self.assertEqual(ctx.exception.code, "target_unverified")
+
+    async def test_rejected_targets_never_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", config("p1", "项目", [("w1", "测试")]))
+            writes = []
+            calls = []
+
+            async def fake_create(project_id, prompt, *, environment_id, title, model):
+                writes.append((project_id, prompt, environment_id, title, model))
+                return conversations.WriteReceipt("created", "c1", None, True)
+
+            async def fake_list(project_id, page_size, page_token):
+                calls.append((project_id, page_size, page_token))
+                return conversations.ConversationPage([], None, None)
+
+            async def fake_get(cid):
+                return conversations.Conversation(cid, "p1", "w1", "RUN_STATE_IDLE", ())
+
+            with isolated_env(home):
+                app = sidecar.Sidecar(
+                    instance_id="a" * 32, create_conversation=fake_create,
+                    list_conversations=fake_list, get_conversation=fake_get)
+                for index, args in enumerate([
+                    {"project_id": "missing", "prompt": "x"},
+                    {"project_id": "p1", "environment_id": "bad", "prompt": "x"},
+                ]):
+                    with self.assertRaises(sidecar.SidecarError) as ctx:
+                        await app.dispatch("start", args, f"{index + 1:032x}")
+                    self.assertEqual(ctx.exception.code, "target_unverified")
+                self.assertEqual(writes, [])
+                self.assertEqual(calls[0][0], "missing")
+
+
+if __name__ == "__main__":
+    unittest.main()

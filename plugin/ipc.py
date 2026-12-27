@@ -22,10 +22,11 @@ MAX_SUN_PATH = 107
 class IpcError(Exception):
     """携带稳定错误码的本机通信或协议错误。"""
 
-    def __init__(self, code: str, message: str = ""):
+    def __init__(self, code: str, message: str = "", *, extra: dict | None = None):
         super().__init__(message or code)
         self.code = code
         self.message = message or code
+        self.extra = dict(extra or {})
 
 
 @dataclass(frozen=True)

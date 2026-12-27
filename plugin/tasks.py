@@ -1,0 +1,436 @@
+"""任务登记、会话占位、创建窗口、游标与 P1 派发状态机。"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import secrets
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from hook import Stop
+from observer import StopInbox
+from transcript import Baseline
+
+LOGGER = logging.getLogger(__name__)
+
+ACTIVE_TASK_STATES = frozenset({
+    "dispatching", "accepted", "running", "needs_input", "verifying", "uncertain",
+})
+TERMINAL_TASK_STATES = frozenset({"completed", "canceled", "failed"})
+MAX_CREATE_WINDOW_STOPS = 64
+
+
+class TaskError(Exception):
+    def __init__(self, code: str, message: str | None = None, *, extra: dict | None = None):
+        text = message or code
+        super().__init__(text)
+        self.code = code
+        self.message = text
+        self.extra = dict(extra or {})
+
+
+@dataclass(frozen=True)
+class Limits:
+    max_active_tasks: int = 16
+    max_requests: int = 1024
+    max_cursors: int = 256
+    cursor_idle_seconds: float = 600.0
+
+
+@dataclass
+class CursorEntry:
+    op: str
+    project_id: str | None
+    page_size: int
+    data: dict
+    extra: dict
+    last_used: float
+
+
+class CursorStore:
+    def __init__(self, *, limits: Limits | None = None, clock=None):
+        self.limits = limits or Limits()
+        self.clock = time.monotonic if clock is None else clock
+        self._entries: dict[str, CursorEntry] = {}
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def create(self, op: str, project_id: str | None, page_size: int,
+               data: dict, *, extra: dict | None = None) -> str:
+        now = self.clock()
+        self._purge(now)
+        while len(self._entries) >= max(1, self.limits.max_cursors):
+            oldest = min(self._entries, key=lambda key: self._entries[key].last_used)
+            self._entries.pop(oldest, None)
+        token = secrets.token_hex(16)
+        self._entries[token] = CursorEntry(op, project_id, page_size, dict(data),
+                                           dict(extra or {}), now)
+        return token
+
+    def _purge(self, now: float) -> None:
+        expired = [key for key, entry in self._entries.items()
+                   if now - entry.last_used >= self.limits.cursor_idle_seconds]
+        for key in expired:
+            self._entries.pop(key, None)
+
+    def get(self, token: str, op: str, project_id: str | None, page_size: int) -> CursorEntry:
+        message = "游标无效或已失效，请从第一页重新查询。"
+        if not isinstance(token, str) or not token:
+            raise TaskError("invalid_cursor", message)
+        entry = self._entries.get(token)
+        if entry is None:
+            raise TaskError("invalid_cursor", message)
+        now = self.clock()
+        if now - entry.last_used >= self.limits.cursor_idle_seconds:
+            self._entries.pop(token, None)
+            raise TaskError("invalid_cursor", message)
+        if entry.op != op or entry.project_id != project_id or entry.page_size != page_size:
+            raise TaskError("invalid_cursor", message)
+        entry.last_used = now
+        return entry
+
+
+@dataclass
+class RequestEntry:
+    op: str
+    fingerprint: str
+    task: asyncio.Task | None = None
+    done: bool = False
+    result: dict | None = None
+    error: tuple[str, str, dict] | None = None
+
+
+@dataclass
+class TaskRecord:
+    task_id: str
+    op: str
+    request_id: str
+    requested_project_id: str
+    requested_environment_id: str | None
+    requested_model: str | None
+    input_length: int
+    input_digest: str
+    submitted_at: str | None = None
+    state: str = "dispatching"
+    reason: str | None = None
+    delivery: str | None = None
+    conversation_id: str | None = None
+    project_id: str | None = None
+    environment_id: str | None = None
+    actual_model: str | None = None
+    observed_models: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    baseline: Baseline | None = None
+    input_step: int | None = None
+    reply_step: int | None = None
+    result: dict | None = None
+    run_state: str | None = None
+    last_observed_at: str | None = None
+    stale: bool = False
+    pending_background: int | None = None
+    notify_task_id: str | None = None
+
+
+@dataclass
+class Reservation:
+    conversation_id: str
+    request_id: str
+    generation: int
+
+
+@dataclass
+class SessionSlot:
+    conversation_id: str
+    task_id: str
+    version: int
+    activity: str
+    background: set[str] = field(default_factory=set)
+    inbox: StopInbox | None = None
+    observe: asyncio.Task | None = None
+    waiters: set = field(default_factory=set)
+    baseline: Baseline | None = None
+
+
+@dataclass
+class CreateWindow:
+    task_id: str
+    project_id: str
+    opened_ns: int
+    stops: list[Stop] = field(default_factory=list)
+    overflow: bool = False
+
+    def add_stop(self, stop: Stop) -> None:
+        if self.overflow:
+            return
+        if len(self.stops) >= MAX_CREATE_WINDOW_STOPS:
+            self.overflow = True
+            self.stops.clear()
+            return
+        self.stops.append(stop)
+
+
+def snapshot(record: TaskRecord) -> dict:
+    data = {
+        "task_id": record.task_id,
+        "state": record.state,
+        "reason": record.reason,
+        "requested_model": record.requested_model,
+        "actual_model": record.actual_model,
+        "observed_models": list(record.observed_models),
+        "warnings": list(record.warnings),
+    }
+    if record.delivery is not None:
+        data["delivery"] = record.delivery
+    if record.conversation_id is not None:
+        data["conversation_id"] = record.conversation_id
+    if record.project_id is not None:
+        data["project_id"] = record.project_id
+        data["environment_id"] = record.environment_id
+    if record.reason == "target_mismatch" or (record.project_id is None and record.op == "start"):
+        data["requested_target"] = {
+            "project_id": record.requested_project_id,
+            "environment_id": record.requested_environment_id,
+        }
+    if record.input_step is not None:
+        data["input_step"] = record.input_step
+    if record.run_state is not None:
+        data["run_state"] = record.run_state
+    if record.last_observed_at is not None:
+        data["last_observed_at"] = record.last_observed_at
+        data["stale"] = record.stale
+    if record.pending_background is not None:
+        data["pending_background"] = record.pending_background
+    if record.state == "completed":
+        if record.reply_step is not None:
+            data["reply_step"] = record.reply_step
+        if record.result is not None:
+            data["result"] = record.result
+    return data
+
+
+class TaskManager:
+    def __init__(self, instance_id: str, *, inboxes: dict[str, StopInbox],
+                 limits: Limits | None = None, clock=None, wall_clock=None,
+                 observer_factory=None):
+        self.instance_id = instance_id
+        self.inboxes = inboxes
+        self.limits = limits or Limits()
+        self.clock = time.monotonic if clock is None else clock
+        self.wall_clock = (lambda: datetime.now(timezone.utc)) if wall_clock is None else wall_clock
+        self._observer_factory = observer_factory
+        self._secret = secrets.token_bytes(32)
+        self.requests: dict[str, RequestEntry] = {}
+        self.tasks: dict[str, TaskRecord] = {}
+        self.reservations: dict[str, Reservation] = {}
+        self.slots: dict[str, SessionSlot] = {}
+        self.create_windows: dict[str, CreateWindow] = {}
+        self.known_conversations: dict[str, int] = {}
+        self._generation = 0
+        self._last_slot_version = 0
+
+    def task_id(self, request_id: str) -> str:
+        return f"{self.instance_id}.{request_id}"
+
+    def now_ns(self) -> int:
+        return time.monotonic_ns()
+
+    def timestamp(self) -> str:
+        value = self.wall_clock()
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    def digest_args(self, op: str, args: dict) -> str:
+        canonical = json.dumps(
+            {"op": op, "args": args}, sort_keys=True, ensure_ascii=False,
+            allow_nan=False, separators=(",", ":"),
+        ).encode("utf-8")
+        return hmac.new(self._secret, canonical, hashlib.sha256).hexdigest()
+
+    def digest_input(self, prompt: str) -> tuple[int, str]:
+        raw = prompt.encode("utf-8")
+        return len(raw), hmac.new(self._secret, raw, hashlib.sha256).hexdigest()
+
+    def active_task_count(self) -> int:
+        return sum(1 for record in self.tasks.values()
+                   if record.state in ACTIVE_TASK_STATES)
+
+    def _raise_entry_error(self, entry: RequestEntry) -> None:
+        if entry.error is not None:
+            code, message, extra = entry.error
+            raise TaskError(code, message, extra=extra)
+
+    def _entry_result(self, task_id: str, entry: RequestEntry) -> dict:
+        self._raise_entry_error(entry)
+        if entry.op in ("start", "send", "status"):
+            record = self.tasks.get(task_id)
+            if record is not None:
+                return snapshot(record)
+        if entry.result is not None:
+            return entry.result
+        raise TaskError("task_unavailable", "任务不存在或已不在当前实例。")
+
+    async def execute(self, op: str, args: dict, request_id: str, runner) -> dict:
+        task_id = self.task_id(request_id)
+        fingerprint = self.digest_args(op, args)
+        existing = self.requests.get(task_id)
+        if existing is not None:
+            if existing.fingerprint != fingerprint:
+                raise TaskError("request_conflict", "相同请求 ID 的参数不一致。")
+            if not existing.done and existing.task is not None:
+                await asyncio.shield(existing.task)
+            return self._entry_result(task_id, existing)
+        if len(self.requests) >= self.limits.max_requests:
+            raise TaskError("resource_limit", "资源限制已满，请稍后重试。")
+        if op in ("start", "send") and self.active_task_count() >= self.limits.max_active_tasks:
+            error = TaskError("resource_limit", "资源限制已满，请稍后重试。")
+            self.requests[task_id] = RequestEntry(
+                op=op, fingerprint=fingerprint, done=True,
+                error=(error.code, error.message, {}))
+            raise error
+        entry = RequestEntry(op=op, fingerprint=fingerprint)
+        self.requests[task_id] = entry
+
+        async def wrapper() -> None:
+            try:
+                entry.result = await runner(task_id)
+            except TaskError as exc:
+                entry.error = (exc.code, exc.message, dict(exc.extra))
+            except Exception:
+                LOGGER.exception("dispatch failed unexpectedly")
+                entry.error = ("internal_error", "内部错误。", {})
+            finally:
+                entry.done = True
+
+        entry.task = asyncio.create_task(wrapper())
+        await asyncio.shield(entry.task)
+        return self._entry_result(task_id, entry)
+
+    def cache_request_error(self, request_id: str, error: TaskError) -> None:
+        task_id = self.task_id(request_id)
+        entry = self.requests.get(task_id)
+        if entry is not None:
+            entry.error = (error.code, error.message, dict(error.extra))
+            entry.result = None
+            entry.done = True
+
+    def get_task(self, task_id: str) -> TaskRecord:
+        record = self.tasks.get(task_id)
+        if record is None:
+            raise TaskError("task_unavailable", "任务不存在或已不在当前实例。")
+        return record
+
+    def create_task(self, task_id: str, op: str, request_id: str,
+                    project_id: str, environment_id: str | None,
+                    model: str | None, prompt: str) -> TaskRecord:
+        length, digest = self.digest_input(prompt)
+        record = TaskRecord(
+            task_id=task_id,
+            op=op,
+            request_id=request_id,
+            requested_project_id=project_id,
+            requested_environment_id=environment_id,
+            requested_model=model,
+            input_length=length,
+            input_digest=digest,
+            submitted_at=self.timestamp(),
+        )
+        self.tasks[task_id] = record
+        return record
+
+    def remove_task(self, task_id: str) -> None:
+        self.tasks.pop(task_id, None)
+
+    def reserve(self, conversation_id: str, request_id: str) -> Reservation:
+        if conversation_id in self.slots or conversation_id in self.reservations:
+            raise TaskError("busy", "会话仍在执行。")
+        self._generation += 1
+        reservation = Reservation(conversation_id, request_id, self._generation)
+        self.reservations[conversation_id] = reservation
+        return reservation
+
+    def reservation_valid(self, reservation: Reservation) -> bool:
+        return self.reservations.get(reservation.conversation_id) is reservation
+
+    def release_reservation(self, reservation: Reservation) -> None:
+        current = self.reservations.get(reservation.conversation_id)
+        if current is reservation:
+            self.reservations.pop(reservation.conversation_id, None)
+
+    def open_create_window(self, task_id: str, project_id: str) -> CreateWindow:
+        window = CreateWindow(task_id, project_id, time.monotonic_ns())
+        self.create_windows[task_id] = window
+        return window
+
+    def close_create_window(self, task_id: str) -> CreateWindow | None:
+        return self.create_windows.pop(task_id, None)
+
+    def active_windows_for_project(self, project_id: str) -> list[CreateWindow]:
+        return [window for window in self.create_windows.values()
+                if window.project_id == project_id]
+
+    def retain_early_stop(self, stop: Stop) -> bool:
+        windows = list(self.create_windows.values())
+        if not windows:
+            return False
+        for window in windows:
+            window.add_stop(stop)
+        return True
+
+    def mark_known(self, conversation_id: str, at_ns: int | None = None) -> None:
+        at = time.monotonic_ns() if at_ns is None else at_ns
+        previous = self.known_conversations.get(conversation_id)
+        if previous is None or at < previous:
+            self.known_conversations[conversation_id] = at
+
+    def known_before(self, conversation_id: str, at_ns: int) -> bool:
+        known = self.known_conversations.get(conversation_id)
+        return known is not None and known < at_ns
+
+    def _new_slot_version(self) -> int:
+        self._last_slot_version += 1
+        return self._last_slot_version
+
+    def bind_slot(self, conversation_id: str, task_id: str, *, started_ns: int,
+                  baseline: Baseline, inbox: StopInbox, activity: str = "busy") -> SessionSlot:
+        if conversation_id in self.slots or (
+                conversation_id in self.inboxes
+                and self.inboxes.get(conversation_id) is not inbox):
+            raise TaskError("binding_conflict", "目标会话已被其他任务占用。",
+                            extra={"task_id": task_id, "conversation_id": conversation_id})
+        self.reservations.pop(conversation_id, None)
+        slot = SessionSlot(
+            conversation_id=conversation_id,
+            task_id=task_id,
+            version=self._new_slot_version(),
+            activity=activity,
+            background=set(baseline.pending),
+            inbox=inbox,
+            baseline=baseline,
+        )
+        self.slots[conversation_id] = slot
+        if inbox is not None:
+            self.inboxes[conversation_id] = inbox
+        return slot
+
+    def release_slot(self, conversation_id: str, task_id: str) -> None:
+        slot = self.slots.get(conversation_id)
+        if slot is not None and slot.task_id == task_id:
+            self.slots.pop(conversation_id, None)
+            if slot.inbox is not None and self.inboxes.get(conversation_id) is slot.inbox:
+                self.inboxes.pop(conversation_id, None)
+
+    def begin_observation(self, record: TaskRecord, slot: SessionSlot, inbox: StopInbox):
+        """P2 接管入口；P1 未注入观察器时保持无操作，不伪造交付结果。"""
+        if self._observer_factory is None:
+            return None
+        result = self._observer_factory(record, slot, inbox)
+        if isinstance(result, asyncio.Task):
+            slot.observe = result
+        return result

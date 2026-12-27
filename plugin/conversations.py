@@ -1,4 +1,4 @@
-"""Sidecar 内的只读 ConversationService 适配器和能力检查。"""
+"""Sidecar 内的 ConversationService 适配器、能力检查与受限写入。"""
 
 from __future__ import annotations
 
@@ -7,20 +7,28 @@ import http.client
 import json
 import os
 import re
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+import files
 from ipc import IpcError, parse_json_object
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_CONFIG_BYTES = 1024 * 1024
 READ_TIMEOUT = 10.0
-METHODS = frozenset({"GetConversation"})
+READ_METHODS = frozenset({"GetConversation", "ListConversations"})
+WRITE_METHODS = frozenset({"CreateConversation"})
+METHODS = READ_METHODS | WRITE_METHODS
 SERVICE_PREFIX = "/product.v1.ConversationService/"
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 ADDRESS_RE = re.compile(r"(127\.0\.0\.1|localhost|\[::1\]):([1-9][0-9]{0,4})")
 UPSTREAM_MESSAGE = "上游服务不可用，请检查 App 和插件状态。"
+MAX_TITLE_CHARS = 120
+
+# 保留私有函数名，兼容既有调用与测试注入。
+_owner_ok = files.owner_ok
+_open_relative = files.open_relative
+_read_file = files.read_file
 
 
 class ConversationError(Exception):
@@ -31,12 +39,29 @@ class ConversationError(Exception):
 
 
 @dataclass(frozen=True)
+class WriteReceipt:
+    kind: str
+    conversation_id: str | None = None
+    reason: str | None = None
+    target_verified: bool = False
+    conversation: "Conversation | None" = None
+
+
+@dataclass(frozen=True)
+class ConversationPage:
+    items: list[dict]
+    next_token: str | None = None
+    partial_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class Conversation:
     conversation_id: str
     project_id: str
     environment_id: str | None
     run_state: str | None
     warnings: tuple[str, ...] = ()
+    title: str = ""
 
     @property
     def activity(self) -> str:
@@ -80,17 +105,21 @@ def endpoint_from_env(env=None) -> tuple[str, int, str]:
     return parse_address(address, token)
 
 
+def _encode_body(body: dict) -> bytes:
+    if not isinstance(body, dict):
+        raise ConversationError("invalid_request", "无效的上游请求。")
+    try:
+        return json.dumps(body, ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        raise ConversationError("invalid_request", "无效的上游请求。") from None
+
+
 def post(method: str, body: dict) -> dict:
     if method not in METHODS:
         raise ConversationError("invalid_request", "不支持的上游方法。")
-    if not isinstance(body, dict):
-        raise ConversationError("invalid_request", "无效的上游请求。")
     host, port, token = endpoint_from_env()
-    try:
-        payload = json.dumps(body, ensure_ascii=False, allow_nan=False,
-                             separators=(",", ":")).encode("utf-8")
-    except (TypeError, ValueError, RecursionError):
-        raise ConversationError("invalid_request", "无效的上游请求。") from None
+    payload = _encode_body(body)
     connection = http.client.HTTPConnection(host, port, timeout=READ_TIMEOUT)
     try:
         connection.request(
@@ -120,6 +149,83 @@ def post(method: str, body: dict) -> dict:
         return parse_json_object(raw)
     except IpcError:
         raise ConversationError("upstream_unavailable", UPSTREAM_MESSAGE) from None
+
+
+def _post_write(method: str, body: dict) -> dict:
+    """执行一次写入。连接建立前失败返回未发送；建立后任何结果不明都视为已尝试。"""
+    if method not in WRITE_METHODS:
+        raise ConversationError("invalid_request", "不支持的上游方法。")
+    try:
+        host, port, token = endpoint_from_env()
+    except ConversationError:
+        raise WriteAttemptError("not_sent", "upstream_unavailable") from None
+    try:
+        payload = _encode_body(body)
+    except ConversationError:
+        raise WriteAttemptError("not_sent", "invalid_request") from None
+    connection = http.client.HTTPConnection(host, port, timeout=READ_TIMEOUT)
+    try:
+        try:
+            connection.connect()
+        except Exception:
+            raise WriteAttemptError("not_sent", "upstream_unavailable") from None
+        try:
+            connection.request(
+                "POST", SERVICE_PREFIX + method, body=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": token,
+                },
+            )
+            response = connection.getresponse()
+        except Exception:
+            raise WriteAttemptError("unknown", "transport_error") from None
+        if response.status != 200:
+            raise WriteAttemptError("unknown", "http_error")
+        try:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+        except Exception:
+            raise WriteAttemptError("unknown", "transport_error") from None
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise WriteAttemptError("unknown", "output_limit")
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+    try:
+        return parse_json_object(raw)
+    except IpcError:
+        raise WriteAttemptError("unknown", "invalid_response") from None
+
+
+class WriteAttemptError(Exception):
+    def __init__(self, kind: str, reason: str):
+        super().__init__(reason)
+        self.kind = kind
+        self.reason = reason
+
+
+def shorten_title(value: str) -> str:
+    text = " ".join(value.strip().splitlines()).strip()
+    if len(text) > MAX_TITLE_CHARS:
+        return text[:MAX_TITLE_CHARS] + "…"
+    return text
+
+
+def _extract_title(raw: dict) -> str:
+    annotations = raw.get("annotations")
+    if isinstance(annotations, dict):
+        title = annotations.get("title")
+        if isinstance(title, str) and title.strip():
+            return shorten_title(title)
+    state = raw.get("state")
+    if isinstance(state, dict):
+        summary = state.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            return shorten_title(summary)
+    return ""
 
 
 def parse_conversation(cid: str, response: dict) -> Conversation:
@@ -170,110 +276,18 @@ def parse_conversation(cid: str, response: dict) -> Conversation:
         value = state.get("runState")
         if isinstance(value, str) and value:
             run_state = value
-    return Conversation(cid, project_id, environment_id, run_state)
-
-
-def _owner_ok(info: os.stat_result) -> bool:
-    return info.st_uid == os.getuid()
-
-
-def _open_relative(path: Path, root: Path, *, directory: bool) -> int | None:
-    try:
-        relative = path.relative_to(root)
-    except ValueError:
-        return None
-    if not relative.parts or any(part in ("", ".", "..") for part in relative.parts):
-        return None
-    try:
-        root_info = root.lstat()
-    except OSError:
-        return None
-    if not stat.S_ISDIR(root_info.st_mode) or not _owner_ok(root_info):
-        return None
-    current = root
-    for part in relative.parts[:-1]:
-        current = current / part
-        try:
-            info = current.lstat()
-        except OSError:
-            return None
-        if not stat.S_ISDIR(info.st_mode) or not _owner_ok(info):
-            return None
-    final = current / relative.parts[-1]
-    try:
-        info = final.lstat()
-    except OSError:
-        return None
-    if directory:
-        if not stat.S_ISDIR(info.st_mode) or not _owner_ok(info):
-            return None
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    else:
-        if not stat.S_ISREG(info.st_mode) or not _owner_ok(info):
-            return None
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    try:
-        fd = os.open(final, flags)
-    except OSError:
-        return None
-    try:
-        opened = os.fstat(fd)
-        if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
-                or not _owner_ok(opened)
-                or (directory and not stat.S_ISDIR(opened.st_mode))
-                or (not directory and not stat.S_ISREG(opened.st_mode))):
-            os.close(fd)
-            return None
-    except Exception:
-        os.close(fd)
-        return None
-    return fd
-
-
-def _read_file(path: Path, root: Path, max_bytes: int | None = None) -> bytes | None:
-    fd = _open_relative(path, root, directory=False)
-    if fd is None:
-        return None
-    try:
-        if max_bytes is None:
-            os.read(fd, 1)
-            return b""
-        data = bytearray()
-        while len(data) <= max_bytes:
-            chunk = os.read(fd, min(65536, max_bytes + 1 - len(data)))
-            if not chunk:
-                break
-            data.extend(chunk)
-        if len(data) > max_bytes:
-            return None
-        return bytes(data)
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+    return Conversation(cid, project_id, environment_id, run_state, title=_extract_title(raw))
 
 
 def _project_config_readable(root: Path, project_id: str) -> bool:
     directory = root / ".gemini" / "config" / "projects"
-    fd = _open_relative(directory, root, directory=True)
-    if fd is None:
+    names = files.list_dir(directory, root)
+    if names is None:
         return False
-    try:
-        names = sorted(os.listdir(fd))
-    except OSError:
-        return False
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
     for name in names:
         if not name.endswith(".json") or Path(name).name != name:
             continue
-        raw = _read_file(directory / name, root, MAX_CONFIG_BYTES)
+        raw = files.read_file(directory / name, root, MAX_CONFIG_BYTES)
         if raw is None:
             continue
         try:
@@ -291,9 +305,9 @@ def capability_warnings(project_id: str, cid: str) -> tuple[str, ...]:
     if not _project_config_readable(root, project_id):
         warnings.append("project_config_unreadable")
     logs = root / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs"
-    if _read_file(logs / "transcript.jsonl", root) is None:
+    if files.read_file(logs / "transcript.jsonl", root) is None:
         warnings.append("transcript_unreadable")
-    if _read_file(logs / "transcript_full.jsonl", root) is None:
+    if files.read_file(logs / "transcript_full.jsonl", root) is None:
         warnings.append("transcript_full_unreadable")
     return tuple(warnings)
 
@@ -316,4 +330,157 @@ async def get(cid: str, *, post_fn=None) -> Conversation:
         conversation.environment_id,
         conversation.run_state,
         warnings,
+        conversation.title,
     )
+
+
+async def list_sessions(project_id: str, page_size: int = 20, page_token: str | None = None,
+                        *, post_fn=None, get_fn=None) -> ConversationPage:
+    body = {
+        "projectId": project_id,
+        "parentConversationId": "",
+        "includeArchived": False,
+        "pageSize": page_size,
+    }
+    if page_token is not None:
+        body["pageToken"] = page_token
+    fn = post if post_fn is None else post_fn
+    try:
+        response = await asyncio.to_thread(fn, "ListConversations", body)
+    except ConversationError:
+        raise
+    except Exception:
+        raise ConversationError("upstream_unavailable", UPSTREAM_MESSAGE) from None
+    if not isinstance(response, dict):
+        raise ConversationError("upstream_unavailable", UPSTREAM_MESSAGE)
+    raw_items = response.get("conversations", [])
+    if not isinstance(raw_items, list):
+        raise ConversationError("upstream_unavailable", UPSTREAM_MESSAGE)
+    raw_token = response.get("nextPageToken")
+    if raw_token is not None and not isinstance(raw_token, str):
+        raise ConversationError("upstream_unavailable", UPSTREAM_MESSAGE)
+    next_token = raw_token if raw_token else None
+    getter = conversations_get if get_fn is None else get_fn
+    items: list[dict] = []
+    partial = False
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            partial = True
+            continue
+        cid = raw.get("id")
+        if not isinstance(cid, str) or not ID_RE.fullmatch(cid):
+            partial = True
+            continue
+        metadata = raw.get("metadata")
+        need_get = False
+        project: str | None = None
+        env: str | None = None
+        if not isinstance(metadata, dict):
+            need_get = True
+        else:
+            project = metadata.get("projectId")
+            parent = metadata.get("parentConversationId", "")
+            root = metadata.get("rootConversationId", "")
+            if (not isinstance(project, str) or not ID_RE.fullmatch(project)
+                    or not isinstance(parent, str) or not isinstance(root, str)):
+                need_get = True
+            elif parent != "" or (root and root != cid):
+                # 可判别为子会话或其他非顶层会话，直接过滤。
+                continue
+            elif "environmentId" in metadata:
+                raw_env = metadata["environmentId"]
+                if not isinstance(raw_env, str):
+                    need_get = True
+                elif raw_env:
+                    if not ID_RE.fullmatch(raw_env):
+                        need_get = True
+                    else:
+                        env = raw_env
+        annotations = raw.get("annotations", {})
+        archived = None
+        if isinstance(annotations, dict) and "archived" in annotations:
+            if not isinstance(annotations["archived"], bool):
+                need_get = True
+            else:
+                archived = annotations["archived"]
+        elif not isinstance(annotations, dict):
+            need_get = True
+        if archived:
+            continue
+        state = raw.get("state")
+        run_state: str | None = None
+        if isinstance(state, dict):
+            value = state.get("runState")
+            if isinstance(value, str) and value:
+                run_state = value
+        title = _extract_title(raw)
+        if need_get:
+            try:
+                conv = await getter(cid)
+            except ConversationError as exc:
+                if exc.code == "upstream_unavailable":
+                    raise
+                partial = True
+                continue
+            if conv.project_id != project_id:
+                continue
+            items.append({
+                "conversation_id": cid,
+                "project_id": conv.project_id,
+                "environment_id": conv.environment_id,
+                "title": title or conv.title,
+                "run_state": conv.run_state,
+            })
+            continue
+        if project != project_id:
+            continue
+        items.append({
+            "conversation_id": cid,
+            "project_id": project,
+            "environment_id": env,
+            "title": title,
+            "run_state": run_state,
+        })
+    return ConversationPage(items, next_token, "item_unverified" if partial else None)
+
+
+conversations_get = get
+
+
+async def create_conversation(project_id: str, prompt: str, *, environment_id: str | None = None,
+                              title: str | None = None, model: str | None = None,
+                              post_fn=None) -> WriteReceipt:
+    body: dict = {
+        "projectId": project_id,
+        "prompt": [{"text": prompt}],
+    }
+    if environment_id is not None:
+        body["environmentId"] = environment_id
+    if title is not None:
+        body["title"] = title
+    if model is not None:
+        body["model"] = model
+    fn = _post_write if post_fn is None else post_fn
+    try:
+        response = await asyncio.to_thread(fn, "CreateConversation", body)
+    except WriteAttemptError as exc:
+        return WriteReceipt(exc.kind, None, exc.reason, False)
+    except ConversationError as exc:
+        if exc.code == "invalid_request":
+            return WriteReceipt("not_sent", None, "invalid_request", False)
+        return WriteReceipt("unknown", None, "transport_error", False)
+    except Exception:
+        return WriteReceipt("unknown", None, "transport_error", False)
+    if not isinstance(response, dict):
+        return WriteReceipt("unknown", None, "invalid_response", False)
+    raw = response.get("conversation", response)
+    if not isinstance(raw, dict):
+        return WriteReceipt("unknown", None, "invalid_response", False)
+    cid = raw.get("id")
+    if not isinstance(cid, str) or not ID_RE.fullmatch(cid):
+        return WriteReceipt("unknown", None, "missing_id", False)
+    try:
+        conv = parse_conversation(cid, response)
+    except ConversationError as exc:
+        return WriteReceipt("created", cid, exc.code, False, None)
+    return WriteReceipt("created", cid, None, True, conv)

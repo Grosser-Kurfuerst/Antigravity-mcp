@@ -28,7 +28,8 @@ DEFAULT_TIMEOUT = 30
 MAX_INT = 2**31 - 1
 CONNECT_TIMEOUT = 2.0
 FIRST_FRAME_TIMEOUT = 2.0
-RESPONSE_TIMEOUT = 15.0
+RESPONSE_TIMEOUT = 45.0
+DISPATCH_OPS = frozenset({"start", "send"})
 
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 TASK_RE = re.compile(r"[a-f0-9]{32}\.[a-f0-9]{32}")
@@ -300,6 +301,14 @@ def _build_args(ns, prompt: str | None) -> dict:
     raise UsageError("未知子命令")
 
 
+def _preallocated_stderr(task_id: str) -> None:
+    try:
+        sys.stderr.write(f"task_id={task_id} delivery=unknown\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 def _validate_request(sock, op: str, args: dict) -> dict:
     sock.settimeout(FIRST_FRAME_TIMEOUT)
     handshake = recv_frame(sock, CONTROL_LIMIT)
@@ -310,16 +319,37 @@ def _validate_request(sock, op: str, args: dict) -> dict:
     instance_id = handshake["instance_id"]
     if not isinstance(instance_id, str) or not REQUEST_RE.fullmatch(instance_id):
         raise IpcError("protocol_mismatch", "实例标识无效。")
+    request_id = secrets.token_hex(16)
+    task_id = f"{instance_id}.{request_id}" if op in DISPATCH_OPS else None
+    extra = {"task_id": task_id, "delivery": "unknown"} if task_id else None
     request = {
         "version": PROTOCOL_VERSION,
         "instance_id": instance_id,
-        "request_id": secrets.token_hex(16),
+        "request_id": request_id,
         "op": op,
         "args": args,
     }
-    send_frame(sock, request, CONTROL_LIMIT)
-    sock.settimeout(RESPONSE_TIMEOUT)
-    return _validate_response(recv_frame(sock, CONTROL_LIMIT))
+    try:
+        send_frame(sock, request, CONTROL_LIMIT)
+    except KeyboardInterrupt:
+        if task_id is not None:
+            _preallocated_stderr(task_id)
+        raise
+    except IpcError as exc:
+        if extra is not None and exc.code != "resource_limit":
+            raise IpcError(exc.code, exc.message, extra=extra) from None
+        raise
+    try:
+        sock.settimeout(RESPONSE_TIMEOUT)
+        return _validate_response(recv_frame(sock, CONTROL_LIMIT))
+    except KeyboardInterrupt:
+        if task_id is not None:
+            _preallocated_stderr(task_id)
+        raise
+    except IpcError as exc:
+        if extra is not None:
+            raise IpcError(exc.code, exc.message, extra=extra) from None
+        raise
 
 
 def _call(op: str, args: dict) -> dict:
@@ -378,13 +408,19 @@ def _emit_json(obj: dict) -> None:
     _write_stdout(raw)
 
 
-def _fail(json_mode: bool, code: str, message: str, exit_code: int) -> int:
+def _fail(json_mode: bool, code: str, message: str, exit_code: int,
+          extra: dict | None = None) -> int:
+    error = {"code": code, "message": _safe_text(message)}
+    if extra:
+        error.update(extra)
     if json_mode:
-        _emit_json({"version": 1, "ok": False,
-                    "error": {"code": code, "message": _safe_text(message)}})
+        _emit_json({"version": 1, "ok": False, "error": error})
     else:
         try:
             sys.stderr.write(f"{code}: {_safe_text(message)}\n")
+            if extra:
+                for key, value in extra.items():
+                    sys.stderr.write(f"{_safe_text(key)}: {_safe_text(value)}\n")
             sys.stderr.flush()
         except Exception:
             pass
@@ -407,6 +443,42 @@ def _render_success(ns, data: dict) -> None:
         warnings = data.get("warnings")
         if warnings:
             lines.append("warnings: " + ", ".join(_safe_text(item) for item in warnings))
+        _write_stdout(("\n".join(lines) + "\n").encode("utf-8"))
+        return
+    if ns.command in ("projects", "sessions"):
+        lines: list[str] = []
+        for item in data.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            if ns.command == "projects":
+                envs = item.get("environments", [])
+                shown = []
+                for env in envs if isinstance(envs, list) else []:
+                    if not isinstance(env, dict):
+                        continue
+                    env_id = env.get("environment_id")
+                    env_name = env.get("name", "")
+                    shown.append(("default" if env_id is None else _safe_text(env_id))
+                                 + (f" ({_safe_text(env_name)})" if env_name else ""))
+                lines.append(
+                    f"project: {_safe_text(item.get('project_id'))} name={_safe_text(item.get('name', ''))} "
+                    f"environments={', '.join(shown)}")
+            else:
+                env_id = item.get("environment_id")
+                run_state = item.get("run_state")
+                lines.append(
+                    f"session: {_safe_text(item.get('conversation_id'))} "
+                    f"project={_safe_text(item.get('project_id'))} "
+                    f"env={'default' if env_id is None else _safe_text(env_id)} "
+                    f"state={'unknown' if run_state is None else _safe_text(run_state)} "
+                    f"title={_safe_text(item.get('title', ''))}")
+        lines.append(f"coverage: {_safe_text(data.get('coverage'))}")
+        reason = data.get("reason")
+        if reason:
+            lines.append(f"reason: {_safe_text(reason)}")
+        cursor = data.get("next_cursor")
+        if cursor:
+            lines.append(f"next_cursor: {_safe_text(cursor)}")
         _write_stdout(("\n".join(lines) + "\n").encode("utf-8"))
         return
     lines = []
@@ -445,6 +517,8 @@ def main(argv: list[str] | None = None) -> int:
             if has_session and ("offset" in used or "limit" in used):
                 raise UsageError("--offset/--limit 仅用于任务 ID")
         prompt = _read_prompt() if ns.command in ("start", "send") else None
+        if ns.command == "send" and prompt is not None and prompt.startswith("-"):
+            raise UsageError("正文不能以连字符开头")
         args = _build_args(ns, prompt)
         response = _call(ns.command, args)
     except UsageError as exc:
@@ -452,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     except IpcError as exc:
         code = exc.code
         exit_code = 4 if code in TRANSPORT_CODES else 3
-        return _fail(json_mode, code, exc.message, exit_code)
+        return _fail(json_mode, code, exc.message, exit_code, exc.extra)
     except KeyboardInterrupt:
         return 130
     if response["ok"]:

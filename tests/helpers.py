@@ -65,6 +65,62 @@ def ensure_runtime_dir(home: Path) -> Path:
     return root
 
 
+def write_project_config(home: Path, filename: str, config) -> None:
+    config_dir = home / ".gemini" / "config" / "projects"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    content = config if isinstance(config, str) else json.dumps(config, ensure_ascii=False)
+    (config_dir / filename).write_text(content, encoding="utf-8")
+
+
+def write_transcript(home: Path, cid: str, rows: list[dict],
+                     full_rows: list[dict] | None = None) -> Path:
+    logs = home / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in rows]
+    (logs / "transcript.jsonl").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    full = rows if full_rows is None else full_rows
+    full_lines = [json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in full]
+    (logs / "transcript_full.jsonl").write_text(
+        "\n".join(full_lines) + ("\n" if full_lines else ""), encoding="utf-8")
+    return logs
+
+
+def simple_history(cid: str = "c1", reply: str = "上一轮回复") -> list[dict]:
+    return [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+         "status": "DONE", "content": "<USER_REQUEST>\n上一轮输入\n</USER_REQUEST>"},
+        {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+         "status": "DONE", "model": "gemini-4-neon-high", "content": reply},
+    ]
+
+
+def write_agentapi_script(home: Path, record_path: Path, *, mode: str = "wrapper",
+                          response: str = '{"response":{"sendMessage":{}}}',
+                          stderr: str = "", exit_code: int = 0,
+                          sleep: float = 0.0) -> Path:
+    if mode == "wrapper":
+        path = home / ".gemini" / "antigravity" / "bin" / "agentapi"
+    else:
+        path = home / "bin" / "fake-host"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    script = (
+        f"#!{sys.executable}\n"
+        "import json,sys,time\n"
+        f"open({str(record_path)!r},'w',encoding='utf-8').write(json.dumps(sys.argv[1:],ensure_ascii=False))\n"
+        f"time.sleep({sleep!r})\n"
+        f"sys.stdout.write({response!r})\n"
+        f"sys.stderr.write({stderr!r})\n"
+        f"raise SystemExit({int(exit_code)})\n"
+    )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def read_recorded_args(record_path: Path) -> list[str]:
+    return json.loads(record_path.read_text(encoding="utf-8"))
+
+
 def write_capabilities(home: Path, project_id: str = "p1", cid: str = "c1") -> None:
     config_dir = home / ".gemini" / "config" / "projects"
     config_dir.mkdir(parents=True, exist_ok=True)

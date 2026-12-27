@@ -489,21 +489,17 @@ class SidecarDispatchTests(unittest.IsolatedAsyncioTestCase):
             "run_state": "RUN_STATE_IDLE", "activity": "unknown", "active_task_id": None,
         })
 
-        unimplemented = [
-            ("projects", {}),
-            ("projects", {"page_size": 20}),
-            ("sessions", {"project_id": "p1"}),
-            ("start", {"project_id": "p1", "prompt": "测试"}),
-            ("send", {"conversation_id": "c1", "prompt": "测试"}),
-            ("status", {"task_id": task_id}),
-            ("status", {"task_id": task_id, "offset": 0, "limit": 10}),
-            ("wait", {"task_id": task_id, "timeout_seconds": 0}),
-        ]
-        for op, args in unimplemented:
-            with self.subTest(op=op, args=args):
+        with self.assertRaises(sidecar.SidecarError) as ctx:
+            await app.dispatch("wait", {"task_id": task_id, "timeout_seconds": 0}, "d" * 32)
+        self.assertEqual(ctx.exception.code, "not_implemented")
+        for index, args in enumerate([
+            {"task_id": task_id},
+            {"task_id": task_id, "offset": 0, "limit": 10},
+        ]):
+            with self.subTest(op="status", args=args):
                 with self.assertRaises(sidecar.SidecarError) as ctx:
-                    await app.dispatch(op, args, "c" * 32)
-                self.assertEqual(ctx.exception.code, "not_implemented")
+                    await app.dispatch("status", args, f"{index + 1:032x}")
+                self.assertEqual(ctx.exception.code, "task_unavailable")
 
         invalid = [
             ("unknown", {}),

@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import re
 import tempfile
@@ -8,6 +10,7 @@ from unittest import mock
 from helpers import MockControlServer, isolated_env, run_cli, single_json
 
 import cli
+import ipc
 
 TASK_ID = "a" * 32 + "." + "b" * 32
 
@@ -236,6 +239,82 @@ class CliProcessTests(unittest.TestCase):
                     self.assertNotIn(b"Traceback", result.stderr)
                     self.assertNotIn(b"Traceback", result.stdout)
                     self.assertNotIn(b"secret-token", result.stdout)
+
+    def test_dispatch_disconnect_returns_preallocated_task_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            with MockControlServer(home, drop_response=True) as server:
+                for command, args, stdin in [
+                    ("start", ["start", "--project", "p1", "--stdin", "--json"], b"x"),
+                    ("send", ["send", "--session", "c1", "--stdin", "--json"], b"y"),
+                ]:
+                    before = len(server.requests)
+                    result = run_cli(home, args, stdin=stdin)
+                    self.assertEqual(result.returncode, 4, result.stderr)
+                    payload = single_json(result.stdout)
+                    self.assertEqual(payload["error"]["code"], "transport_error")
+                    self.assertEqual(payload["error"]["delivery"], "unknown")
+                    self.assertEqual(len(server.requests), before + 1)
+                    request = server.requests[-1]
+                    self.assertEqual(payload["error"]["task_id"],
+                                     "a" * 32 + "." + request["request_id"])
+                    self.assertNotIn(b"Traceback", result.stderr)
+                self.assertEqual(len(server.requests), 2)
+
+    def test_timeout_covers_agentapi_and_leading_dash_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertGreater(cli.RESPONSE_TIMEOUT, 24.0)
+            result = run_cli(home, ["send", "--session", "c1", "--stdin", "--json"],
+                             stdin=b"-model")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(single_json(result.stdout)["error"]["code"], "invalid_argument")
+            self.assertFalse((home / ".agy-bridge").exists())
+
+    def test_business_error_extra_fields_are_preserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            error = {
+                "version": 1, "ok": False,
+                "error": {
+                    "code": "binding_conflict",
+                    "message": "目标会话已被其他任务占用。",
+                    "task_id": TASK_ID, "conversation_id": "c1",
+                },
+            }
+            with MockControlServer(home, responder=lambda request: error):
+                result = run_cli(home, ["start", "--project", "p1", "--stdin", "--json"],
+                                 stdin=b"x")
+            self.assertEqual(result.returncode, 3, result.stderr)
+            payload = single_json(result.stdout)
+            self.assertEqual(payload["error"], error["error"])
+
+    def test_keyboard_interrupt_during_dispatch_prints_task_id(self):
+        class InterruptingSocket:
+            def __init__(self):
+                self.sent = []
+                self.calls = 0
+
+            def settimeout(self, value):
+                pass
+
+            def sendall(self, data):
+                self.sent.append(data)
+
+            def recv(self, size):
+                self.calls += 1
+                if self.calls == 1:
+                    return ipc.encode_frame({"version": 1, "instance_id": "a" * 32})
+                raise KeyboardInterrupt
+
+        sock = InterruptingSocket()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(KeyboardInterrupt):
+                cli._validate_request(sock, "start", {"project_id": "p1", "prompt": "x"})
+        request = ipc.parse_json_object(sock.sent[0].rstrip(b"\n"))
+        self.assertIn(f"task_id={'a' * 32}.{request['request_id']}", stderr.getvalue())
+        self.assertIn("delivery=unknown", stderr.getvalue())
 
     def test_keyboard_interrupt_returns_130(self):
         with tempfile.TemporaryDirectory() as td:

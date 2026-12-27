@@ -1,4 +1,4 @@
-"""常驻 Sidecar：单实例本机控制通道与 Stop 通知接收。"""
+"""常驻 Sidecar：单实例本机控制通道、P1 派发状态机与 Stop 通知接收。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,10 @@ import sys
 import time
 
 import conversations
-from conversations import Conversation, ConversationError
+import targets
+import transcript
+from agentapi import send_message as agentapi_send_message
+from conversations import Conversation, ConversationError, ConversationPage, WriteReceipt
 from hook import Stop
 from ipc import (
     CONTROL_LIMIT,
@@ -23,6 +26,14 @@ from ipc import (
     write_frame,
 )
 from observer import StopInbox
+from tasks import (
+    CursorStore,
+    Limits,
+    TaskError,
+    TaskManager,
+    snapshot,
+)
+from transcript import Baseline, TranscriptError
 
 PROTOCOL_VERSION = 1
 MAX_PROMPT_BYTES = 64 * 1024
@@ -33,6 +44,10 @@ ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 TASK_RE = re.compile(r"[a-f0-9]{32}\.[a-f0-9]{32}")
 REQUEST_RE = re.compile(r"[a-f0-9]{32}")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+MODEL_ALIASES = {
+    "neon-high": "gemini-4-neon-high",
+    "neon-xhigh": "gemini-4-neon-xhigh",
+}
 
 MESSAGES = {
     "invalid_request": "请求格式或参数无效。",
@@ -40,16 +55,26 @@ MESSAGES = {
     "protocol_mismatch": "协议版本或实例不匹配。",
     "target_unavailable": "目标会话不存在或不可用。",
     "target_unverified": "无法核实目标会话。",
+    "target_mismatch": "目标与预期不一致。",
     "upstream_unavailable": conversations.UPSTREAM_MESSAGE,
+    "unavailable": "本机服务不可用。",
+    "busy": "会话仍在执行。",
+    "activity_unknown": "无法确认会话当前活动。",
+    "binding_conflict": "目标会话已被其他任务占用。",
+    "request_conflict": "相同请求 ID 的参数不一致。",
+    "invalid_cursor": "游标无效或已失效，请从第一页重新查询。",
+    "invalid_offset": "正文偏移超出范围。",
+    "task_unavailable": "任务不存在或已不在当前实例。",
+    "resource_limit": "资源限制已满，请稍后重试。",
+    "permission_denied": "当前用户无权访问。",
+    "transport_error": "本机连接中断。",
 }
 
 
-class SidecarError(Exception):
-    def __init__(self, code: str, message: str | None = None):
+class SidecarError(TaskError):
+    def __init__(self, code: str, message: str | None = None, *, extra: dict | None = None):
         text = message or MESSAGES.get(code, "请求失败。")
-        super().__init__(text)
-        self.code = code
-        self.message = text
+        super().__init__(code, text, extra=extra)
 
 
 def _log(text: str) -> None:
@@ -60,8 +85,8 @@ def _log(text: str) -> None:
         pass
 
 
-def _error(code: str, message: str | None = None) -> SidecarError:
-    return SidecarError(code, message)
+def _error(code: str, message: str | None = None, *, extra: dict | None = None) -> SidecarError:
+    return SidecarError(code, message, extra=extra)
 
 
 def _valid_id(value) -> bool:
@@ -151,6 +176,8 @@ def _validate_args(op, args) -> None:
         if not _valid_id(args["conversation_id"]):
             raise _error("invalid_request")
         _validate_prompt(args["prompt"])
+        if args["prompt"].startswith("-"):
+            raise SidecarError("invalid_request", "正文不能以连字符开头。")
         if "expected_project_id" in args and not _valid_id(args["expected_project_id"]):
             raise _error("invalid_request")
         if "expected_environment_id" in args:
@@ -189,11 +216,33 @@ def _validate_args(op, args) -> None:
         raise _error("invalid_request")
 
 
+def _expand_model(model: str | None) -> str | None:
+    if model is None:
+        return None
+    return MODEL_ALIASES.get(model, model)
+
+
 class Sidecar:
-    def __init__(self, *, instance_id: str | None = None, get_conversation=None):
+    def __init__(self, *, instance_id: str | None = None, get_conversation=None,
+                 list_conversations=None, create_conversation=None, send_message=None,
+                 transcript_reader=None, limits: Limits | None = None, clock=None,
+                 wall_clock=None, observer_factory=None):
         self.instance_id = instance_id or secrets.token_hex(16)
         self.inboxes: dict[str, StopInbox] = {}
         self._get_conversation = get_conversation
+        self._list_conversations = list_conversations
+        self._create_conversation = create_conversation
+        self._send_message = send_message
+        self._reader_factory = transcript.TranscriptReader if transcript_reader is None else transcript_reader
+        self.manager = TaskManager(
+            self.instance_id,
+            inboxes=self.inboxes,
+            limits=limits,
+            clock=clock,
+            wall_clock=wall_clock,
+            observer_factory=observer_factory,
+        )
+        self.cursors = CursorStore(limits=self.manager.limits, clock=self.manager.clock)
 
     def register_inbox(self, inbox: StopInbox) -> None:
         if not isinstance(inbox, StopInbox):
@@ -213,20 +262,591 @@ class Sidecar:
         if stop.started_ns > time.monotonic_ns():
             return False
         inbox = self.inboxes.get(stop.conversation)
-        if inbox is None:
-            return False
-        return inbox.receive(stop)
+        if inbox is not None:
+            return inbox.receive(stop)
+        return self.manager.retain_early_stop(stop)
+
+    async def _maybe_await(self, value):
+        if inspect.isawaitable(value):
+            return await value
+        return value
+
+    async def _get(self, cid: str) -> Conversation:
+        getter = self._get_conversation or conversations.get
+        try:
+            conversation = getter(cid)
+            conversation = await self._maybe_await(conversation)
+        except ConversationError as exc:
+            raise SidecarError(exc.code, exc.message) from None
+        if not isinstance(conversation, Conversation):
+            raise SidecarError("upstream_unavailable")
+        self.manager.mark_known(conversation.conversation_id)
+        return conversation
+
+    async def _list(self, project_id: str, page_size: int,
+                    page_token: str | None = None) -> ConversationPage:
+        lister = self._list_conversations or conversations.list_sessions
+        try:
+            page = lister(project_id, page_size, page_token)
+            page = await self._maybe_await(page)
+        except ConversationError as exc:
+            raise SidecarError(exc.code, exc.message) from None
+        if not isinstance(page, ConversationPage):
+            raise SidecarError("upstream_unavailable")
+        return page
+
+    async def _create(self, project_id: str, prompt: str, *, environment_id: str | None,
+                      title: str | None, model: str | None) -> WriteReceipt:
+        creator = self._create_conversation or conversations.create_conversation
+        try:
+            receipt = creator(project_id, prompt, environment_id=environment_id,
+                              title=title, model=model)
+            receipt = await self._maybe_await(receipt)
+        except ConversationError as exc:
+            return WriteReceipt("unknown", None, exc.code, False)
+        except SidecarError:
+            raise
+        except Exception:
+            return WriteReceipt("unknown", None, "transport_error", False)
+        if not isinstance(receipt, WriteReceipt):
+            return WriteReceipt("unknown", None, "invalid_response", False)
+        return receipt
+
+    async def _send(self, conversation_id: str, prompt: str,
+                    *, model: str | None) -> WriteReceipt:
+        sender = self._send_message or agentapi_send_message
+        try:
+            receipt = sender(conversation_id, prompt, model=model)
+            receipt = await self._maybe_await(receipt)
+        except Exception:
+            return WriteReceipt("unknown", conversation_id, "transport_error", True)
+        if not isinstance(receipt, WriteReceipt):
+            return WriteReceipt("unknown", conversation_id, "invalid_response", True)
+        return receipt
+
+    def _receipt_error(self, reason: str | None) -> SidecarError:
+        if reason == "upstream_unavailable":
+            return SidecarError("upstream_unavailable")
+        if reason in MESSAGES:
+            return SidecarError(reason)
+        return SidecarError("invalid_request")
 
     async def dispatch(self, op: str, args: dict, request_id: str) -> dict:
         _validate_args(op, args)
-        if op == "status" and "conversation_id" in args:
-            getter = self._get_conversation or conversations.get
-            try:
-                conversation: Conversation = await getter(args["conversation_id"])
-            except ConversationError as exc:
-                raise SidecarError(exc.code, exc.message) from None
-            return conversation.status_data()
+
+        async def runner(task_id: str) -> dict:
+            return await self._execute(op, args, request_id, task_id)
+
+        try:
+            return await self.manager.execute(op, args, request_id, runner)
+        except TaskError as exc:
+            if isinstance(exc, SidecarError):
+                raise
+            raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
+
+    async def _execute(self, op: str, args: dict, request_id: str, task_id: str) -> dict:
+        if op == "projects":
+            return await self._execute_projects(args)
+        if op == "sessions":
+            return await self._execute_sessions(args)
+        if op == "start":
+            return await self._execute_start(args, request_id, task_id)
+        if op == "send":
+            return await self._execute_send(args, request_id, task_id)
+        if op == "status":
+            if "conversation_id" in args:
+                return await self._execute_status_session(args)
+            return self._execute_status_task(args)
+        if op == "wait":
+            raise _error("not_implemented")
         raise _error("not_implemented")
+
+    async def _projects_fallback(self, project_id: str) -> tuple[dict, str]:
+        page = await self._list(project_id, 20, None)
+        found = False
+        environments: set[str | None] = {None}
+        for item in page.items:
+            cid = item.get("conversation_id")
+            if not _valid_id(cid):
+                continue
+            try:
+                conversation = await self._get(cid)
+            except SidecarError as exc:
+                if exc.code == "upstream_unavailable":
+                    raise
+                continue
+            if conversation.project_id != project_id:
+                continue
+            found = True
+            environments.add(conversation.environment_id)
+        if not found:
+            raise SidecarError("target_unverified")
+        env_items = [{"environment_id": None, "name": "default"}]
+        for env in sorted(env for env in environments if env is not None):
+            env_items.append({"environment_id": env, "name": ""})
+        item = {"project_id": project_id, "name": "", "environments": env_items}
+        catalog = targets.load_catalog()
+        return item, catalog.reason or "config_unavailable"
+
+    def _mark_page_known(self, page: ConversationPage) -> None:
+        for item in page.items:
+            cid = item.get("conversation_id")
+            if _valid_id(cid):
+                self.manager.mark_known(cid)
+
+    async def _execute_projects(self, args: dict) -> dict:
+        project_id = args.get("project_id")
+        page_size = args.get("page_size", 20)
+        cursor = args.get("cursor")
+        if cursor is not None:
+            try:
+                return targets.projects(project_id, page_size, cursor, store=self.cursors)
+            except TaskError as exc:
+                raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
+            except targets.TargetError as exc:
+                raise SidecarError(exc.code, exc.message) from None
+        catalog = targets.load_catalog()
+        if project_id is not None:
+            if project_id in catalog.conflicts:
+                raise SidecarError("target_unverified")
+            if project_id not in catalog.items:
+                item, reason = await self._projects_fallback(project_id)
+                return {
+                    "items": [item],
+                    "coverage": "partial",
+                    "next_cursor": None,
+                    "reason": reason,
+                }
+            try:
+                return targets.projects(project_id, page_size, None,
+                                        catalog=catalog, store=self.cursors)
+            except targets.TargetError as exc:
+                raise SidecarError(exc.code, exc.message) from None
+        try:
+            return targets.projects(None, page_size, None,
+                                    catalog=catalog, store=self.cursors)
+        except targets.TargetError as exc:
+            raise SidecarError(exc.code, exc.message) from None
+
+    async def _execute_sessions(self, args: dict) -> dict:
+        project_id = args["project_id"]
+        page_size = args.get("page_size", 20)
+        cursor = args.get("cursor")
+        if cursor is not None:
+            try:
+                entry = self.cursors.get(cursor, "sessions", project_id, page_size)
+            except TaskError as exc:
+                raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
+            upstream_token = entry.data.get("upstream_token")
+            if not isinstance(upstream_token, str) or not upstream_token:
+                raise SidecarError("invalid_cursor")
+            reasons: list[str] = []
+            if entry.extra.get("config_project"):
+                catalog = targets.load_catalog()
+                if project_id not in catalog.items:
+                    reasons.append("project_disappeared")
+            page = await self._list(project_id, page_size, upstream_token)
+            self._mark_page_known(page)
+            if page.partial_reason:
+                reasons.append(page.partial_reason)
+            data = {
+                "items": page.items,
+                "coverage": "partial" if reasons else "complete",
+                "next_cursor": None,
+            }
+            if reasons:
+                data["reason"] = ",".join(dict.fromkeys(reasons))
+            if page.next_token:
+                data["next_cursor"] = self.cursors.create(
+                    "sessions", project_id, page_size,
+                    {"upstream_token": page.next_token},
+                    extra={"config_project": bool(entry.extra.get("config_project"))},
+                )
+            return data
+        catalog = targets.load_catalog()
+        if project_id in catalog.conflicts:
+            raise SidecarError("target_unverified")
+        config_project = project_id in catalog.items
+        if config_project:
+            try:
+                targets.verify_target(project_id, None, catalog=catalog)
+            except targets.TargetError as exc:
+                raise SidecarError(exc.code, exc.message) from None
+            page = await self._list(project_id, page_size, None)
+        else:
+            page = await self._list(project_id, page_size, None)
+            verified = False
+            for item in page.items:
+                cid = item.get("conversation_id")
+                if not _valid_id(cid):
+                    continue
+                try:
+                    conversation = await self._get(cid)
+                except SidecarError as exc:
+                    if exc.code == "upstream_unavailable":
+                        raise
+                    continue
+                if conversation.project_id == project_id:
+                    verified = True
+                    break
+            if not verified:
+                raise SidecarError("target_unverified")
+        self._mark_page_known(page)
+        data = {
+            "items": page.items,
+            "coverage": "partial" if page.partial_reason else "complete",
+            "next_cursor": None,
+        }
+        if page.partial_reason:
+            data["reason"] = page.partial_reason
+        if page.next_token:
+            data["next_cursor"] = self.cursors.create(
+                "sessions", project_id, page_size,
+                {"upstream_token": page.next_token},
+                extra={"config_project": config_project},
+            )
+        return data
+
+    async def _resolve_project(self, project_id: str, environment_id: str | None, *,
+                               need_environment: bool) -> bool:
+        catalog = targets.load_catalog()
+        if project_id in catalog.conflicts:
+            raise SidecarError("target_unverified")
+        if project_id in catalog.items:
+            try:
+                targets.verify_target(
+                    project_id, environment_id if need_environment else None,
+                    catalog=catalog)
+            except targets.TargetError as exc:
+                raise SidecarError(exc.code, exc.message) from None
+            return True
+        page = await self._list(project_id, 20, None)
+        for item in page.items:
+            cid = item.get("conversation_id")
+            if not _valid_id(cid):
+                continue
+            try:
+                conversation = await self._get(cid)
+            except SidecarError as exc:
+                if exc.code == "upstream_unavailable":
+                    raise
+                continue
+            if conversation.project_id != project_id:
+                continue
+            if (need_environment and environment_id is not None
+                    and conversation.environment_id != environment_id):
+                continue
+            return False
+        raise SidecarError("target_unverified")
+
+    @staticmethod
+    def _conversation_exists_allowed(project_id: str, environment_id: str | None) -> None:
+        catalog = targets.load_catalog()
+        if project_id in catalog.conflicts:
+            raise SidecarError("target_unverified")
+        if not targets.environment_allowed(project_id, environment_id, catalog=catalog):
+            raise SidecarError("target_unverified")
+
+    def _reserve(self, conversation_id: str, request_id: str):
+        try:
+            return self.manager.reserve(conversation_id, request_id)
+        except TaskError as exc:
+            raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
+
+    def _ensure_reservation(self, reservation) -> None:
+        if not self.manager.reservation_valid(reservation):
+            raise SidecarError("busy")
+
+    def _assert_expected(self, conversation_id: str, conversation: Conversation,
+                         expected_project_id: str | None, expected_env_present: bool,
+                         expected_environment_id: str | None) -> None:
+        if expected_project_id is not None and conversation.project_id != expected_project_id:
+            raise SidecarError("target_mismatch", extra={"conversation_id": conversation_id})
+        if expected_env_present and conversation.environment_id != expected_environment_id:
+            raise SidecarError("target_mismatch", extra={"conversation_id": conversation_id})
+
+    @staticmethod
+    def _create_windows_block(manager: TaskManager, conversation_id: str,
+                              project_id: str) -> None:
+        for window in manager.active_windows_for_project(project_id):
+            if not manager.known_before(conversation_id, window.opened_ns):
+                raise SidecarError("busy")
+
+    async def _execute_start(self, args: dict, request_id: str, task_id: str) -> dict:
+        project_id = args["project_id"]
+        prompt = args["prompt"]
+        environment_id = args.get("environment_id")
+        title = args.get("title")
+        model = _expand_model(args.get("model"))
+        await self._resolve_project(project_id, environment_id, need_environment=True)
+        if self.manager.active_task_count() >= self.manager.limits.max_active_tasks:
+            raise SidecarError("resource_limit")
+        record = None
+        window = None
+        try:
+            window = self.manager.open_create_window(task_id, project_id)
+            record = self.manager.create_task(
+                task_id, "start", request_id, project_id, environment_id, model, prompt)
+            receipt = await self._create(
+                project_id, prompt, environment_id=environment_id, title=title, model=model)
+        except asyncio.CancelledError:
+            if window is not None:
+                self.manager.close_create_window(task_id)
+            raise
+        except Exception:
+            self.manager.close_create_window(task_id)
+            record.delivery = "unknown"
+            record.state = "uncertain"
+            record.reason = "transport_error"
+            record.last_observed_at = self.manager.timestamp()
+            return snapshot(record)
+        if receipt.kind == "not_sent":
+            self.manager.close_create_window(task_id)
+            self.manager.remove_task(task_id)
+            error = self._receipt_error(receipt.reason)
+            self.manager.cache_request_error(request_id, error)
+            raise error
+        cid = receipt.conversation_id
+        if not isinstance(cid, str) or not ID_RE.fullmatch(cid):
+            self.manager.close_create_window(task_id)
+            if receipt.kind == "rejected":
+                record.delivery = "rejected"
+                record.state = "failed"
+                record.reason = receipt.reason or "rejected"
+            else:
+                record.delivery = "unknown"
+                record.state = "uncertain"
+                record.reason = receipt.reason or "missing_id"
+            record.last_observed_at = self.manager.timestamp()
+            return snapshot(record)
+        window = self.manager.close_create_window(task_id)
+        record.conversation_id = cid
+        baseline = Baseline.empty(cid)
+        started_ns = window.opened_ns if window is not None else self.manager.now_ns()
+        inbox = StopInbox(cid, started_ns=started_ns)
+        try:
+            slot = self.manager.bind_slot(
+                cid, task_id, started_ns=started_ns, baseline=baseline,
+                inbox=inbox, activity="busy")
+        except TaskError as exc:
+            record.delivery = "created_only"
+            record.state = "uncertain"
+            record.reason = "binding_conflict"
+            record.last_observed_at = self.manager.timestamp()
+            raise SidecarError("binding_conflict", extra={
+                "task_id": task_id, "conversation_id": cid}) from None
+        if window is not None:
+            if window.overflow:
+                inbox.report_gap()
+            else:
+                for stop in window.stops:
+                    if stop.conversation == cid and stop.started_ns > window.opened_ns:
+                        inbox.receive(stop)
+        record.baseline = baseline
+        record.pending_background = 0
+        record.last_observed_at = self.manager.timestamp()
+        slot.baseline = baseline
+        # 先保护目标并保留窗口内通知，再核实归属。
+        target_verified = False
+        conversation: Conversation | None = receipt.conversation
+        verification_error: str | None = None
+        if conversation is None and receipt.target_verified:
+            conversation = Conversation(cid, project_id, environment_id, None, (), "")
+        if conversation is None:
+            try:
+                conversation = await self._get(cid)
+            except SidecarError as exc:
+                verification_error = exc.code
+            except Exception:
+                verification_error = "upstream_unavailable"
+        if conversation is not None:
+            record.project_id = conversation.project_id
+            record.environment_id = conversation.environment_id
+            record.run_state = conversation.run_state
+            record.last_observed_at = self.manager.timestamp()
+            if (conversation.project_id != project_id
+                    or conversation.environment_id != environment_id):
+                target_verified = False
+                record.delivery = "created_only"
+                record.state = "uncertain"
+                record.reason = "target_mismatch"
+                slot.activity = "unknown"
+                return snapshot(record)
+            target_verified = True
+        if not target_verified:
+            record.delivery = "created_only"
+            if receipt.kind == "initial_rejected":
+                record.state = "failed"
+                record.reason = receipt.reason or "initial_rejected"
+            else:
+                record.state = "uncertain"
+                record.reason = verification_error or receipt.reason or "target_unverified"
+            slot.activity = "unknown"
+            record.last_observed_at = self.manager.timestamp()
+            return snapshot(record)
+        if receipt.kind == "accepted":
+            record.delivery = "accepted"
+            record.state = "accepted"
+            record.reason = None
+            slot.activity = "busy"
+        elif receipt.kind in ("initial_rejected", "rejected"):
+            record.delivery = "created_only"
+            record.state = "failed"
+            record.reason = receipt.reason or "initial_rejected"
+            slot.activity = "unknown"
+        else:
+            record.delivery = "created_only"
+            record.state = "uncertain"
+            if receipt.reason in (None, "", "target_unverified", "target_unavailable"):
+                record.reason = None
+            else:
+                record.reason = receipt.reason
+            slot.activity = "unknown"
+        self.manager.begin_observation(record, slot, inbox)
+        return snapshot(record)
+
+    async def _execute_send(self, args: dict, request_id: str, task_id: str) -> dict:
+        conversation_id = args["conversation_id"]
+        prompt = args["prompt"]
+        model = _expand_model(args.get("model"))
+        expected_project_id = args.get("expected_project_id")
+        expected_env_present = "expected_environment_id" in args
+        expected_environment_id = args.get("expected_environment_id")
+        reservation = None
+        upgraded = False
+        try:
+            reservation = self._reserve(conversation_id, request_id)
+            conversation = await self._get(conversation_id)
+            self._ensure_reservation(reservation)
+            self.manager.mark_known(conversation_id)
+            self._assert_expected(
+                conversation_id, conversation, expected_project_id,
+                expected_env_present, expected_environment_id)
+            self._conversation_exists_allowed(conversation.project_id,
+                                              conversation.environment_id)
+            self._create_windows_block(self.manager, conversation_id,
+                                       conversation.project_id)
+            if conversation.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
+                raise SidecarError("busy")
+            if conversation.run_state != "RUN_STATE_IDLE":
+                raise SidecarError("activity_unknown")
+            reader = self._reader_factory(conversation_id)
+            try:
+                baseline = await asyncio.to_thread(reader.baseline)
+            except TranscriptError as exc:
+                raise SidecarError("activity_unknown", exc.message) from None
+            except Exception:
+                raise SidecarError("activity_unknown") from None
+            self._ensure_reservation(reservation)
+            if baseline.pending:
+                raise SidecarError("busy")
+            latest = await self._get(conversation_id)
+            self._ensure_reservation(reservation)
+            self._assert_expected(
+                conversation_id, latest, expected_project_id,
+                expected_env_present, expected_environment_id)
+            self._conversation_exists_allowed(latest.project_id, latest.environment_id)
+            if latest.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
+                raise SidecarError("busy")
+            if latest.run_state != "RUN_STATE_IDLE":
+                raise SidecarError("activity_unknown")
+            try:
+                await asyncio.to_thread(reader.verify_unchanged, baseline)
+            except TranscriptError as exc:
+                raise SidecarError("activity_unknown", exc.message) from None
+            except Exception:
+                raise SidecarError("activity_unknown") from None
+            self._ensure_reservation(reservation)
+            # 以下为无 await 的最终提交段。
+            self._ensure_reservation(reservation)
+            if conversation_id in self.manager.slots:
+                raise SidecarError("busy")
+            self._create_windows_block(self.manager, conversation_id,
+                                       latest.project_id)
+            record = self.manager.create_task(
+                task_id, "send", request_id, latest.project_id,
+                latest.environment_id, model, prompt)
+            record.conversation_id = conversation_id
+            record.project_id = latest.project_id
+            record.environment_id = latest.environment_id
+            record.run_state = latest.run_state
+            record.last_observed_at = self.manager.timestamp()
+            record.pending_background = len(baseline.pending)
+            record.stale = False
+            record.baseline = baseline
+            started_ns = self.manager.now_ns()
+            inbox = StopInbox(conversation_id, started_ns=started_ns)
+            try:
+                slot = self.manager.bind_slot(
+                    conversation_id, task_id, started_ns=started_ns,
+                    baseline=baseline, inbox=inbox, activity="busy")
+            except TaskError:
+                self.manager.remove_task(task_id)
+                raise SidecarError("busy") from None
+            upgraded = True
+            reservation = None
+        finally:
+            if reservation is not None and not upgraded:
+                self.manager.release_reservation(reservation)
+        receipt = await self._send(conversation_id, prompt, model=model)
+        record.last_observed_at = self.manager.timestamp()
+        if receipt.kind == "not_sent":
+            self.manager.release_slot(conversation_id, task_id)
+            self.manager.remove_task(task_id)
+            error = self._receipt_error(receipt.reason)
+            self.manager.cache_request_error(request_id, error)
+            raise error
+        if receipt.conversation_id and receipt.conversation_id != conversation_id:
+            record.delivery = "unknown"
+            record.state = "uncertain"
+            record.reason = "target_mismatch"
+            slot.activity = "unknown"
+            return snapshot(record)
+        if receipt.kind == "rejected":
+            record.delivery = "rejected"
+            record.state = "failed"
+            record.reason = receipt.reason or "rejected"
+            slot.activity = "unknown"
+            self.manager.release_slot(conversation_id, task_id)
+            return snapshot(record)
+        if receipt.kind == "accepted" and receipt.target_verified:
+            record.delivery = "accepted"
+            record.state = "accepted"
+            record.reason = None
+            slot.activity = "busy"
+            self.manager.begin_observation(record, slot, inbox)
+            return snapshot(record)
+        record.delivery = "unknown"
+        record.state = "uncertain"
+        if receipt.reason == "target_mismatch":
+            record.reason = "target_mismatch"
+        elif not receipt.target_verified:
+            record.reason = receipt.reason or "target_unverified"
+        else:
+            record.reason = receipt.reason or "unknown"
+        slot.activity = "unknown"
+        if record.reason != "target_mismatch":
+            self.manager.begin_observation(record, slot, inbox)
+        return snapshot(record)
+
+    def _execute_status_task(self, args: dict) -> dict:
+        try:
+            record = self.manager.get_task(args["task_id"])
+        except TaskError as exc:
+            raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
+        return snapshot(record)
+
+    async def _execute_status_session(self, args: dict) -> dict:
+        conversation = await self._get(args["conversation_id"])
+        data = conversation.status_data()
+        slot = self.manager.slots.get(args["conversation_id"])
+        if slot is not None:
+            data["active_task_id"] = slot.task_id
+            if conversation.activity == "busy" or slot.activity == "busy":
+                data["activity"] = "busy"
+            else:
+                data["activity"] = slot.activity
+        return data
 
     async def handle_control(self, reader: asyncio.StreamReader,
                              writer: asyncio.StreamWriter) -> None:
@@ -253,12 +873,15 @@ class Sidecar:
             await _close_writer(writer)
 
     async def _respond(self, request: dict) -> dict:
-        def error(code: str, message: str | None = None) -> dict:
-            return {
-                "version": PROTOCOL_VERSION,
-                "ok": False,
-                "error": {"code": code, "message": message or MESSAGES.get(code, "请求失败。")},
+        def error(code: str, message: str | None = None,
+                  extra: dict | None = None) -> dict:
+            body = {
+                "code": code,
+                "message": message or MESSAGES.get(code, "请求失败。"),
             }
+            if extra:
+                body.update(extra)
+            return {"version": PROTOCOL_VERSION, "ok": False, "error": body}
 
         if not isinstance(request, dict):
             return error("invalid_request")
@@ -275,8 +898,8 @@ class Sidecar:
         args = request["args"]
         try:
             data = await self.dispatch(op, args, request_id)
-        except SidecarError as exc:
-            return error(exc.code, exc.message)
+        except TaskError as exc:
+            return error(exc.code, exc.message, exc.extra or None)
         except Exception:
             _log("error code=internal_error")
             return error("upstream_unavailable")
