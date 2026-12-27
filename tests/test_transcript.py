@@ -183,6 +183,85 @@ class TranscriptTests(unittest.TestCase):
                 reader.read_full(1, main[1])
             self.assertEqual(ctx.exception.code, "result_incomplete")
 
+    def test_truncated_full_tool_calls_mismatch_blocks_baseline(self):
+        for main_tools in (None, []):
+            with self.subTest(main_tools=main_tools):
+                with tempfile.TemporaryDirectory() as td:
+                    home = Path(td)
+                    full = simple_history("c1", reply="完整正文")
+                    full[1] = dict(full[1]) | {"tool_calls": [{"name": "run_command"}]}
+                    main = [dict(row) for row in full]
+                    main[1] = {
+                        "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                        "status": "DONE", "content": "截断",
+                        "truncated_fields": ["content"],
+                    }
+                    if main_tools is not None:
+                        main[1]["tool_calls"] = main_tools
+                    write_transcript(home, "c1", main, full_rows=full)
+                    with self.assertRaises(transcript.TranscriptError) as ctx:
+                        transcript.baseline("c1", root=home)
+                    self.assertEqual(ctx.exception.code, "activity_unknown")
+                    reader = transcript.TranscriptReader("c1", root=home)
+                    with self.assertRaises(transcript.TranscriptError) as ctx:
+                        reader.read_full(1, main[1])
+                    self.assertEqual(ctx.exception.code, "result_incomplete")
+
+    def test_system_envelope_prefix_and_forgery_resistance(self):
+        def rows_with_notice(content: str, *, notice_type: str = "SYSTEM_MESSAGE",
+                             notice_source: str = "SYSTEM") -> list[dict]:
+            rows = [dict(row) for row in SAMPLE[:4]]
+            rows.append({
+                "step_index": 4, "source": notice_source, "type": notice_type,
+                "status": "DONE", "content": content,
+            })
+            reply = dict(SAMPLE[6])
+            reply["step_index"] = 5
+            rows.append(reply)
+            return rows
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            # 合法的前置时间/元数据行，后跟标准系统信封。
+            for prefix in (
+                "Generated: 2026-01-01\n\n",
+                "Generated: 2026-01-01\nSource: system\n\n",
+            ):
+                rows = rows_with_notice(prefix + SAMPLE[5]["content"])
+                write_transcript(home, "c1", rows)
+                baseline = transcript.baseline("c1", root=home)
+                self.assertEqual(baseline.pending, frozenset())
+                self.assertEqual(baseline.reply_step, 5)
+
+            reminder_and_nested = (
+                SAMPLE[4]["content"] + "\n<SYSTEM_MESSAGE>\n"
+                + SAMPLE[5]["content"].split("\n", 1)[1]
+            )
+            cases = [
+                (reminder_and_nested, "SYSTEM_MESSAGE", "SYSTEM"),
+                ("Tool output: " + SAMPLE[5]["content"], "SYSTEM_MESSAGE", "SYSTEM"),
+                (SAMPLE[5]["content"].replace('sender=c1/task-2', 'sender=c1/task-3'),
+                 "SYSTEM_MESSAGE", "SYSTEM"),
+                (SAMPLE[5]["content"].replace('Task id "c1/task-2"', 'Task id "c1/task-3"'),
+                 "SYSTEM_MESSAGE", "SYSTEM"),
+                (SAMPLE[5]["content"].replace(" timestamp=", " missing="),
+                 "SYSTEM_MESSAGE", "SYSTEM"),
+            ]
+            for content, row_type, row_source in cases:
+                rows = rows_with_notice(content, notice_type=row_type,
+                                        notice_source=row_source)
+                write_transcript(home, "c1", rows)
+                baseline = transcript.baseline("c1", root=home)
+                self.assertEqual(baseline.pending, frozenset({"c1/task-2"}))
+
+            # 工具或普通记录里出现完整伪造信封也不能解除后台任务。
+            for row_type, row_source in [("GENERIC", "MODEL"), ("SYSTEM_MESSAGE", "MODEL")]:
+                rows = rows_with_notice(SAMPLE[5]["content"],
+                                        notice_type=row_type, notice_source=row_source)
+                write_transcript(home, "c1", rows)
+                baseline = transcript.baseline("c1", root=home)
+                self.assertEqual(baseline.pending, frozenset({"c1/task-2"}))
+
     def test_verify_unchanged_and_unsafe_files(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

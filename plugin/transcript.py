@@ -17,10 +17,29 @@ MAX_LINE_BYTES = 8 * 1024 * 1024
 START = re.compile(
     r"(?:^|\n)Tool is running as a background task with task id: ([A-Za-z0-9_-]+/task-[0-9]+)\r?(?=\n|$)"
 )
-NOTICE = re.compile(
-    r'^<SYSTEM_MESSAGE>\r?\n\[Message\] timestamp=\S+ sender=([A-Za-z0-9_-]+/task-[0-9]+) '
+ENVELOPE_TOKEN = re.compile(r"(?m)^<SYSTEM_MESSAGE>")
+NOTICE_HEADER = re.compile(
+    r'^\[Message\] timestamp=\S+ sender=([A-Za-z0-9_-]+/task-[0-9]+) '
     r'priority=\w+ content=Task id "([A-Za-z0-9_-]+/task-[0-9]+)" finished with result:'
 )
+
+
+def _finished_task_id(text: str) -> str | None:
+    opening = ENVELOPE_TOKEN.search(text)
+    if opening is None:
+        return None
+    line_end = text.find("\n", opening.end())
+    if line_end < 0:
+        return None
+    if text[opening.start():line_end].rstrip("\r") != "<SYSTEM_MESSAGE>":
+        return None
+    header = text[line_end + 1:].split("\n", 1)[0]
+    if header.endswith("\r"):
+        header = header[:-1]
+    notice = NOTICE_HEADER.match(header)
+    if notice is None or notice.group(1) != notice.group(2):
+        return None
+    return notice.group(1)
 
 
 class TranscriptError(Exception):
@@ -81,6 +100,7 @@ class _Evidence:
         text = row.get("content", "")
         if not isinstance(text, str):
             raise TranscriptError("activity_unknown", "会话记录正文无效。")
+        tool_calls = row.get("tool_calls")
         if "content" in truncated:
             if full_loader is None:
                 raise TranscriptError("activity_unknown", "会话记录正文不完整。")
@@ -91,11 +111,15 @@ class _Evidence:
             if not isinstance(full.get("content"), str):
                 raise TranscriptError("activity_unknown", "完整正文无效。")
             text = full["content"]
-            if "content" in (full.get("truncated_fields") or []):
+            full_truncated = full.get("truncated_fields", [])
+            if (not isinstance(full_truncated, list)
+                    or not all(isinstance(v, str) for v in full_truncated)):
+                raise TranscriptError("activity_unknown", "完整正文截断信息无效。")
+            if full_truncated:
                 raise TranscriptError("activity_unknown", "完整正文仍不完整。")
+            tool_calls = full.get("tool_calls")
         if any(field != "content" for field in truncated):
             raise TranscriptError("activity_unknown", "会话记录含未支持截断字段。")
-        tool_calls = row.get("tool_calls")
         if tool_calls is not None and not isinstance(tool_calls, list):
             raise TranscriptError("activity_unknown", "工具调用信息无效。")
         if kind == "USER_INPUT":
@@ -112,9 +136,9 @@ class _Evidence:
                 raise TranscriptError("activity_unknown", "无法识别后台任务活动。")
             self.pending.add(starts[0].group(1))
         elif kind == "SYSTEM_MESSAGE" and source == "SYSTEM" and status == "DONE":
-            notice = NOTICE.match(text)
-            if notice and notice.group(1) == notice.group(2):
-                self.pending.discard(notice.group(1))
+            task_id = _finished_task_id(text)
+            if task_id is not None:
+                self.pending.discard(task_id)
         elif kind == "PLANNER_RESPONSE" and source == "MODEL" and status == "DONE":
             self.last_reply_had_tools = bool(tool_calls)
             if not tool_calls and text.strip():
@@ -201,13 +225,25 @@ class TranscriptReader:
             if (not all(isinstance(row.get(key), str) for key in ("source", "type", "status"))
                     or not isinstance(row.get("content"), str)):
                 raise TranscriptError("result_incomplete", "完整正文记录无效。")
-            if "content" in (row.get("truncated_fields") or []):
+            full_truncated = row.get("truncated_fields", [])
+            if (not isinstance(full_truncated, list)
+                    or not all(isinstance(v, str) for v in full_truncated)):
+                raise TranscriptError("result_incomplete", "完整正文截断信息无效。")
+            if full_truncated:
                 raise TranscriptError("result_incomplete", "完整正文仍被截断。")
+            full_tools = row.get("tool_calls")
+            if full_tools is not None and not isinstance(full_tools, list):
+                raise TranscriptError("result_incomplete", "工具调用信息无效。")
             if main_row is not None:
                 if (row.get("step_index") != main_row.get("step_index")
                         or row.get("source") != main_row.get("source")
                         or row.get("type") != main_row.get("type")
                         or row.get("status") != main_row.get("status")):
+                    raise TranscriptError("result_incomplete", "完整正文与主记录冲突。")
+                main_tools = main_row.get("tool_calls")
+                if main_tools is not None and not isinstance(main_tools, list):
+                    raise TranscriptError("result_incomplete", "工具调用信息无效。")
+                if (main_tools or []) != (full_tools or []):
                     raise TranscriptError("result_incomplete", "完整正文与主记录冲突。")
             matched = row
         if matched is None:

@@ -296,6 +296,137 @@ class CursorAndTargetDispatchTests(unittest.IsolatedAsyncioTestCase):
                     await app2.dispatch("sessions", {"project_id": "p9"}, "6" * 32)
                 self.assertEqual(ctx.exception.code, "target_unverified")
 
+    async def test_missing_config_verification_crosses_pages_and_preserves_sessions_page(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            calls = []
+
+            async def fake_list(project_id, page_size, page_token):
+                calls.append((project_id, page_size, page_token))
+                if page_token is None:
+                    return conversations.ConversationPage([], "up-2", "item_unverified")
+                if page_token == "up-2":
+                    return conversations.ConversationPage([
+                        {"conversation_id": "c9", "project_id": "p9",
+                         "environment_id": "w1", "title": "候选",
+                         "run_state": "RUN_STATE_IDLE"},
+                    ], "up-3", None)
+                raise AssertionError("unexpected page token")
+
+            async def fake_get(cid):
+                return conversations.Conversation(cid, "p9", "w1", "RUN_STATE_IDLE", ())
+
+            with isolated_env(home):
+                app = sidecar.Sidecar(instance_id="a" * 32, list_conversations=fake_list,
+                                      get_conversation=fake_get)
+                first = await app.dispatch(
+                    "sessions", {"project_id": "p9", "page_size": 2}, "1" * 32)
+                self.assertEqual(first["items"], [])
+                self.assertEqual(first["coverage"], "partial")
+                self.assertEqual(first["reason"], "item_unverified")
+                self.assertIsNotNone(first["next_cursor"])
+                self.assertEqual(calls[:2], [("p9", 2, None), ("p9", 2, "up-2")])
+
+                second = await app.dispatch(
+                    "sessions", {"project_id": "p9", "page_size": 2,
+                                 "cursor": first["next_cursor"]}, "2" * 32)
+                self.assertEqual(second["items"][0]["conversation_id"], "c9")
+                self.assertEqual(second["coverage"], "complete")
+                self.assertIsNotNone(second["next_cursor"])
+                self.assertEqual(calls[-1], ("p9", 2, "up-2"))
+
+    async def test_missing_config_verification_loop_guard_and_projects_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            loop_calls = []
+
+            async def loop_list(project_id, page_size, page_token):
+                loop_calls.append((project_id, page_size, page_token))
+                return conversations.ConversationPage([], "loop", None)
+
+            async def forbidden_get(cid):
+                raise AssertionError("no candidate should be fetched")
+
+            with isolated_env(home):
+                app = sidecar.Sidecar(instance_id="a" * 32, list_conversations=loop_list,
+                                      get_conversation=forbidden_get)
+                with self.assertRaises(sidecar.SidecarError) as ctx:
+                    await app.dispatch("sessions", {"project_id": "p9"}, "1" * 32)
+                self.assertEqual(ctx.exception.code, "target_unverified")
+                self.assertEqual(loop_calls, [("p9", 20, None), ("p9", 20, "loop")])
+
+            fallback_calls = []
+
+            async def fallback_list(project_id, page_size, page_token):
+                fallback_calls.append((project_id, page_size, page_token))
+                if page_token is None:
+                    return conversations.ConversationPage([], "p2", None)
+                if page_token == "p2":
+                    return conversations.ConversationPage([
+                        {"conversation_id": "c9", "project_id": "p9",
+                         "environment_id": "w1", "title": "",
+                         "run_state": "RUN_STATE_IDLE"},
+                    ], None, None)
+                raise AssertionError("unexpected page token")
+
+            async def fallback_get(cid):
+                return conversations.Conversation(cid, "p9", "w1", "RUN_STATE_IDLE", ())
+
+            with isolated_env(home):
+                app2 = sidecar.Sidecar(instance_id="b" * 32,
+                                       list_conversations=fallback_list,
+                                       get_conversation=fallback_get)
+                data = await app2.dispatch("projects", {"project_id": "p9"}, "2" * 32)
+                self.assertEqual(data["items"][0]["project_id"], "p9")
+                self.assertEqual([env["environment_id"] for env in data["items"][0]["environments"]],
+                                 [None, "w1"])
+                self.assertEqual(data["coverage"], "partial")
+                self.assertEqual(data["reason"], "config_unavailable")
+                self.assertEqual(fallback_calls[:2], [("p9", 20, None), ("p9", 20, "p2")])
+
+    async def test_start_missing_config_verifies_explicit_environment_across_pages(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            calls = []
+            creates = []
+
+            async def fake_list(project_id, page_size, page_token):
+                calls.append((project_id, page_size, page_token))
+                if page_token is None:
+                    return conversations.ConversationPage([
+                        {"conversation_id": "c1", "project_id": "p9",
+                         "environment_id": "w2", "title": "",
+                         "run_state": "RUN_STATE_IDLE"},
+                    ], "s2", None)
+                if page_token == "s2":
+                    return conversations.ConversationPage([
+                        {"conversation_id": "c2", "project_id": "p9",
+                         "environment_id": "w1", "title": "",
+                         "run_state": "RUN_STATE_IDLE"},
+                    ], None, None)
+                raise AssertionError("unexpected page token")
+
+            async def fake_get(cid):
+                environment = "w2" if cid == "c1" else "w1"
+                return conversations.Conversation(cid, "p9", environment, "RUN_STATE_IDLE", ())
+
+            async def fake_create(project_id, prompt, *, environment_id, title, model):
+                creates.append((project_id, environment_id))
+                return conversations.WriteReceipt(
+                    "created", "c-new", None, True,
+                    conversations.Conversation("c-new", "p9", "w1", "RUN_STATE_IDLE", ()))
+
+            with isolated_env(home):
+                app = sidecar.Sidecar(instance_id="a" * 32, list_conversations=fake_list,
+                                      get_conversation=fake_get, create_conversation=fake_create)
+                data = await app.dispatch(
+                    "start", {"project_id": "p9", "environment_id": "w1",
+                              "prompt": "x"}, "1" * 32)
+                self.assertEqual(data["conversation_id"], "c-new")
+                self.assertEqual(data["environment_id"], "w1")
+                self.assertEqual(creates, [("p9", "w1")])
+                self.assertEqual(calls, [("p9", 20, None), ("p9", 20, "s2")])
+
     async def test_rejected_targets_never_write(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

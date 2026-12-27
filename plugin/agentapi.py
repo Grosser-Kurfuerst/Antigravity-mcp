@@ -32,7 +32,8 @@ def _argv(conversation_id: str, prompt: str, model: str | None, env) -> list[str
     source = os.environ if env is None else env
     host = source.get("ANTIGRAVITY_AGENTAPI_EXE")
     if "ANTIGRAVITY_AGENTAPI_EXE" in source:
-        if not isinstance(host, str) or not host:
+        if (not isinstance(host, str) or not host or "\x00" in host
+                or not os.path.isabs(host)):
             return None
         prefix = [host, "agentapi"]
     else:

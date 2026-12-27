@@ -361,26 +361,50 @@ class Sidecar:
             raise _error("not_implemented")
         raise _error("not_implemented")
 
+    async def _verify_project_via_list(self, project_id: str, environment_id: str | None, *,
+                                       first_page: ConversationPage | None = None,
+                                       page_size: int = 20,
+                                       stop_after_first: bool = True,
+                                       stop_after_page: bool = False) -> list[Conversation]:
+        page = first_page if first_page is not None else await self._list(
+            project_id, page_size, None)
+        verified: list[Conversation] = []
+        seen_tokens: set[str] = set()
+        while True:
+            for item in page.items:
+                cid = item.get("conversation_id")
+                if not _valid_id(cid):
+                    continue
+                try:
+                    conversation = await self._get(cid)
+                except SidecarError as exc:
+                    if exc.code == "upstream_unavailable":
+                        raise
+                    continue
+                if conversation.project_id != project_id:
+                    continue
+                if environment_id is not None and conversation.environment_id != environment_id:
+                    continue
+                verified.append(conversation)
+                if stop_after_first:
+                    return verified
+            if verified and stop_after_page:
+                return verified
+            token = page.next_token
+            if not isinstance(token, str) or not token or token in seen_tokens:
+                break
+            seen_tokens.add(token)
+            page = await self._list(project_id, page_size, token)
+        return verified
+
     async def _projects_fallback(self, project_id: str) -> tuple[dict, str]:
-        page = await self._list(project_id, 20, None)
-        found = False
-        environments: set[str | None] = {None}
-        for item in page.items:
-            cid = item.get("conversation_id")
-            if not _valid_id(cid):
-                continue
-            try:
-                conversation = await self._get(cid)
-            except SidecarError as exc:
-                if exc.code == "upstream_unavailable":
-                    raise
-                continue
-            if conversation.project_id != project_id:
-                continue
-            found = True
-            environments.add(conversation.environment_id)
-        if not found:
+        verified = await self._verify_project_via_list(
+            project_id, None, page_size=20, stop_after_first=False, stop_after_page=True)
+        if not verified:
             raise SidecarError("target_unverified")
+        environments: set[str | None] = {None}
+        for conversation in verified:
+            environments.add(conversation.environment_id)
         env_items = [{"environment_id": None, "name": "default"}]
         for env in sorted(env for env in environments if env is not None):
             env_items.append({"environment_id": env, "name": ""})
@@ -475,20 +499,9 @@ class Sidecar:
             page = await self._list(project_id, page_size, None)
         else:
             page = await self._list(project_id, page_size, None)
-            verified = False
-            for item in page.items:
-                cid = item.get("conversation_id")
-                if not _valid_id(cid):
-                    continue
-                try:
-                    conversation = await self._get(cid)
-                except SidecarError as exc:
-                    if exc.code == "upstream_unavailable":
-                        raise
-                    continue
-                if conversation.project_id == project_id:
-                    verified = True
-                    break
+            verified = await self._verify_project_via_list(
+                project_id, None, first_page=page, page_size=page_size,
+                stop_after_first=True)
             if not verified:
                 raise SidecarError("target_unverified")
         self._mark_page_known(page)
@@ -520,24 +533,12 @@ class Sidecar:
             except targets.TargetError as exc:
                 raise SidecarError(exc.code, exc.message) from None
             return True
-        page = await self._list(project_id, 20, None)
-        for item in page.items:
-            cid = item.get("conversation_id")
-            if not _valid_id(cid):
-                continue
-            try:
-                conversation = await self._get(cid)
-            except SidecarError as exc:
-                if exc.code == "upstream_unavailable":
-                    raise
-                continue
-            if conversation.project_id != project_id:
-                continue
-            if (need_environment and environment_id is not None
-                    and conversation.environment_id != environment_id):
-                continue
-            return False
-        raise SidecarError("target_unverified")
+        verified = await self._verify_project_via_list(
+            project_id, environment_id if need_environment else None,
+            page_size=20, stop_after_first=True)
+        if not verified:
+            raise SidecarError("target_unverified")
+        return False
 
     @staticmethod
     def _conversation_exists_allowed(project_id: str, environment_id: str | None) -> None:
@@ -708,6 +709,8 @@ class Sidecar:
     async def _execute_send(self, args: dict, request_id: str, task_id: str) -> dict:
         conversation_id = args["conversation_id"]
         prompt = args["prompt"]
+        if prompt.startswith("-"):
+            raise SidecarError("invalid_request", "正文不能以连字符开头。")
         model = _expand_model(args.get("model"))
         expected_project_id = args.get("expected_project_id")
         expected_env_present = "expected_environment_id" in args
@@ -742,6 +745,10 @@ class Sidecar:
                 raise SidecarError("busy")
             latest = await self._get(conversation_id)
             self._ensure_reservation(reservation)
+            if (latest.conversation_id != conversation.conversation_id
+                    or latest.project_id != conversation.project_id
+                    or latest.environment_id != conversation.environment_id):
+                raise SidecarError("target_mismatch", extra={"conversation_id": conversation_id})
             self._assert_expected(
                 conversation_id, latest, expected_project_id,
                 expected_env_present, expected_environment_id)
@@ -763,6 +770,8 @@ class Sidecar:
                 raise SidecarError("busy")
             self._create_windows_block(self.manager, conversation_id,
                                        latest.project_id)
+            if self.manager.active_task_count() >= self.manager.limits.max_active_tasks:
+                raise SidecarError("resource_limit")
             record = self.manager.create_task(
                 task_id, "send", request_id, latest.project_id,
                 latest.environment_id, model, prompt)

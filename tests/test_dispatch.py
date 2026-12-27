@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import secrets
 import socket
 import tempfile
@@ -626,6 +627,132 @@ class SendStateAndRaceTests(BaseDispatchTest):
                         self.assertEqual(activity, Activity(True, "NO_TOOL_CALL"))
 
 
+class DispatchSafetyTests(BaseDispatchTest):
+    async def test_send_target_change_between_verifications_is_target_mismatch(self):
+        home = self.make_home()
+        responses = [
+            conversations.Conversation("c1", "p1", None, "RUN_STATE_IDLE", ()),
+            conversations.Conversation("c1", "p1", "w1", "RUN_STATE_IDLE", ()),
+        ]
+        get_calls = []
+        send_calls = []
+
+        async def fake_get(cid):
+            get_calls.append(cid)
+            return responses[min(len(get_calls) - 1, 1)]
+
+        async def fake_send(cid, prompt, *, model):
+            send_calls.append(cid)
+            return conversations.WriteReceipt("accepted", cid, None, True)
+
+        with isolated_env(home):
+            app = sidecar.Sidecar(
+                instance_id="a" * 32, get_conversation=fake_get,
+                send_message=fake_send, transcript_reader=lambda cid: FakeTranscript())
+            error = await self.get_error(app.dispatch(
+                "send", {"conversation_id": "c1", "prompt": "x"}, req(1)))
+            self.assertEqual(error.code, "target_mismatch")
+            self.assertEqual(len(get_calls), 2)
+            self.assertEqual(send_calls, [])
+            self.assertEqual(app.manager.tasks, {})
+            self.assertEqual(app.manager.slots, {})
+            self.assertEqual(app.manager.reservations, {})
+
+    async def test_concurrent_capacity_rechecked_before_formal_registration(self):
+        home = self.make_home()
+        release = asyncio.Event()
+        both_entered = asyncio.Event()
+        entered = 0
+        send_calls = []
+
+        async def fake_get(cid):
+            nonlocal entered
+            entered += 1
+            if entered == 2:
+                both_entered.set()
+            await release.wait()
+            return conversations.Conversation(cid, "p1", "w1", "RUN_STATE_IDLE", ())
+
+        async def fake_send(cid, prompt, *, model):
+            send_calls.append(cid)
+            return conversations.WriteReceipt("accepted", cid, None, True)
+
+        with isolated_env(home):
+            app = sidecar.Sidecar(
+                instance_id="a" * 32, get_conversation=fake_get,
+                send_message=fake_send, transcript_reader=lambda cid: FakeTranscript(),
+                limits=tasks.Limits(max_active_tasks=1, max_requests=10,
+                                    max_cursors=2, cursor_idle_seconds=600.0))
+            first = asyncio.create_task(app.dispatch(
+                "send", {"conversation_id": "c1", "prompt": "one"}, req(1)))
+            second = asyncio.create_task(app.dispatch(
+                "send", {"conversation_id": "c2", "prompt": "two"}, req(2)))
+            await both_entered.wait()
+            release.set()
+            results = await asyncio.gather(first, second, return_exceptions=True)
+            accepted = [value for value in results
+                        if isinstance(value, dict) and value.get("delivery") == "accepted"]
+            errors = [value for value in results if isinstance(value, sidecar.SidecarError)]
+            self.assertEqual(len(accepted), 1)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(errors[0].code, "resource_limit")
+            self.assertEqual(len(send_calls), 1)
+            self.assertEqual(len(app.manager.tasks), 1)
+            self.assertEqual(len(app.manager.slots), 1)
+            self.assertEqual(app.manager.reservations, {})
+
+    async def test_read_operations_do_not_fill_request_registry(self):
+        home = self.make_home()
+
+        async def fake_create(project_id, prompt, *, environment_id, title, model):
+            return conversations.WriteReceipt(
+                "created", "c1", None, True,
+                conversations.Conversation("c1", "p1", None, "RUN_STATE_IDLE", ()))
+
+        with isolated_env(home):
+            app = sidecar.Sidecar(
+                instance_id="a" * 32, create_conversation=fake_create,
+                limits=tasks.Limits(max_active_tasks=10, max_requests=2,
+                                    max_cursors=2, cursor_idle_seconds=600.0))
+            created = await app.dispatch(
+                "start", {"project_id": "p1", "prompt": "x"}, req(1))
+            known_id = created["task_id"]
+            self.assertEqual(len(app.manager.requests), 1)
+            missing = "a" * 32 + "." + ("f" * 32)
+            for index in range(5):
+                error = await self.get_error(app.dispatch(
+                    "status", {"task_id": missing}, req(100 + index)))
+                self.assertEqual(error.code, "task_unavailable")
+            wait_error = await self.get_error(app.dispatch(
+                "wait", {"task_id": known_id, "timeout_seconds": 0}, req(200)))
+            self.assertEqual(wait_error.code, "not_implemented")
+            known = await app.dispatch("status", {"task_id": known_id}, req(201))
+            self.assertEqual(known, created)
+            self.assertEqual(len(app.manager.requests), 1)
+
+    async def test_unexpected_error_logs_stable_code_without_secret(self):
+        home = self.make_home()
+        secret = "secret-token-xyz"
+
+        async def bad_get(cid):
+            raise RuntimeError(secret)
+
+        with isolated_env(home):
+            app = sidecar.Sidecar(instance_id="a" * 32, get_conversation=bad_get,
+                                  transcript_reader=lambda cid: FakeTranscript())
+            with mock.patch.object(tasks, "LOGGER") as logger:
+                error = await self.get_error(app.dispatch(
+                    "send", {"conversation_id": "c1", "prompt": "x"}, req(1)))
+            self.assertEqual(error.code, "internal_error")
+            logger.exception.assert_not_called()
+            logger.error.assert_called_once()
+            logged = repr(logger.error.call_args)
+            self.assertNotIn(secret, logged)
+            self.assertNotIn("Traceback", logged)
+            self.assertNotIn("exc_info", logger.error.call_args.kwargs)
+            self.assertIn("internal_error", logged)
+
+
 class ReceiptAndWriteTimingTests(BaseDispatchTest):
     async def make_send_app(self, receipt_factory=None, *, get_state="RUN_STATE_IDLE",
                             transcript=None, expected=None, config_envs=None):
@@ -890,6 +1017,22 @@ class AgentApiAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(read_recorded_args(host_record), [
             "agentapi", "send-message", "--as-user", "c2", "hello",
         ])
+
+    async def test_host_executable_requires_absolute_path(self):
+        record = self.home / "relative-host-args.json"
+        host = write_agentapi_script(self.home, record, mode="host")
+        self.assertEqual(host, self.home / "bin" / "fake-host")
+        for value in ("fake-host", "./fake-host"):
+            with self.subTest(value=value):
+                extra = {
+                    "ANTIGRAVITY_AGENTAPI_EXE": value,
+                    "PATH": f"{host.parent}:{os.environ.get('PATH', '')}",
+                }
+                with isolated_env(self.home, extra):
+                    receipt = await agentapi.send_message("c1", "x", timeout=2.0)
+                self.assertEqual((receipt.kind, receipt.reason),
+                                 ("not_sent", "upstream_unavailable"))
+                self.assertFalse(record.exists())
 
     async def test_spawn_failure_is_not_sent(self):
         with isolated_env(self.home):

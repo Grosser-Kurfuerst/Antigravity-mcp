@@ -268,7 +268,7 @@ class TaskManager:
 
     def _entry_result(self, task_id: str, entry: RequestEntry) -> dict:
         self._raise_entry_error(entry)
-        if entry.op in ("start", "send", "status"):
+        if entry.op in ("start", "send"):
             record = self.tasks.get(task_id)
             if record is not None:
                 return snapshot(record)
@@ -278,6 +278,8 @@ class TaskManager:
 
     async def execute(self, op: str, args: dict, request_id: str, runner) -> dict:
         task_id = self.task_id(request_id)
+        if op not in ("start", "send"):
+            return await runner(task_id)
         fingerprint = self.digest_args(op, args)
         existing = self.requests.get(task_id)
         if existing is not None:
@@ -303,7 +305,7 @@ class TaskManager:
             except TaskError as exc:
                 entry.error = (exc.code, exc.message, dict(exc.extra))
             except Exception:
-                LOGGER.exception("dispatch failed unexpectedly")
+                LOGGER.error("dispatch failed code=internal_error")
                 entry.error = ("internal_error", "内部错误。", {})
             finally:
                 entry.done = True
