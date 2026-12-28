@@ -835,6 +835,38 @@ class ReceiptAndWriteTimingTests(BaseDispatchTest):
                     self.assertEqual(duplicate, data)
                     self.assertEqual(len(send_calls), 1)
 
+    async def test_send_reservation_invalid_while_waiting_for_read_semaphore(self):
+        with isolated_env(self._temp_home):
+            home, app, _, send_calls, reader = await self.make_send_app()
+            semaphore = app._read_semaphore
+            acquired = 0
+            try:
+                for _ in range(4):
+                    await semaphore.acquire()
+                    acquired += 1
+                pending = asyncio.create_task(app.dispatch(
+                    "send", {"conversation_id": "c1", "prompt": "x"}, req(1)))
+
+                async def waiting():
+                    while not getattr(semaphore, "_waiters", None):
+                        await asyncio.sleep(0.001)
+
+                await asyncio.wait_for(waiting(), 2)
+                for reservation in list(app.manager.reservations.values()):
+                    app.manager.release_reservation(reservation)
+                semaphore.release()
+                acquired -= 1
+                error = await self.get_error(pending)
+                self.assertEqual(error.code, "busy")
+                self.assertEqual(reader.calls, 0)
+                self.assertEqual(reader.verified, 0)
+                self.assertEqual(send_calls, [])
+                self.assertEqual(app.manager.slots, {})
+                self.assertEqual(app.manager.reservations, {})
+            finally:
+                for _ in range(acquired):
+                    semaphore.release()
+
     async def test_send_not_sent_rolls_back_slot_and_task(self):
         with isolated_env(self._temp_home):
             receipt = conversations.WriteReceipt("not_sent", "c1", "upstream_unavailable", True)
