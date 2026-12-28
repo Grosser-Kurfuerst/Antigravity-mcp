@@ -213,9 +213,9 @@ def snapshot(record: TaskRecord, *, offset: int = 0, limit: int = 4096) -> dict:
         data["stale"] = record.stale
     if record.pending_background is not None:
         data["pending_background"] = record.pending_background
-    if record.reply_step is not None:
-        data["reply_step"] = record.reply_step
     if record.state == "completed":
+        if record.reply_step is not None:
+            data["reply_step"] = record.reply_step
         if record.result_text is not None:
             if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
                 raise TaskError("invalid_offset", "分页参数无效。")
@@ -646,25 +646,34 @@ class TaskManager:
             record.project_id, record.environment_id = verified_target
         if delivery is not None:
             record.delivery = delivery
-        if state == "completed" and result_text is not None:
+        if state == "completed":
             self._release_result(record.task_id)
-            size = len(result_text.encode("utf-8"))
-            if privacy.contains_secret(result_text):
+            if result_text is None or reply_step is None:
                 state = "uncertain"
-                reason = "sensitive_result"
-                result_text = None
-                reply_step = None
-            elif not self.result_budget_ok(record.task_id, size):
-                state = "uncertain"
-                reason = "resource_limit"
+                reason = "result_incomplete"
                 result_text = None
                 reply_step = None
             else:
-                self.result_bytes_used += size
-                record.result_text = result_text
-                record.reply_step = reply_step
-        elif state != "completed":
-            record.reply_step = reply_step
+                size = len(result_text.encode("utf-8"))
+                if privacy.contains_secret(result_text):
+                    state = "uncertain"
+                    reason = "sensitive_result"
+                    result_text = None
+                    reply_step = None
+                elif not self.result_budget_ok(record.task_id, size):
+                    state = "uncertain"
+                    reason = "resource_limit"
+                    result_text = None
+                    reply_step = None
+                else:
+                    self.result_bytes_used += size
+                    record.result_text = result_text
+                    record.reply_step = reply_step
+                    record.result = None
+        if state != "completed":
+            record.reply_step = None
+            record.result_text = None
+            record.result = None
         record.state = state
         record.reason = reason
         if state in TERMINAL_TASK_STATES or (
