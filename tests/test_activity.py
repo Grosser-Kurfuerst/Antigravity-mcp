@@ -6,8 +6,8 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import (ReplayHarness, append_full_rows, append_main_rows,
-                     isolated_env, make_reply, make_truncated_row,
-                     make_user_input)
+                     isolated_env, make_background_finish, make_background_start,
+                     make_reply, make_truncated_row, make_user_input)
 import tasks
 from decision import Activity
 
@@ -214,6 +214,44 @@ class ActivityAndCloseTests(unittest.IsolatedAsyncioTestCase):
                         [item.get("result_text") for item in h.commits])
                     self.assertEqual(h.read_full_steps.count(1) >= 1, True)
                     self.assertEqual(h.app.manager.active_task_count(), 0)
+
+    async def test_truncated_background_start_after_early_stop_invalidates_old_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            with isolated_env(home):
+                async with ReplayHarness(home) as h:
+                    prompt = "截断后台旧Stop"
+                    task_id = await start_task(h, prompt)
+                    append_main_rows(home, "c1", [make_user_input(0, prompt)])
+                    append_full_rows(home, "c1", [make_user_input(0, prompt)])
+                    await h.sync(task_id)
+                    await h.stop(fully_idle=True)
+                    # 旧 Stop 已收到后追加截断后台启动，全文暂缺。
+                    append_main_rows(home, "c1", [
+                        make_truncated_row(make_background_start("c1", 1), k=10)])
+                    await h.sync(task_id)
+                    # 补齐后台启动全文，并追加完成通知与末尾回复。
+                    full_rows = [
+                        make_background_start("c1", 1),
+                        make_background_finish(2, "c1", 1),
+                        make_reply(3, "后台后的回复"),
+                    ]
+                    main_rows = [
+                        make_background_finish(2, "c1", 1),
+                        make_reply(3, "后台后的回复"),
+                    ]
+                    append_full_rows(home, "c1", full_rows)
+                    append_main_rows(home, "c1", main_rows)
+                    await h.sync(task_id)
+                    final = await h.finish_budget(task_id)
+                    self.assertEqual((final["state"], final["reason"]),
+                                     ("uncertain", "missing_stop"))
+                    self.assertNotIn("result", final)
+                    self.assertNotIn("reply_step", final)
+                    self.assertIn("c1", h.app.manager.slots)
+                    self.assertNotIn("completed", [
+                        item.get("state") for item in h.commits
+                        if item["task_id"] == task_id])
 
     async def test_observer_exception_wakes_waiters_keeps_slot_and_other_session_runs(self):
         with tempfile.TemporaryDirectory() as td:

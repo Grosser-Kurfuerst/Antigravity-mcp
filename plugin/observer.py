@@ -422,7 +422,6 @@ class Observation:
                           rows: list[dict]) -> tuple[int | None, bool]:
         previous = self.state.last_step
         max_invalidation: int | None = None
-        unbounded = False
 
         def mark(step: int) -> None:
             nonlocal max_invalidation
@@ -452,7 +451,7 @@ class Observation:
             if event is not None and event.kind in ("reply_tool", "canceled"):
                 mark(idx)
             self._apply_transition(cand, transition)
-        return max_invalidation, unbounded
+        return max_invalidation, False
 
     @staticmethod
     def _pending_still(evidence: EvidenceState, kind: str, step: int) -> bool:
@@ -464,8 +463,9 @@ class Observation:
         }
         return step in mapping.get(kind, {})
 
-    async def _resolve_pending(self, cand: ObservationState) -> bool:
+    async def _resolve_pending(self, cand: ObservationState) -> tuple[bool, int | None]:
         changed = False
+        max_invalidation: int | None = None
         for item in cand.evidence.pending_reads():
             if not self._pending_still(cand.evidence, item.kind, item.step):
                 continue
@@ -476,9 +476,17 @@ class Observation:
             else:
                 transition = cand.evidence.apply_resolved_pending(
                     item.kind, item.step, full)
+            if transition.stop_invalidation_step is not None:
+                if (max_invalidation is None
+                        or transition.stop_invalidation_step > max_invalidation):
+                    max_invalidation = transition.stop_invalidation_step
+            event = transition.event
+            if event is not None and event.kind in ("reply_tool", "canceled"):
+                if max_invalidation is None or item.step > max_invalidation:
+                    max_invalidation = item.step
             self._apply_transition(cand, transition)
             changed = changed or transition.changed
-        return changed
+        return changed, max_invalidation
 
     async def _read_cycle(self, version: int):
         self._reset_full_witnesses()
@@ -513,8 +521,13 @@ class Observation:
                 row_invalidation = await self._apply_rows(cand, rows)
                 if isinstance(cand.cursor, TranscriptCursor):
                     cand.evidence.advance_boundary(cand.cursor.last_step)
-                resolved = await self._resolve_pending(cand)
+                resolved, resolved_invalidation = await self._resolve_pending(cand)
                 rows_new = rows_new or resolved
+                if resolved_invalidation is not None:
+                    max_invalidation, unbounded = row_invalidation
+                    if max_invalidation is None or resolved_invalidation > max_invalidation:
+                        max_invalidation = resolved_invalidation
+                    row_invalidation = (max_invalidation, unbounded)
                 if (isinstance(cand.cursor, TranscriptCursor)
                         and getattr(self.reader, "verify_cursor", None) is not None):
                     try:

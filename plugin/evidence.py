@@ -490,7 +490,8 @@ class EvidenceState:
                 activity_kind=True)
             self.events[idx] = event
             self._recompute()
-            return StepTransition(event=event), None
+            # 无法核实任务 ID 的后台启动同样属于新执行证据，保守使旧 Stop 失效。
+            return StepTransition(event=event, stop_invalidation_step=idx), idx
         event = RowEvent(
             idx, "background_start", task_id=task_id,
             model_values=tuple(self.model_by_step.get(idx, ())),
@@ -717,6 +718,7 @@ class EvidenceState:
                 idx, content, tool_calls, main_model=main_model,
                 resolved_model=resolved_model, from_full=from_full,
                 main_row=main_row)
+        stop_invalidation: int | None = None
         if status == "CANCELED":
             event = RowEvent(
                 idx, "canceled",
@@ -727,9 +729,11 @@ class EvidenceState:
                 idx, "other",
                 model_values=tuple(self.model_by_step.get(idx, ())),
                 activity_kind=activity_kind)
+            if kind == "PLANNER_RESPONSE" and tool_calls:
+                stop_invalidation = idx
         self.events[idx] = event
         self._recompute()
-        return StepTransition(event=event)
+        return StepTransition(event=event, stop_invalidation_step=stop_invalidation)
 
     def pending_reads(self) -> list[PendingRead]:
         reads: list[PendingRead] = []
