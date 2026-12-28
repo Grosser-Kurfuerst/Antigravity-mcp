@@ -670,6 +670,25 @@ class FullIndexPerformanceTests(unittest.TestCase):
             self.assertEqual(reader2.read_full(1, new_main2[1])["content"],
                              "z" * 8200)
 
+    def test_candidate_index_restore_forces_revalidation_before_commit(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            main_path, full_path, main_rows, _ = write_long_rounds(home, 4)
+            reader = transcript.TranscriptReader("c1", root=home)
+            reader.read_full(1, main_rows[1])
+            snapshot = reader.capture_full_index()
+            append_full_rows(home, "c1", [make_reply(8, "候选追加")])
+            self.assertEqual(reader.read_full(8, None)["content"], "候选追加")
+            advanced = reader.capture_full_index()
+            self.assertIsNot(advanced[0], snapshot[0])
+            # 观察版本未确认时回滚到旧索引：下次读取必须重新核对旧前缀。
+            reader.restore_full_index(snapshot)
+            self.assertIs(reader._full_index, snapshot[0])
+            with _measure_file_reads({"full": full_path}) as counts:
+                self.assertEqual(reader.read_full(8, None)["content"], "候选追加")
+            self.assertGreaterEqual(
+                counts["full_bytes_read"], full_path.stat().st_size)
+
     def test_multiple_stored_prefixes_verify_in_one_stream_and_detect_conflict(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
