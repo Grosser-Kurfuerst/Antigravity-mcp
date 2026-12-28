@@ -127,6 +127,26 @@ class ClearWitness:
 
 
 @dataclass(frozen=True)
+class _FullRowInfo:
+    offset: int
+    length: int
+    digest: str
+
+
+@dataclass
+class _FullIndex:
+    dev: int
+    ino: int
+    observed_size: int
+    observed_mtime_ns: int
+    observed_ctime_ns: int
+    indexed_size: int
+    digest: str
+    rows: dict[int, _FullRowInfo]
+    conflicts: set[int]
+
+
+@dataclass(frozen=True)
 class RefreshResult:
     rows: list[dict]
     complete: bool
@@ -177,14 +197,16 @@ def cursor_from_baseline(value: Baseline) -> TranscriptCursor:
     )
 
 
-def _baseline_evidence(reader: TranscriptReader, evidence: EvidenceState, row: dict) -> None:
+def _baseline_evidence(reader: TranscriptReader, evidence: EvidenceState, row: dict,
+                       *, resolved: dict | None = None) -> None:
     if needs_full_row(row):
         idx = row.get("step_index")
-        try:
-            full = reader.read_full(idx, row)
-        except TranscriptError as exc:
-            raise TranscriptError("activity_unknown", exc.message) from None
-        evidence.apply_row(row, resolved=full)
+        if resolved is None:
+            try:
+                resolved = reader.read_full(idx, row)
+            except TranscriptError as exc:
+                raise TranscriptError("activity_unknown", exc.message) from None
+        evidence.apply_row(row, resolved=resolved)
     else:
         evidence.apply_row(row)
     if (evidence.history_changed or evidence.background_unknown
@@ -206,6 +228,8 @@ class TranscriptReader:
         self.full_path = self.logs / "transcript_full.jsonl"
         self._last_full_witness: FileWitness | None = None
         self._full_witnesses: list[FileWitness] = []
+        self._full_index: _FullIndex | None = None
+        self._last_prefix_verify: tuple[tuple, bool] | None = None
 
     def probe_identity(self) -> tuple[int, int, int, int] | None:
         """返回主记录当前文件身份快照；不可访问或异常时返回 None。"""
@@ -409,6 +433,7 @@ class TranscriptReader:
     def reset_full_witnesses(self) -> None:
         self._full_witnesses = []
         self._last_full_witness = None
+        self._last_prefix_verify = None
 
     def full_witnesses(self) -> tuple[FileWitness, ...]:
         return tuple(self._full_witnesses)
@@ -464,55 +489,389 @@ class TranscriptReader:
             return False
         try:
             info = os.fstat(fd)
-            if ((info.st_dev, info.st_ino) != (witness.dev, witness.ino)
-                    or info.st_size < witness.size):
-                return False
-            remaining = witness.size
-            digest = hashlib.sha256()
-            offset = 0
-            while remaining > 0:
-                chunk = os.pread(fd, min(65536, remaining), offset)
-                if not chunk:
-                    return False
-                digest.update(chunk)
-                offset += len(chunk)
-                remaining -= len(chunk)
-            if digest.hexdigest() != witness.digest:
-                return False
-            appended_size = info.st_size - witness.size
-            if appended_size <= 0:
-                return True
-            if appended_size > MAX_BYTES:
-                return False
-            appended = bytearray()
-            offset = witness.size
-            while len(appended) < appended_size:
-                chunk = os.pread(fd, min(65536, appended_size - len(appended)),
-                                 offset)
-                if not chunk:
-                    return False
-                appended.extend(chunk)
-                offset += len(chunk)
-            if not appended or appended[-1:] != b"\n":
-                return False
+            key = (
+                witness.file_name, witness.dev, witness.ino, witness.size,
+                witness.mtime_ns, witness.digest,
+                tuple(sorted(expected.items())),
+                info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            )
+            if self._last_prefix_verify is not None and self._last_prefix_verify[0] == key:
+                return self._last_prefix_verify[1]
+            value = self._verify_full_prefix_fd(fd, info, witness, expected)
+            self._last_prefix_verify = (key, value)
+            return value
+        except (AttributeError, OSError):
+            return False
+        finally:
             try:
-                rows = self._parse_complete_rows(
-                    bytes(appended[:-1]).split(b"\n"), "result_incomplete")
-            except TranscriptError:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _verify_full_prefix_fd(self, fd: int, info: os.stat_result,
+                               witness: FileWitness,
+                               expected: dict[int, str]) -> bool:
+        if ((info.st_dev, info.st_ino) != (witness.dev, witness.ino)
+                or info.st_size < witness.size):
+            return False
+        remaining = witness.size
+        digest = hashlib.sha256()
+        offset = 0
+        while remaining > 0:
+            chunk = os.pread(fd, min(65536, remaining), offset)
+            if not chunk:
                 return False
-            for row in rows:
-                idx = row.get("step_index")
-                if type(idx) is not int or idx < 0:
-                    return False
-                expected_digest = expected.get(idx)
-                if expected_digest is None:
-                    continue
+            digest.update(chunk)
+            offset += len(chunk)
+            remaining -= len(chunk)
+        if digest.hexdigest() != witness.digest:
+            return False
+        appended_size = info.st_size - witness.size
+        if appended_size <= 0:
+            return True
+        if appended_size > MAX_BYTES:
+            return False
+        appended = bytearray()
+        offset = witness.size
+        while len(appended) < appended_size:
+            chunk = os.pread(fd, min(65536, appended_size - len(appended)),
+                             offset)
+            if not chunk:
+                return False
+            appended.extend(chunk)
+            offset += len(chunk)
+        if not appended or appended[-1:] != b"\n":
+            return False
+        try:
+            rows = self._parse_complete_rows(
+                bytes(appended[:-1]).split(b"\n"), "result_incomplete")
+        except TranscriptError:
+            return False
+        for row in rows:
+            idx = row.get("step_index")
+            if type(idx) is not int or idx < 0:
+                return False
+            expected_digest = expected.get(idx)
+            if expected_digest is None:
+                continue
+            try:
+                row_digest = _canonical_row_digest(row)
+            except (TypeError, ValueError, RecursionError):
+                return False
+            if row_digest != expected_digest:
+                return False
+        return True
+
+    def _hash_prefix_fd(self, fd: int, size: int, code: str) -> "hashlib._Hash":
+        digest = hashlib.sha256()
+        offset = 0
+        remaining = size
+        while remaining > 0:
+            chunk = os.pread(fd, min(65536, remaining), offset)
+            if not chunk:
+                raise TranscriptError(code, "完整正文在读取期间发生变化。")
+            digest.update(chunk)
+            offset += len(chunk)
+            remaining -= len(chunk)
+        return digest
+
+    def _scan_full_range(self, fd: int, start: int, end: int,
+                         hasher, rows: dict[int, _FullRowInfo],
+                         conflicts: set[int], code: str,
+                         *, wanted: set[int] | None = None,
+                         captured: dict[int, dict] | None = None) -> tuple[int, str]:
+        pos = start
+        pending = bytearray()
+        line_start = start
+        while pos < end:
+            want = min(65536, end - pos)
+            try:
+                chunk = os.pread(fd, want, pos)
+            except OSError:
+                raise TranscriptError(code, "完整正文不可用。") from None
+            if not chunk:
+                raise TranscriptError(code, "完整正文不可用。")
+            chunk_start = pos
+            pos += len(chunk)
+            consumed = 0
+            while True:
+                newline = chunk.find(b"\n", consumed)
+                if newline < 0:
+                    if not pending:
+                        line_start = chunk_start + consumed
+                    pending.extend(chunk[consumed:])
+                    if len(pending) > MAX_LINE_BYTES:
+                        raise TranscriptError(code, "会话记录行无效。")
+                    break
+                piece = chunk[consumed:newline]
+                if not pending:
+                    line_start = chunk_start + consumed
+                pending.extend(piece)
+                line_bytes = bytes(pending)
+                pending.clear()
+                if not line_bytes or len(line_bytes) > MAX_LINE_BYTES:
+                    raise TranscriptError(code, "会话记录行无效。")
                 try:
-                    row_digest = _canonical_row_digest(row)
+                    row = parse_json_object(line_bytes)
+                except IpcError:
+                    raise TranscriptError(code, "完整正文不可用。") from None
+                try:
+                    digest = _canonical_row_digest(row)
                 except (TypeError, ValueError, RecursionError):
+                    raise TranscriptError(code, "完整正文无法规范化。") from None
+                row_length = len(line_bytes) + 1
+                idx = row.get("step_index")
+                if type(idx) is int and idx >= 0:
+                    existing = rows.get(idx)
+                    if existing is None:
+                        rows[idx] = _FullRowInfo(line_start, row_length, digest)
+                    elif existing.digest != digest:
+                        conflicts.add(idx)
+                    if (wanted is not None and captured is not None
+                            and idx in wanted and idx not in captured):
+                        captured[idx] = row
+                hasher.update(line_bytes)
+                hasher.update(b"\n")
+                line_start = chunk_start + newline + 1
+                consumed = newline + 1
+        return line_start, hasher.hexdigest()
+
+    def _load_full_index(self, fd: int, info: os.stat_result,
+                         code: str = "result_incomplete", *,
+                         wanted: set[int] | None = None,
+                         captured: dict[int, dict] | None = None) -> _FullIndex:
+        if info.st_size > MAX_BYTES:
+            raise TranscriptError("resource_limit", "完整正文超过限制。")
+        current = self._full_index
+        if current is not None and (info.st_dev, info.st_ino) == (current.dev, current.ino):
+            if (info.st_size == current.observed_size
+                    and info.st_mtime_ns == current.observed_mtime_ns
+                    and info.st_ctime_ns == current.observed_ctime_ns):
+                return current
+            if info.st_size >= current.indexed_size:
+                hasher = self._hash_prefix_fd(fd, current.indexed_size, code)
+                if hasher.hexdigest() == current.digest:
+                    rows = dict(current.rows)
+                    conflicts = set(current.conflicts)
+                    indexed_size, new_digest = self._scan_full_range(
+                        fd, current.indexed_size, info.st_size,
+                        hasher, rows, conflicts, code,
+                        wanted=wanted, captured=captured)
+                    index = _FullIndex(
+                        info.st_dev, info.st_ino, info.st_size,
+                        info.st_mtime_ns, info.st_ctime_ns, indexed_size,
+                        new_digest, rows, conflicts)
+                    self._full_index = index
+                    return index
+        hasher = hashlib.sha256()
+        rows: dict[int, _FullRowInfo] = {}
+        conflicts: set[int] = set()
+        indexed_size, digest = self._scan_full_range(
+            fd, 0, info.st_size, hasher, rows, conflicts, code,
+            wanted=wanted, captured=captured)
+        index = _FullIndex(
+            info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, indexed_size, digest, rows, conflicts)
+        self._full_index = index
+        return index
+
+    def _read_indexed_row(self, fd: int, index: _FullIndex,
+                          info: os.stat_result, step_index: int,
+                          main_row: dict | None, *,
+                          captured: dict[int, dict] | None = None) -> dict:
+        if info.st_size != index.indexed_size:
+            raise TranscriptError("result_incomplete", "完整正文不可用。")
+        if step_index in index.conflicts:
+            raise TranscriptError("result_incomplete", "完整正文存在冲突。")
+        row_info = index.rows.get(step_index)
+        if row_info is None:
+            raise TranscriptError("result_incomplete", "完整正文缺失。")
+        cached = captured.get(step_index) if captured is not None else None
+        if cached is not None:
+            row = cached
+            row_digest = row_info.digest
+        else:
+            try:
+                raw = os.pread(fd, row_info.length, row_info.offset)
+            except (AttributeError, OSError):
+                raise TranscriptError("result_incomplete", "完整正文不可用。") from None
+            if len(raw) != row_info.length:
+                raise TranscriptError("result_incomplete", "完整正文在读取期间发生变化。")
+            try:
+                line = raw[:-1] if raw.endswith(b"\n") else raw
+                row = parse_json_object(line)
+            except IpcError:
+                raise TranscriptError("result_incomplete", "完整正文不可用。") from None
+            try:
+                row_digest = _canonical_row_digest(row)
+            except (TypeError, ValueError, RecursionError):
+                raise TranscriptError("result_incomplete", "完整正文无法规范化。") from None
+            if row_digest != row_info.digest:
+                raise TranscriptError("result_incomplete", "完整正文存在冲突。")
+        aligned = self._align_full_row(row, main_row)
+        witness = FileWitness(
+            file_name=self.full_path.name,
+            dev=info.st_dev,
+            ino=info.st_ino,
+            size=info.st_size,
+            mtime_ns=info.st_mtime_ns,
+            digest=index.digest,
+            step_digests=((step_index, row_digest),),
+        )
+        self._last_full_witness = witness
+        self._full_witnesses.append(witness)
+        return aligned
+
+    def read_full_many(self, requests: list[tuple[int, dict | None]]) -> list[dict]:
+        if not requests:
+            return []
+        self._last_full_witness = None
+        fd = files.open_relative(self.full_path, self.root, directory=False)
+        if fd is None:
+            raise TranscriptError("result_incomplete", "完整正文缺失。")
+        try:
+            try:
+                before = os.fstat(fd)
+            except OSError:
+                raise TranscriptError("result_incomplete", "完整正文不可用。") from None
+            wanted_set: set[int] | None = None
+            captured: dict[int, dict] | None = None
+            steps = {step for step, _ in requests
+                     if type(step) is int and step >= 0}
+            if 0 < len(steps) <= 4 and len(requests) == len(steps):
+                wanted_set = steps
+                captured = {}
+            index = self._load_full_index(
+                fd, before, "result_incomplete",
+                wanted=wanted_set, captured=captured)
+            results: list[dict] = []
+            for step_index, main_row in requests:
+                if type(step_index) is not int or step_index < 0:
+                    raise TranscriptError("result_incomplete", "步骤号无效。")
+                results.append(self._read_indexed_row(
+                    fd, index, before, step_index, main_row, captured=captured))
+            try:
+                after = os.fstat(fd)
+            except OSError:
+                raise TranscriptError("result_incomplete", "完整正文不可用。") from None
+            if ((before.st_dev, before.st_ino, before.st_size,
+                 before.st_mtime_ns, before.st_ctime_ns)
+                    != (after.st_dev, after.st_ino, after.st_size,
+                        after.st_mtime_ns, after.st_ctime_ns)):
+                raise TranscriptError("result_incomplete",
+                                      "完整正文在读取期间发生变化。")
+            return results
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def verify_full_prefixes(self, witnesses, trusted: dict[int, str] | None = None) -> bool:
+        """对一组旧全文边界做一次流式核对：前缀摘要与追加区域的冲突副本。"""
+        items = list(witnesses or ())
+        if not items:
+            return True
+        expected: dict[int, str] = {}
+        for witness in items:
+            if (not isinstance(witness, FileWitness)
+                    or witness.file_name != self.full_path.name
+                    or not witness.digest
+                    or type(witness.size) is not int or witness.size < 0):
+                return False
+            for item in getattr(witness, "step_digests", ()) or ():
+                if (isinstance(item, tuple) and len(item) == 2
+                        and type(item[0]) is int and isinstance(item[1], str)):
+                    expected[item[0]] = item[1]
+        if isinstance(trusted, dict):
+            for step, digest in trusted.items():
+                if type(step) is int and isinstance(digest, str):
+                    expected[step] = digest
+        fd = files.open_relative(self.full_path, self.root, directory=False)
+        if fd is None:
+            return False
+        try:
+            info = os.fstat(fd)
+            identities = {(w.dev, w.ino) for w in items}
+            if len(identities) != 1:
+                return False
+            dev, ino = next(iter(identities))
+            if (info.st_dev, info.st_ino) != (dev, ino):
+                return False
+            sizes = sorted({w.size for w in items})
+            if sizes[-1] > info.st_size:
+                return False
+            max_size = sizes[-1]
+            min_size = sizes[0]
+            boundary_map: dict[int, str] = {}
+            boundary_index = 0
+            pos = 0
+            hasher = hashlib.sha256()
+            pending = bytearray()
+            line_start = min_size
+            while pos < info.st_size:
+                target = (sizes[boundary_index]
+                          if boundary_index < len(sizes)
+                          and pos < sizes[boundary_index] else None)
+                want = min(65536, info.st_size - pos)
+                if target is not None:
+                    want = min(want, target - pos)
+                chunk = os.pread(fd, want, pos)
+                if not chunk:
                     return False
-                if row_digest != expected_digest:
+                chunk_end = pos + len(chunk)
+                if pos < max_size:
+                    hash_part = chunk[:min(len(chunk), max_size - pos)]
+                    hasher.update(hash_part)
+                while (boundary_index < len(sizes)
+                       and sizes[boundary_index] == chunk_end):
+                    boundary_map[sizes[boundary_index]] = hasher.hexdigest()
+                    boundary_index += 1
+                if chunk_end > min_size:
+                    parse_start = max(min_size, pos)
+                    parse_part = chunk[parse_start - pos:]
+                    consumed = 0
+                    while True:
+                        newline = parse_part.find(b"\n", consumed)
+                        if newline < 0:
+                            if not pending:
+                                line_start = parse_start + consumed
+                            pending.extend(parse_part[consumed:])
+                            if len(pending) > MAX_LINE_BYTES:
+                                return False
+                            break
+                        piece = parse_part[consumed:newline]
+                        if not pending:
+                            line_start = parse_start + consumed
+                        pending.extend(piece)
+                        line_bytes = bytes(pending)
+                        pending.clear()
+                        if not line_bytes or len(line_bytes) > MAX_LINE_BYTES:
+                            return False
+                        try:
+                            row = parse_json_object(line_bytes)
+                        except IpcError:
+                            return False
+                        idx = row.get("step_index")
+                        if type(idx) is not int or idx < 0:
+                            return False
+                        expected_digest = expected.get(idx)
+                        if expected_digest is not None:
+                            try:
+                                row_digest = _canonical_row_digest(row)
+                            except (TypeError, ValueError, RecursionError):
+                                return False
+                            if row_digest != expected_digest:
+                                return False
+                        consumed = newline + 1
+                pos = chunk_end
+            if boundary_index != len(sizes):
+                return False
+            for witness in items:
+                if boundary_map.get(witness.size) != witness.digest:
                     return False
+            if info.st_size > min_size and pending:
+                return False
             return True
         except (AttributeError, OSError):
             return False
@@ -599,47 +958,62 @@ class TranscriptReader:
     def read_full(self, step_index: int, main_row: dict | None = None) -> dict:
         if type(step_index) is not int or step_index < 0:
             raise TranscriptError("result_incomplete", "步骤号无效。")
-        self._last_full_witness = None
-        raw, info = self._read_bounded(self.full_path, "result_incomplete",
-                                      overflow_code="resource_limit")
+        return self.read_full_many([(step_index, main_row)])[0]
+
+    def _apply_baseline_rows(self, evidence: EvidenceState,
+                             rows: list[dict]) -> None:
+        if not any(needs_full_row(row) for row in rows):
+            for row in rows:
+                _baseline_evidence(self, evidence, row)
+            return
+        fd = files.open_relative(self.full_path, self.root, directory=False)
+        if fd is None:
+            raise TranscriptError("activity_unknown", "完整正文缺失。")
         try:
-            rows = self._lines(raw, "result_incomplete")
-        except TranscriptError as exc:
-            if exc.code == "resource_limit":
-                raise TranscriptError("resource_limit", "完整正文超过限制。") from None
-            raise TranscriptError("result_incomplete", "完整正文不可用。") from None
-        matches: list[dict] = []
-        for row in rows:
-            if isinstance(row, dict) and row.get("step_index") == step_index:
-                matches.append(row)
-        if not matches:
-            raise TranscriptError("result_incomplete", "完整正文缺失。")
-        if len(matches) > 1:
             try:
-                first_digest = _canonical_row_digest(matches[0])
-                same = all(_canonical_row_digest(item) == first_digest
-                           for item in matches[1:])
-            except (TypeError, ValueError, RecursionError):
-                same = False
-            if not same:
-                raise TranscriptError("result_incomplete", "完整正文存在冲突。")
-        try:
-            row_digest = _canonical_row_digest(matches[0])
-        except (TypeError, ValueError, RecursionError):
-            raise TranscriptError("result_incomplete", "完整正文无法规范化。") from None
-        aligned = self._align_full_row(matches[0], main_row)
-        witness = FileWitness(
-            file_name=self.full_path.name,
-            dev=info.st_dev,
-            ino=info.st_ino,
-            size=info.st_size,
-            mtime_ns=info.st_mtime_ns,
-            digest=hashlib.sha256(raw).hexdigest(),
-            step_digests=((step_index, row_digest),),
-        )
-        self._last_full_witness = witness
-        self._full_witnesses.append(witness)
-        return aligned
+                before = os.fstat(fd)
+            except OSError:
+                raise TranscriptError("activity_unknown", "完整正文不可用。") from None
+            try:
+                index = self._load_full_index(fd, before, "result_incomplete")
+            except TranscriptError as exc:
+                raise TranscriptError("activity_unknown", exc.message) from None
+            for row in rows:
+                if needs_full_row(row):
+                    try:
+                        aligned = self._read_indexed_row(
+                            fd, index, before, row.get("step_index"), row)
+                    except TranscriptError as exc:
+                        raise TranscriptError("activity_unknown", exc.message) from None
+                    _baseline_evidence(self, evidence, row, resolved=aligned)
+                else:
+                    _baseline_evidence(self, evidence, row)
+            try:
+                after = os.fstat(fd)
+            except OSError:
+                raise TranscriptError("activity_unknown", "完整正文不可用。") from None
+            if ((before.st_dev, before.st_ino, before.st_size,
+                 before.st_mtime_ns, before.st_ctime_ns)
+                    != (after.st_dev, after.st_ino, after.st_size,
+                        after.st_mtime_ns, after.st_ctime_ns)):
+                raise TranscriptError("activity_unknown", "完整记录在读取期间发生变化。")
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _verify_witness_set(self, witnesses: tuple[FileWitness, ...],
+                            message: str) -> None:
+        seen: set[tuple] = set()
+        for witness in witnesses:
+            core = (witness.file_name, witness.dev, witness.ino, witness.size,
+                    witness.mtime_ns, witness.digest)
+            if core in seen:
+                continue
+            seen.add(core)
+            if not self.verify_full_witness(witness):
+                raise TranscriptError("activity_unknown", message)
 
     @staticmethod
     def _baseline_from_rows(cid: str, cursor: TranscriptCursor, evidence,
@@ -682,8 +1056,7 @@ class TranscriptReader:
         if rows:
             evidence = EvidenceState(
                 self.cid, last_step=witness.cursor.last_step)
-            for row in rows:
-                _baseline_evidence(self, evidence, row)
+            self._apply_baseline_rows(evidence, rows)
             last_row = rows[-1]
             if not (last_row.get("type") == "PLANNER_RESPONSE"
                     and last_row.get("source") == "MODEL"
@@ -714,8 +1087,7 @@ class TranscriptReader:
                 self.cid, cursor, evidence, set(), full_witnesses)
         if not self.verify_cursor(cursor):
             raise TranscriptError("activity_unknown", "会话记录已发生变化。")
-        if any(not self.verify_full_witness(item) for item in baseline.full_witnesses):
-            raise TranscriptError("activity_unknown", "完整记录已发生变化。")
+        self._verify_witness_set(baseline.full_witnesses, "完整记录已发生变化。")
         return baseline
 
     def baseline(self, clear_witness: ClearWitness | None = None) -> Baseline:
@@ -750,11 +1122,9 @@ class TranscriptReader:
             last_seen = idx
             last_digest = digest
         evidence = EvidenceState(self.cid)
-        for row in rows:
-            _baseline_evidence(self, evidence, row)
+        self._apply_baseline_rows(evidence, rows)
         full_witnesses = self.full_witnesses()
-        if any(not self.verify_full_witness(witness) for witness in full_witnesses):
-            raise TranscriptError("activity_unknown", "完整记录在读取期间发生变化。")
+        self._verify_witness_set(full_witnesses, "完整记录在读取期间发生变化。")
         if evidence.last_step < 0:
             raise TranscriptError("activity_unknown", "会话记录为空。")
         last_row = rows[-1]
@@ -789,9 +1159,7 @@ class TranscriptReader:
                 or len(raw) != baseline.consumed
                 or hashlib.sha256(raw).hexdigest() != baseline.digest):
             raise TranscriptError("activity_unknown", "会话记录已发生变化。")
-        if any(not self.verify_full_witness(witness)
-               for witness in baseline.full_witnesses):
-            raise TranscriptError("activity_unknown", "完整记录已发生变化。")
+        self._verify_witness_set(baseline.full_witnesses, "完整记录已发生变化。")
 
 
 def baseline(cid: str, *, root: Path | None = None) -> Baseline:

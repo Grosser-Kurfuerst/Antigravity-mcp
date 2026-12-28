@@ -304,9 +304,18 @@ class Observation:
             accepts_trusted = len(params) >= 2
         except (TypeError, ValueError):
             accepts_trusted = True
-        for witness in stored:
-            if witness in exact:
-                continue
+        pending = [witness for witness in stored if witness not in exact]
+        if not pending:
+            return True
+        batch_verify = getattr(self.reader, "verify_full_prefixes", None)
+        if callable(batch_verify):
+            try:
+                value = await self._reader_call(
+                    "verify_full_prefixes", pending, trusted)
+            except Exception:
+                return False
+            return value is True
+        for witness in pending:
             try:
                 if accepts_trusted:
                     value = await self._reader_call(

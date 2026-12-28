@@ -1040,6 +1040,7 @@ def _measure_file_reads(paths: dict[str, Path]):
     fd_scan_counted: dict[int, bool] = {}
     original_open = files_mod.open_relative
     original_read = os.read
+    original_pread = os.pread
 
     def tracked_open(path, root, *, directory: bool = False):
         fd = original_open(path, root, directory=directory)
@@ -1058,8 +1059,7 @@ def _measure_file_reads(paths: dict[str, Path]):
                 counters[f"{name}_open_count"] += 1
         return fd
 
-    def tracked_read(fd: int, size: int) -> bytes:
-        data = original_read(fd, size)
+    def account_read(fd: int, data: bytes) -> None:
         name = fd_paths.get(fd)
         if name is not None:
             counters[f"{name}_bytes_read"] += len(data)
@@ -1071,15 +1071,26 @@ def _measure_file_reads(paths: dict[str, Path]):
                         and fd_bytes[fd] >= sizes.get(name, 0)):
                     counters[f"{name}_scan_passes"] += 1
                     fd_scan_counted[fd] = True
+
+    def tracked_read(fd: int, size: int) -> bytes:
+        data = original_read(fd, size)
+        account_read(fd, data)
+        return data
+
+    def tracked_pread(fd: int, size: int, offset: int) -> bytes:
+        data = original_pread(fd, size, offset)
+        account_read(fd, data)
         return data
 
     files_mod.open_relative = tracked_open
     os.read = tracked_read
+    os.pread = tracked_pread
     try:
         yield counters
     finally:
         files_mod.open_relative = original_open
         os.read = original_read
+        os.pread = original_pread
 
 
 def cold_start_read_metrics(rounds: int, *, cid: str = "c1") -> dict:

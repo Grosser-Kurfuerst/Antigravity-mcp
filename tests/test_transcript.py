@@ -1,11 +1,25 @@
+import gc
 import json
 import os
 import tempfile
+import time
+import tracemalloc
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
-from helpers import simple_history, truncated_content, write_transcript
+from helpers import (
+    _measure_file_reads,
+    append_full_rows,
+    make_reply,
+    make_truncated_row,
+    simple_history,
+    truncated_content,
+    write_long_rounds,
+    write_transcript,
+    write_transcript_parts,
+)
 
 import files
 import transcript
@@ -495,6 +509,184 @@ class TranscriptTests(unittest.TestCase):
                 with self.assertRaises(transcript.TranscriptError) as ctx:
                     transcript.baseline("c1", root=home)
                 self.assertEqual(ctx.exception.code, "activity_unknown")
+
+
+
+class FullIndexPerformanceTests(unittest.TestCase):
+    def test_cold_start_single_scan_bytes_parses_timing_and_peak_memory(self):
+        original_parse = transcript.parse_json_object
+        for rounds in (32, 64, 128):
+            with self.subTest(rounds=rounds), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                main_path, full_path, main_rows, full_rows = write_long_rounds(
+                    home, rounds)
+                reader = transcript.TranscriptReader("c1", root=home)
+                calls = [0]
+
+                def counting_parse(raw):
+                    calls[0] += 1
+                    return original_parse(raw)
+
+                tracemalloc.start()
+                try:
+                    started = time.perf_counter()
+                    with mock.patch.object(
+                            transcript, "parse_json_object",
+                            side_effect=counting_parse):
+                        with _measure_file_reads({
+                                "main": main_path, "full": full_path}) as counts:
+                            baseline = reader.baseline()
+                    elapsed = time.perf_counter() - started
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(baseline.last_step, 2 * rounds - 1)
+                self.assertEqual(baseline.reply_step, 2 * rounds - 1)
+                main_size = main_path.stat().st_size
+                full_size = full_path.stat().st_size
+                self.assertLessEqual(counts["full_scan_passes"], 1)
+                self.assertLessEqual(
+                    counts["full_bytes_read"], 2 * full_size)
+                self.assertLessEqual(counts["main_scan_passes"], 1)
+                # 主记录 2R 行 + 全文首次扫描 2R 行 + 仅按需补读 R 行。
+                self.assertLessEqual(calls[0], 5 * rounds)
+                self.assertGreater(peak, 0)
+                self.assertLess(
+                    peak, 8 * (main_size + full_size) + 8 * 1024 * 1024)
+                print("R3_PERF " + json.dumps({
+                    "rounds": rounds,
+                    "elapsed_ms": round(elapsed * 1000, 3),
+                    "peak_bytes": peak,
+                    "full_scan_passes": counts["full_scan_passes"],
+                    "full_bytes_read": counts["full_bytes_read"],
+                    "full_file_bytes": full_size,
+                    "full_open_count": counts["full_open_count"],
+                    "parse_calls": calls[0],
+                    "main_bytes_read": counts["main_bytes_read"],
+                    "main_file_bytes": main_size,
+                }, ensure_ascii=False, sort_keys=True), file=__import__("sys").stderr)
+
+    def test_repeated_read_does_not_rescan_and_append_parses_only_new_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            main_path, full_path, main_rows, _ = write_long_rounds(home, 4)
+            reader = transcript.TranscriptReader("c1", root=home)
+            first = reader.read_full(1, main_rows[1])
+            self.assertEqual(first["content"], "x" * 8200)
+
+            original_parse = transcript.parse_json_object
+            with mock.patch.object(
+                    transcript, "parse_json_object",
+                    side_effect=original_parse) as parse_mock:
+                with _measure_file_reads({"full": full_path}) as counts:
+                    again = reader.read_full(1, main_rows[1])
+            self.assertEqual(again["content"], "x" * 8200)
+            self.assertEqual(counts["full_scan_passes"], 0)
+            self.assertLess(counts["full_bytes_read"], full_path.stat().st_size)
+            self.assertLessEqual(parse_mock.call_count, 1)
+
+            new_row = make_reply(8, "新增全文内容")
+            append_full_rows(home, "c1", [new_row])
+            with mock.patch.object(
+                    transcript, "parse_json_object",
+                    side_effect=original_parse) as parse_mock:
+                with _measure_file_reads({"full": full_path}) as counts:
+                    appended = reader.read_full(8, None)
+            self.assertEqual(appended["content"], "新增全文内容")
+            # 旧前缀仅校验摘要，只解析新增完整行；定位后不再重复解析。
+            self.assertEqual(parse_mock.call_count, 1)
+            self.assertLessEqual(
+                counts["full_bytes_read"], full_path.stat().st_size)
+            self.assertLessEqual(counts["full_scan_passes"], 1)
+
+    def test_half_line_conflict_rewrite_and_session_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            main1, full1, main_rows1, full_rows1 = write_long_rounds(
+                root, 4, cid="c1")
+            main2, full2, main_rows2, full_rows2 = write_long_rounds(
+                root, 4, cid="c2", reply_chars=8200)
+            reader1 = transcript.TranscriptReader("c1", root=root)
+            reader2 = transcript.TranscriptReader("c2", root=root)
+            self.assertEqual(reader1.read_full(1, main_rows1[1])["content"],
+                             "x" * 8200)
+            changed_c2 = make_reply(1, "z" * 8200)
+            new_main2 = [dict(row) for row in main_rows2]
+            new_main2[1] = make_truncated_row(changed_c2, 2048)
+            write_transcript_parts(root, "c2", new_main2,
+                                   [full_rows2[0], changed_c2]
+                                   + full_rows2[2:])
+            self.assertEqual(reader2.read_full(1, new_main2[1])["content"],
+                             "z" * 8200)
+            # c1 索引未被 c2 写入或同号步骤影响。
+            self.assertEqual(reader1.read_full(1, main_rows1[1])["content"],
+                             "x" * 8200)
+
+            # 追加半行：保留待补，不将其当作完整行，也不误用旧索引。
+            split_row = make_reply(8, "半行完成")
+            encoded = json.dumps(split_row, ensure_ascii=False,
+                                 separators=(",", ":")).encode("utf-8") + b"\n"
+            cut = len(encoded) // 2
+            with open(full1, "ab") as stream:
+                stream.write(encoded[:cut])
+            with self.assertRaises(transcript.TranscriptError) as ctx:
+                reader1.read_full(1, main_rows1[1])
+            self.assertEqual(ctx.exception.code, "result_incomplete")
+            # 半行未完成时整个完整记录仍按缺失/不完整处理。
+            with self.assertRaises(transcript.TranscriptError):
+                reader1.read_full(8, None)
+            with open(full1, "ab") as stream:
+                stream.write(encoded[cut:])
+            self.assertEqual(reader1.read_full(8, None)["content"], "半行完成")
+            self.assertEqual(reader1.read_full(1, main_rows1[1])["content"],
+                             "x" * 8200)
+
+            # 同号冲突副本使对应步骤不可用，但其他步骤仍可读取。
+            append_full_rows(root, "c1", [
+                make_reply(8, "冲突的另一步内容")])
+            with self.assertRaises(transcript.TranscriptError) as ctx:
+                reader1.read_full(8, None)
+            self.assertEqual(ctx.exception.code, "result_incomplete")
+            self.assertEqual(reader1.read_full(1, main_rows1[1])["content"],
+                             "x" * 8200)
+
+            # 重写全文（同长度不同内容）后重建索引，不返回旧索引内容。
+            rewritten = [dict(row) for row in full_rows1]
+            rewritten[1] = make_reply(1, "y" * 8200 + "改")
+            write_transcript_parts(root, "c1", main_rows1, rewritten)
+            with self.assertRaises(transcript.TranscriptError) as ctx:
+                reader1.read_full(1, main_rows1[1])
+            self.assertEqual(ctx.exception.code, "result_incomplete")
+            # 改成与主记录匹配的新长文并重读，索引已重建。
+            rewritten[1] = make_reply(1, "x" * 8200)
+            rewritten[1]["content"] = "前缀__" + "x" * 8200 + "__后缀"
+            new_main = [dict(row) for row in main_rows1]
+            new_main[1] = make_truncated_row(rewritten[1], 12)
+            write_transcript_parts(root, "c1", new_main, rewritten)
+            self.assertEqual(
+                reader1.read_full(1, new_main[1])["content"],
+                rewritten[1]["content"])
+            # 另一个会话读取器始终使用自己的索引。
+            self.assertEqual(reader2.read_full(1, new_main2[1])["content"],
+                             "z" * 8200)
+
+    def test_write_precheck_bytes_reported_separately_and_reader_index_released(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            main_path, full_path, _, _ = write_long_rounds(home, 2)
+            reader = transcript.TranscriptReader("c1", root=home)
+            baseline = reader.baseline()
+            with _measure_file_reads({
+                    "main": main_path, "full": full_path}) as counts:
+                reader.verify_unchanged(baseline)
+            self.assertEqual(counts["main_bytes_read"],
+                             main_path.stat().st_size)
+            # 全文仅做末端见证检查，不重读全文。
+            self.assertLessEqual(counts["full_bytes_read"], 1)
+            reference = weakref.ref(reader)
+            del reader
+            gc.collect()
+            self.assertIsNone(reference())
 
 
 if __name__ == "__main__":
