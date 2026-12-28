@@ -206,6 +206,32 @@ class TranscriptTests(unittest.TestCase):
                 reader.read_full(1, main[1])
             self.assertEqual(ctx.exception.code, "result_incomplete")
 
+    def test_byte_truncation_recovers_full_reply_and_baseline(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            full = simple_history(reply="前…缀\n春🌸\n结尾")
+            main = dict(full[1], content="前…缀\n<truncated 9 bytes>\n结尾",
+                        truncated_fields=["content"])
+            write_transcript(home, "c1", [full[0], main], full_rows=full)
+            reader = transcript.TranscriptReader("c1", root=home)
+            self.assertEqual(reader.read_full(1, main), full[1])
+            self.assertEqual(reader.read_full_many([(1, main)]), [full[1]])
+            self.assertEqual(reader.baseline().reply_step, 1)
+
+    def test_byte_truncation_rejects_inconsistent_or_ambiguous_markers(self):
+        marker = "\n<truncated 7 bytes>\n"
+        main = "前" + marker + "后"
+        full = "前春🌸后"
+        self.assertFalse(transcript.align_content(main, full, truncated=False))
+        for bad in (main.replace("7", "2"), main.replace("7", "0"),
+                    main.replace("7", "07"), main.replace(" bytes", " chars"),
+                    "错" + marker + "后", "前" + marker + "错"):
+            with self.subTest(content=bad):
+                self.assertFalse(transcript.align_content(bad, full, truncated=True))
+        self.assertFalse(transcript.align_content(main[1:], full[1:], truncated=True))
+        self.assertFalse(transcript.align_content(main[:-1], full[:-1], truncated=True))
+        self.assertFalse(transcript.align_content(main + marker, full + marker, truncated=True))
+
     def test_truncated_full_tool_calls_mismatch_blocks_baseline(self):
         for main_tools in (None, []):
             with self.subTest(main_tools=main_tools):

@@ -43,10 +43,17 @@ def align_content(main_content: str, full_content: str, *, truncated: bool,
         return True
     if not truncated:
         return False
-    try:
-        fragments = fragment_parser(main_content)
-    except Exception:
-        return False
+    marker = None
+    if "\n<truncated " in main_content:
+        marker = re.search(r"\n<truncated ([1-9][0-9]*) bytes>\n", main_content)
+        if not marker or main_content.count("\n<truncated ") != 1:
+            return False
+        fragments = main_content[:marker.start()], main_content[marker.end():]
+    else:
+        try:
+            fragments = fragment_parser(main_content)
+        except Exception:
+            return False
     if not isinstance(fragments, tuple) or len(fragments) != 2:
         return False
     prefix, suffix = fragments
@@ -56,6 +63,9 @@ def align_content(main_content: str, full_content: str, *, truncated: bool,
         return False
     if not full_content.startswith(prefix) or not full_content.endswith(suffix):
         return False
+    if marker:
+        omitted = full_content[len(prefix):-len(suffix)]
+        return str(len(omitted.encode("utf-8"))) == marker[1]
     return len(full_content) > len(prefix) + len(suffix)
 
 
