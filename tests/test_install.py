@@ -606,6 +606,140 @@ class InstallTests(unittest.TestCase):
                         ".agy-bridge-stage-", ".antigravity-bridge.bak.",
                         ".agy-bridge.bak.")))
 
+    def _downgrade_to_baseline_layout(self, home: Path) -> Path:
+        """在临时 HOME 中构造旧版 18 文件布局快照，不依赖 Git 历史。"""
+        plugin = plugin_dir(home)
+        for name in ("decision.py", "evidence.py"):
+            (plugin / name).unlink()
+        observation = plugin / "observation.py"
+        observation.write_text("# baseline observation snapshot\n", encoding="utf-8")
+        manifest_path = plugin / ".agy-bridge-files"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        files = manifest["files"]
+        files.pop("decision.py")
+        files.pop("evidence.py")
+        files["observation.py"] = hashlib.sha256(
+            observation.read_bytes()).hexdigest()
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8")
+        return plugin
+
+    def test_baseline_layout_upgrade_replaces_tree_and_installed_commands_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            plugin = self._downgrade_to_baseline_layout(home)
+            self.assertTrue((plugin / "observation.py").is_file())
+            self.assertFalse((plugin / "decision.py").exists())
+            self.assertFalse((plugin / "evidence.py").exists())
+
+            upgraded = run_install(home, "install")
+            self.assertEqual(upgraded.returncode, 0, upgraded.stderr.decode())
+            self.assertFalse((plugin / "observation.py").exists())
+            self.assertTrue((plugin / "decision.py").is_file())
+            self.assertTrue((plugin / "evidence.py").is_file())
+            manifest = json.loads(
+                (plugin / ".agy-bridge-files").read_text(encoding="utf-8"))
+            self.assertIn("decision.py", manifest["files"])
+            self.assertIn("evidence.py", manifest["files"])
+            self.assertNotIn("observation.py", manifest["files"])
+            self.assertEqual(len(manifest["files"]), 19)
+            self.assertEqual(
+                json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))["disabled"],
+                True)
+
+            help_result = subprocess.run(
+                [str(wrapper_path(home)), "--help"], cwd=str(home),
+                env=make_env(home), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(help_result.returncode, 0, help_result.stderr)
+            self.assertIn(b"usage: agy-bridge", help_result.stdout)
+            hooks = json.loads((plugin / "hooks.json").read_text(encoding="utf-8"))
+            command = shlex.split(hooks["antigravity-bridge"]["Stop"][0]["command"])
+            hook_result = subprocess.run(
+                command, cwd=str(plugin), env=make_env(home),
+                input=json.dumps({
+                    "hookEventName": "Stop", "conversationId": "c1",
+                    "rootConversationId": "", "fullyIdle": True,
+                    "terminationReason": "NO_TOOL_CALL"}).encode(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+            self.assertEqual(hook_result.returncode, 0, hook_result.stderr)
+            # 升级后模块可正常导入并运行入口帮助。
+            imported = subprocess.run(
+                ["python3", "-I", "-B", str(plugin), "cli", "--help"],
+                cwd=str(home), env=make_env(home), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(imported.returncode, 0, imported.stderr)
+
+    def test_baseline_layout_direct_uninstall_cleans_old_files_and_preserves_user_changes(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            write_project_config(home, "p1.json", {"id": "p1", "name": "项目"})
+            plugin = self._downgrade_to_baseline_layout(home)
+            removed = run_install(home, "uninstall")
+            self.assertEqual(removed.returncode, 0, removed.stderr.decode())
+            self.assertFalse(plugin.exists())
+            self.assertFalse(wrapper_path(home).exists())
+            self.assertTrue(
+                (home / ".gemini" / "config" / "projects" / "p1.json").is_file())
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            plugin = self._downgrade_to_baseline_layout(home)
+            (plugin / "observation.py").write_text(
+                "# baseline observation snapshot\n# user modification\n",
+                encoding="utf-8")
+            removed = run_install(home, "uninstall")
+            self.assertEqual(removed.returncode, 0, removed.stderr.decode())
+            self.assertTrue((plugin / "observation.py").is_file())
+            self.assertIn("# user modification",
+                          (plugin / "observation.py").read_text(encoding="utf-8"))
+            self.assertFalse((plugin / "observer.py").exists())
+            self.assertFalse((plugin / ".agy-bridge-files").exists())
+            self.assertFalse(wrapper_path(home).exists())
+
+    def test_baseline_layout_rejects_mixed_manifest_extra_and_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            plugin = self._downgrade_to_baseline_layout(home)
+            manifest_path = plugin / ".agy-bridge-files"
+            original_manifest = manifest_path.read_bytes()
+            manifest = json.loads(original_manifest)
+            mixed = dict(manifest["files"])
+            mixed["decision.py"] = hashlib.sha256(b"mixed").hexdigest()
+            mixed["evidence.py"] = hashlib.sha256(b"mixed").hexdigest()
+            manifest["files"] = mixed
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            before = regular_files_snapshot(plugin)
+            for action in ("install", "uninstall"):
+                result = run_install(home, action)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(plugin.is_dir())
+                self.assertEqual(regular_files_snapshot(plugin), before)
+            manifest_path.write_bytes(original_manifest)
+
+            # 旧布局下额外文件同样阻止覆盖升级，但保留原树与用户文件。
+            extra = plugin / "notes.txt"
+            extra.write_text("user", encoding="utf-8")
+            result = run_install(home, "install")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(extra.read_text(encoding="utf-8"), "user")
+            self.assertTrue((plugin / "observation.py").is_file())
+            extra.unlink()
+
+            # 旧布局下符号链接子树照样拒绝。
+            target = Path(td) / "outside"
+            target.mkdir()
+            os.symlink(target, plugin / "linked")
+            result = run_install(home, "install")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((plugin / "linked").is_symlink())
+            self.assertEqual(list(target.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
