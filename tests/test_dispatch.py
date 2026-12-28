@@ -850,6 +850,37 @@ class ReceiptAndWriteTimingTests(BaseDispatchTest):
                 "status", {"task_id": "a" * 32 + "." + req(1)}, req(2)))
             self.assertEqual(error.code, "task_unavailable")
 
+    async def test_send_rechecks_reservation_after_both_target_checks(self):
+        for phase in ("first", "second"):
+            with self.subTest(phase=phase), isolated_env(self._temp_home):
+                entered = asyncio.Event()
+                release = asyncio.Event()
+                target_calls = []
+                target_index = 1 if phase == "first" else 2
+
+                async def gated_target(project_id, environment_id):
+                    target_calls.append((project_id, environment_id))
+                    if len(target_calls) == target_index:
+                        entered.set()
+                        await release.wait()
+
+                home, app, _, send_calls, reader = await self.make_send_app()
+                app.targets.conversation_exists_allowed = gated_target
+                pending = asyncio.create_task(app.dispatch(
+                    "send", {"conversation_id": "c1", "prompt": "x"}, req(1)))
+                await asyncio.wait_for(entered.wait(), 2)
+                for reservation in list(app.manager.reservations.values()):
+                    app.manager.release_reservation(reservation)
+                release.set()
+                error = await self.get_error(pending)
+                self.assertEqual(error.code, "busy")
+                self.assertEqual(send_calls, [])
+                self.assertEqual(reader.calls, 0 if phase == "first" else 1)
+                self.assertEqual(reader.verified, 0)
+                self.assertEqual(app.manager.slots, {})
+                self.assertEqual(app.manager.reservations, {})
+                self.assertEqual(len(target_calls), target_index)
+
     async def test_send_write_preconditions_and_write_timing(self):
         with isolated_env(self._temp_home):
             # 运行中、未知状态、后台未清、基线异常都不写。

@@ -250,6 +250,7 @@ class Dispatcher:
                 expected_env_present, expected_environment_id)
             await self.targets.conversation_exists_allowed(
                 conversation.project_id, conversation.environment_id)
+            self._ensure_reservation(reservation)
             self._create_windows_block(self.manager, conversation_id,
                                        conversation.project_id)
             if conversation.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
@@ -270,6 +271,7 @@ class Dispatcher:
             use_witness = witness is not None and self._supports_clear_baseline(reader)
             try:
                 async with self._read_semaphore:
+                    self._ensure_reservation(reservation)
                     if use_witness:
                         baseline = await asyncio.to_thread(
                             reader.baseline, clear_witness=witness)
@@ -298,6 +300,7 @@ class Dispatcher:
                 expected_env_present, expected_environment_id)
             await self.targets.conversation_exists_allowed(
                 latest.project_id, latest.environment_id)
+            self._ensure_reservation(reservation)
             if use_witness and not self._clear_witness_matches(witness, latest):
                 self._drop_clear_witness(conversation_id)
                 raise self._error("target_mismatch", extra={
@@ -308,6 +311,7 @@ class Dispatcher:
                 raise self._error("activity_unknown")
             try:
                 async with self._read_semaphore:
+                    self._ensure_reservation(reservation)
                     await asyncio.to_thread(reader.verify_unchanged, baseline)
             except TranscriptError as exc:
                 if use_witness:
@@ -317,8 +321,7 @@ class Dispatcher:
                 if use_witness:
                     self._drop_clear_witness(conversation_id)
                 raise self._error("activity_unknown") from None
-            self._ensure_reservation(reservation)
-            # 以下为无 await 的最终提交段：再次复核全局 stale 后才登记任务/占位。
+            # 以下为无 await 的最终提交段：再次复核预占和全局 stale 后才登记任务/占位。
             self._ensure_reservation(reservation)
             self._ensure_write_upstream()
             if conversation_id in self.manager.slots:
