@@ -55,12 +55,14 @@ WHITELIST_PLUGIN = [
     "dispatch.py",
     "evidence.py",
     "files.py",
+    "fulltext.py",
     "hook.py",
     "ipc.py",
     "limits.py",
     "observer.py",
     "privacy.py",
     "protocol.py",
+    "records.py",
     "sidecar.py",
     "targets.py",
     "tasks.py",
@@ -70,7 +72,7 @@ WHITELIST_PLUGIN = [
     "sidecars/bridge/sidecar.json",
 ]
 # 仅接受代码中显式列出的完整历史布局，不接受任意子集、并集或清单自报路径。
-# 各布局独立写字面量，后续新增模块不得连带改写既有布局集合。
+# 旧布局只引用冻结的历史集合，新增模块不得连带改写既有布局。
 WHITELIST_BASELINE = frozenset({
     "__main__.py",
     "agentapi.py",
@@ -135,10 +137,12 @@ WHITELIST_R3 = frozenset({
     "tasks.py",
     "transcript.py",
 })
+WHITELIST_M1 = WHITELIST_R3 | {"fulltext.py", "records.py"}
 KNOWN_LAYOUTS = {
     "baseline": WHITELIST_BASELINE,
     "r2": WHITELIST_R2,
     "r3": WHITELIST_R3,
+    "m1": WHITELIST_M1,
 }
 MANIFESTS = ("plugin.json", "hooks.json", "sidecars/bridge/sidecar.json")
 

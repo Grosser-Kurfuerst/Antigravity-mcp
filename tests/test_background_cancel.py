@@ -12,7 +12,7 @@ from helpers import (ReplayHarness, append_rows, isolated_env, make_background_f
                      make_user_input, transcript_logs, write_transcript)
 import files
 import limits
-from evidence import canceled_task_id
+from records import canceled_task_id
 from transcript import TranscriptError, TranscriptReader
 
 

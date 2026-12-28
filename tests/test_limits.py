@@ -19,7 +19,7 @@ import tasks
 import transcript
 from hook import Stop
 from observer import StopInbox
-from transcript import Baseline, RefreshResult, TranscriptCursor
+from transcript import Baseline, RefreshResult, TranscriptCursor, TranscriptReader
 
 
 def req(number: int) -> str:
@@ -110,9 +110,9 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
             active = [0]
             maximum = [0]
 
-            class SlowReader:
+            class SlowReader(TranscriptReader):
                 def __init__(self, cid):
-                    self.cid = cid
+                    super().__init__(cid, root=home)
                 def baseline(self, clear_witness=None):
                     return Baseline.empty(self.cid)
                 def verify_unchanged(self, value):
@@ -128,18 +128,6 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
                             active[0] -= 1
                     current = cursor if isinstance(cursor, TranscriptCursor) else TranscriptCursor(self.cid)
                     return RefreshResult([], True, current, False)
-                def capture_full_index(self):
-                    return (None, [], set())
-                def restore_full_index(self, snapshot):
-                    return None
-                def reset_full_witnesses(self):
-                    return None
-                def full_witnesses(self):
-                    return ()
-                def verify_full_witness(self, witness):
-                    return True
-                def verify_full_prefixes(self, witnesses, trusted=None):
-                    return True
                 def verify_cursor(self, cursor):
                     return isinstance(cursor, TranscriptCursor) and cursor.file_name is None
 

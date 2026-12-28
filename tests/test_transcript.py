@@ -23,8 +23,11 @@ from helpers import (
 )
 
 import files
+import fulltext
+import ipc
+import limits
 import transcript
-from evidence import extract_user_request
+from records import extract_user_request
 
 
 SAMPLE = [
@@ -222,15 +225,15 @@ class TranscriptTests(unittest.TestCase):
         marker = "\n<truncated 7 bytes>\n"
         main = "前" + marker + "后"
         full = "前春🌸后"
-        self.assertFalse(transcript.align_content(main, full, truncated=False))
+        self.assertFalse(fulltext.align_content(main, full, truncated=False))
         for bad in (main.replace("7", "2"), main.replace("7", "0"),
                     main.replace("7", "07"), main.replace(" bytes", " chars"),
                     "错" + marker + "后", "前" + marker + "错"):
             with self.subTest(content=bad):
-                self.assertFalse(transcript.align_content(bad, full, truncated=True))
-        self.assertFalse(transcript.align_content(main[1:], full[1:], truncated=True))
-        self.assertFalse(transcript.align_content(main[:-1], full[:-1], truncated=True))
-        self.assertFalse(transcript.align_content(main + marker, full + marker, truncated=True))
+                self.assertFalse(fulltext.align_content(bad, full, truncated=True))
+        self.assertFalse(fulltext.align_content(main[1:], full[1:], truncated=True))
+        self.assertFalse(fulltext.align_content(main[:-1], full[:-1], truncated=True))
+        self.assertFalse(fulltext.align_content(main + marker, full + marker, truncated=True))
 
     def test_truncated_full_tool_calls_mismatch_blocks_baseline(self):
         for main_tools in (None, []):
@@ -545,7 +548,7 @@ class TranscriptTests(unittest.TestCase):
 
 class FullIndexPerformanceTests(unittest.TestCase):
     def test_cold_start_single_scan_bytes_parses_timing_and_peak_memory(self):
-        original_parse = transcript.parse_json_object
+        original_parse = ipc.parse_json_object
         for rounds in (32, 64, 128):
             with self.subTest(rounds=rounds), tempfile.TemporaryDirectory() as td:
                 home = Path(td)
@@ -562,7 +565,7 @@ class FullIndexPerformanceTests(unittest.TestCase):
                 try:
                     started = time.perf_counter()
                     with mock.patch.object(
-                            transcript, "parse_json_object",
+                            ipc, "parse_json_object",
                             side_effect=counting_parse):
                         with _measure_file_reads({
                                 "main": main_path, "full": full_path}) as counts:
@@ -605,9 +608,9 @@ class FullIndexPerformanceTests(unittest.TestCase):
             first = reader.read_full(1, main_rows[1])
             self.assertEqual(first["content"], "x" * 8200)
 
-            original_parse = transcript.parse_json_object
+            original_parse = ipc.parse_json_object
             with mock.patch.object(
-                    transcript, "parse_json_object",
+                    ipc, "parse_json_object",
                     side_effect=original_parse) as parse_mock:
                 with _measure_file_reads({"full": full_path}) as counts:
                     again = reader.read_full(1, main_rows[1])
@@ -619,7 +622,7 @@ class FullIndexPerformanceTests(unittest.TestCase):
             new_row = make_reply(8, "新增全文内容")
             append_full_rows(home, "c1", [new_row])
             with mock.patch.object(
-                    transcript, "parse_json_object",
+                    ipc, "parse_json_object",
                     side_effect=original_parse) as parse_mock:
                 with _measure_file_reads({"full": full_path}) as counts:
                     appended = reader.read_full(8, None)
@@ -707,14 +710,14 @@ class FullIndexPerformanceTests(unittest.TestCase):
             main_path, full_path, main_rows, _ = write_long_rounds(home, 4)
             reader = transcript.TranscriptReader("c1", root=home)
             reader.read_full(1, main_rows[1])
-            snapshot = reader.capture_full_index()
+            snapshot = reader.fulltext.capture_full_index()
             append_full_rows(home, "c1", [make_reply(8, "候选追加")])
             self.assertEqual(reader.read_full(8, None)["content"], "候选追加")
-            advanced = reader.capture_full_index()
+            advanced = reader.fulltext.capture_full_index()
             self.assertIsNot(advanced[0], snapshot[0])
             # 观察版本未确认时回滚到旧索引：下次读取必须重新核对旧前缀。
-            reader.restore_full_index(snapshot)
-            self.assertIs(reader._full_index, snapshot[0])
+            reader.fulltext.restore_full_index(snapshot)
+            self.assertIs(reader.fulltext._full_index, snapshot[0])
             with _measure_file_reads({"full": full_path}) as counts:
                 self.assertEqual(reader.read_full(8, None)["content"], "候选追加")
             self.assertGreaterEqual(
@@ -726,11 +729,11 @@ class FullIndexPerformanceTests(unittest.TestCase):
             main_path, full_path, main_rows, _ = write_long_rounds(home, 4)
             reader = transcript.TranscriptReader("c1", root=home)
             reader.read_full(1, main_rows[1])
-            witness_one = reader.full_witness()
+            witness_one = reader.fulltext.full_witness()
             self.assertIsNotNone(witness_one)
             append_full_rows(home, "c1", [make_reply(8, "第一次追加")])
             reader.read_full(8, None)
-            witness_two = reader.full_witness()
+            witness_two = reader.fulltext.full_witness()
             self.assertIsNotNone(witness_two)
             self.assertGreater(witness_two.size, witness_one.size)
             current_size = full_path.stat().st_size
@@ -752,16 +755,16 @@ class FullIndexPerformanceTests(unittest.TestCase):
             _, full_path, main_rows, _ = write_long_rounds(home, 32)
             reader = transcript.TranscriptReader("c1", root=home)
             reader.read_full(1, main_rows[1])
-            witnesses = reader.full_witnesses()
+            witnesses = reader.fulltext.full_witnesses()
             append_full_rows(home, "c1", [make_reply(64, "normal")])
-            original_parse = transcript.parse_json_object
+            original_parse = ipc.parse_json_object
             calls = [0]
 
             def counting_parse(raw):
                 calls[0] += 1
                 return original_parse(raw)
 
-            with mock.patch.object(transcript, "parse_json_object",
+            with mock.patch.object(ipc, "parse_json_object",
                                    side_effect=counting_parse):
                 with _measure_file_reads({"full": full_path}) as counts:
                     self.assertTrue(reader.verify_full_prefixes(witnesses))
@@ -770,21 +773,21 @@ class FullIndexPerformanceTests(unittest.TestCase):
             self.assertGreater(counts["full_bytes_read"], 0)
             self.assertEqual(calls[0], 1)
             for _ in range(2):
-                reader.reset_full_witnesses()
+                reader.fulltext.reset_full_witnesses()
                 calls[0] = 0
-                with mock.patch.object(transcript, "parse_json_object",
+                with mock.patch.object(ipc, "parse_json_object",
                                        side_effect=counting_parse):
                     with _measure_file_reads({"full": full_path}) as counts:
                         self.assertTrue(reader.verify_full_prefixes(witnesses))
                 self.assertEqual(counts["full_bytes_read"], 0)
                 self.assertEqual(counts["full_read_calls"], 0)
                 self.assertEqual(calls[0], 0)
-            reader.reset_full_witnesses()
+            reader.fulltext.reset_full_witnesses()
             calls[0] = 0
-            with mock.patch.object(transcript, "parse_json_object",
+            with mock.patch.object(ipc, "parse_json_object",
                                    side_effect=counting_parse):
                 with _measure_file_reads({"full": full_path}) as counts:
-                    self.assertTrue(reader.verify_full_prefix(witnesses[0]))
+                    self.assertTrue(reader.fulltext.verify_full_prefix(witnesses[0]))
             self.assertEqual(counts["full_bytes_read"], 0)
             self.assertEqual(calls[0], 0)
 
@@ -794,8 +797,8 @@ class FullIndexPerformanceTests(unittest.TestCase):
             _, full_path, main_rows, _ = write_long_rounds(home, 4)
             reader = transcript.TranscriptReader("c1", root=home)
             reader.read_full(1, main_rows[1])
-            witnesses = reader.full_witnesses()
-            original_parse = transcript.parse_json_object
+            witnesses = reader.fulltext.full_witnesses()
+            original_parse = ipc.parse_json_object
             parse_calls = [0]
 
             def counting_parse(raw):
@@ -803,7 +806,7 @@ class FullIndexPerformanceTests(unittest.TestCase):
                 return original_parse(raw)
 
             append_full_rows(home, "c1", [make_reply(8, "第一次追加")])
-            with mock.patch.object(transcript, "parse_json_object",
+            with mock.patch.object(ipc, "parse_json_object",
                                    side_effect=counting_parse):
                 with _measure_file_reads({"full": full_path}) as counts:
                     self.assertTrue(reader.verify_full_prefixes(witnesses))
@@ -812,9 +815,9 @@ class FullIndexPerformanceTests(unittest.TestCase):
                                  full_path.stat().st_size)
 
             append_full_rows(home, "c1", [make_reply(9, "第二次追加")])
-            reader.reset_full_witnesses()
+            reader.fulltext.reset_full_witnesses()
             parse_calls[0] = 0
-            with mock.patch.object(transcript, "parse_json_object",
+            with mock.patch.object(ipc, "parse_json_object",
                                    side_effect=counting_parse):
                 with _measure_file_reads({"full": full_path}) as counts:
                     self.assertTrue(reader.verify_full_prefixes(witnesses))
@@ -823,9 +826,9 @@ class FullIndexPerformanceTests(unittest.TestCase):
                                  full_path.stat().st_size)
 
             append_full_rows(home, "c1", [make_reply(1, "旧步骤冲突")])
-            reader.reset_full_witnesses()
+            reader.fulltext.reset_full_witnesses()
             parse_calls[0] = 0
-            with mock.patch.object(transcript, "parse_json_object",
+            with mock.patch.object(ipc, "parse_json_object",
                                    side_effect=counting_parse):
                 with _measure_file_reads({"full": full_path}) as counts:
                     self.assertFalse(reader.verify_full_prefixes(witnesses))
@@ -833,7 +836,7 @@ class FullIndexPerformanceTests(unittest.TestCase):
             self.assertLessEqual(counts["full_bytes_read"],
                                  full_path.stat().st_size)
             with _measure_file_reads({"full": full_path}) as counts:
-                self.assertFalse(reader.verify_full_prefix(witnesses[0]))
+                self.assertFalse(reader.fulltext.verify_full_prefix(witnesses[0]))
             self.assertEqual(counts["full_bytes_read"], 0)
 
     def test_prefix_verification_rejects_oversized_file_and_line(self):
@@ -842,11 +845,11 @@ class FullIndexPerformanceTests(unittest.TestCase):
             _, full_path, main_rows, _ = write_long_rounds(home, 4)
             reader = transcript.TranscriptReader("c1", root=home)
             reader.read_full(1, main_rows[1])
-            witnesses = reader.full_witnesses()
+            witnesses = reader.fulltext.full_witnesses()
             append_full_rows(home, "c1", [make_reply(8, "正常追加")])
-            with mock.patch.object(transcript, "MAX_BYTES", witnesses[0].size):
+            with mock.patch.object(limits, "MAX_TRANSCRIPT_BYTES", witnesses[0].size):
                 self.assertFalse(reader.verify_full_prefixes(witnesses))
-                self.assertFalse(reader.verify_full_prefix(witnesses[0]))
+                self.assertFalse(reader.fulltext.verify_full_prefix(witnesses[0]))
 
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -854,20 +857,20 @@ class FullIndexPerformanceTests(unittest.TestCase):
             full_path = home / ".gemini" / "antigravity" / "brain" / "c1" / ".system_generated" / "logs" / "transcript_full.jsonl"
             reader = transcript.TranscriptReader("c1", root=home)
             reader.read_full(1, None)
-            witness = reader.full_witness()
+            witness = reader.fulltext.full_witness()
             self.assertIsNotNone(witness)
             append_full_rows(home, "c1", [make_reply(2, "x" * 1000)])
             max_old_line = max(
                 len(line) for line in full_path.read_bytes().splitlines()
                 if b'"content":"' + b"x" * 1000 not in line)
-            with mock.patch.object(transcript, "MAX_LINE_BYTES", max_old_line + 10):
+            with mock.patch.object(limits, "MAX_TRANSCRIPT_LINE_BYTES", max_old_line + 10):
                 self.assertFalse(reader.verify_full_prefixes([witness]))
-                self.assertFalse(reader.verify_full_prefix(witness))
+                self.assertFalse(reader.fulltext.verify_full_prefix(witness))
             self.assertTrue(reader.verify_full_prefixes([witness]))
             # 即使索引命中，限制收紧后也必须拒绝已超单行上限的文件。
-            with mock.patch.object(transcript, "MAX_LINE_BYTES", 500):
+            with mock.patch.object(limits, "MAX_TRANSCRIPT_LINE_BYTES", 500):
                 self.assertFalse(reader.verify_full_prefixes([witness]))
-                self.assertFalse(reader.verify_full_prefix(witness))
+                self.assertFalse(reader.fulltext.verify_full_prefix(witness))
 
     def test_prefix_cache_distinguishes_trusted_sets_and_same_size_rewrite(self):
         with tempfile.TemporaryDirectory() as td:
@@ -875,18 +878,18 @@ class FullIndexPerformanceTests(unittest.TestCase):
             _, full_path, main_rows, _ = write_long_rounds(home, 2)
             reader = transcript.TranscriptReader("c1", root=home)
             reader.read_full(1, main_rows[1])
-            witness = reader.full_witness()
+            witness = reader.fulltext.full_witness()
             self.assertIsNotNone(witness)
             bare = transcript.FileWitness(
                 witness.file_name, witness.dev, witness.ino, witness.size,
                 witness.mtime_ns, witness.digest)
             append_full_rows(home, "c1", [make_reply(1, "追加冲突")])
-            self.assertTrue(reader.verify_full_prefix(bare))
+            self.assertTrue(reader.fulltext.verify_full_prefix(bare))
             conflict_digest = witness.step_digests[0][1]
-            self.assertFalse(reader.verify_full_prefix(
+            self.assertFalse(reader.fulltext.verify_full_prefix(
                 bare, {1: conflict_digest}))
             with _measure_file_reads({"full": full_path}) as counts:
-                self.assertFalse(reader.verify_full_prefix(
+                self.assertFalse(reader.fulltext.verify_full_prefix(
                     bare, {1: conflict_digest}))
             self.assertEqual(counts["full_bytes_read"], 0)
 
@@ -898,18 +901,18 @@ class FullIndexPerformanceTests(unittest.TestCase):
             self.assertNotEqual(mutated, original)
             full_path.write_bytes(mutated)
             os.utime(full_path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-            self.assertFalse(reader.verify_full_prefix(bare))
+            self.assertFalse(reader.fulltext.verify_full_prefix(bare))
 
             # 恢复原内容后验证缓存有界，不因不同可信摘要集合无限增长。
             full_path.write_bytes(original)
             os.utime(full_path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-            reader.reset_full_witnesses()
+            reader.fulltext.reset_full_witnesses()
             for number in range(40):
-                self.assertTrue(reader.verify_full_prefix(
+                self.assertTrue(reader.fulltext.verify_full_prefix(
                     bare, {999: f"trusted-{number}"}))
-            self.assertLessEqual(len(reader._prefix_cache),
-                                 transcript.PREFIX_VERIFY_CACHE_LIMIT)
-            self.assertGreater(len(reader._prefix_cache), 0)
+            self.assertLessEqual(len(reader.fulltext._prefix_cache),
+                                 fulltext.PREFIX_VERIFY_CACHE_LIMIT)
+            self.assertGreater(len(reader.fulltext._prefix_cache), 0)
 
     def test_candidate_snapshot_rolls_back_prefix_cache_and_proofs(self):
         with tempfile.TemporaryDirectory() as td:
@@ -917,10 +920,10 @@ class FullIndexPerformanceTests(unittest.TestCase):
             _, full_path, main_rows, _ = write_long_rounds(home, 4)
             reader = transcript.TranscriptReader("c1", root=home)
             reader.read_full(1, main_rows[1])
-            witnesses = reader.full_witnesses()
+            witnesses = reader.fulltext.full_witnesses()
             append_full_rows(home, "c1", [make_reply(8, "版本待确认")])
-            snapshot = reader.capture_full_index()
-            original_parse = transcript.parse_json_object
+            snapshot = reader.fulltext.capture_full_index()
+            original_parse = ipc.parse_json_object
 
             def measured_verify():
                 calls = [0]
@@ -929,7 +932,7 @@ class FullIndexPerformanceTests(unittest.TestCase):
                     calls[0] += 1
                     return original_parse(raw)
 
-                with mock.patch.object(transcript, "parse_json_object",
+                with mock.patch.object(ipc, "parse_json_object",
                                        side_effect=counting_parse):
                     with _measure_file_reads({"full": full_path}) as counts:
                         result = reader.verify_full_prefixes(witnesses)
@@ -939,9 +942,9 @@ class FullIndexPerformanceTests(unittest.TestCase):
             self.assertTrue(result)
             self.assertEqual(parses, 1)
             self.assertLessEqual(bytes_read, full_path.stat().st_size)
-            self.assertGreater(len(reader._prefix_cache), 0)
+            self.assertGreater(len(reader.fulltext._prefix_cache), 0)
 
-            reader.restore_full_index(snapshot)
+            reader.fulltext.restore_full_index(snapshot)
             result, parses, bytes_read = measured_verify()
             self.assertTrue(result)
             self.assertEqual(parses, 1)
@@ -956,10 +959,10 @@ class FullIndexPerformanceTests(unittest.TestCase):
                 hashlib.sha256(full_path.read_bytes()).hexdigest(),
                 witnesses[0].step_digests)
             self.assertTrue(reader.verify_full_prefixes([new_witness]))
-            new_core = reader._witness_core(new_witness)
-            self.assertIn(new_core, reader._prefix_proofs)
-            reader.restore_full_index(snapshot)
-            self.assertNotIn(new_core, reader._prefix_proofs)
+            new_core = reader.fulltext._witness_core(new_witness)
+            self.assertIn(new_core, reader.fulltext._prefix_proofs)
+            reader.fulltext.restore_full_index(snapshot)
+            self.assertNotIn(new_core, reader.fulltext._prefix_proofs)
 
     def test_write_precheck_bytes_reported_separately_and_reader_index_released(self):
         with tempfile.TemporaryDirectory() as td:

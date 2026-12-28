@@ -15,6 +15,8 @@ from helpers import (MockUpstream, ROOT, ensure_runtime_dir, make_env,
                      write_project_config)
 
 SCRIPT = ROOT / "scripts" / "install.sh"
+M1_FILES = ("fulltext.py", "records.py")
+NEW_FILES = M1_FILES
 
 
 def run_install(home: Path, action: str, cwd: Path | None = None):
@@ -611,18 +613,40 @@ class InstallTests(unittest.TestCase):
             json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
             encoding="utf-8")
 
+    def _remove_modules(self, home: Path, names: tuple[str, ...]) -> Path:
+        plugin = plugin_dir(home)
+        manifest = json.loads((plugin / ".agy-bridge-files").read_bytes())
+        for name in names:
+            (plugin / name).unlink()
+            manifest["files"].pop(name)
+        self._write_manifest(plugin, manifest)
+        return plugin
+
+    def test_modular_layouts_upgrade_and_uninstall(self):
+        for omitted in (NEW_FILES,):
+            for action in ("install", "uninstall"):
+                with self.subTest(omitted=omitted, action=action), tempfile.TemporaryDirectory() as td:
+                    home = Path(td)
+                    self.assertEqual(run_install(home, "install").returncode, 0)
+                    plugin = self._remove_modules(home, omitted)
+                    result = run_install(home, action)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
+                    if action == "install":
+                        for name in NEW_FILES:
+                            self.assertEqual((plugin / name).read_bytes(), (ROOT / "plugin" / name).read_bytes())
+                    else:
+                        self.assertFalse(plugin.exists())
+                        self.assertFalse(wrapper_path(home).exists())
+
     def _downgrade_to_baseline_layout(self, home: Path) -> Path:
         """在临时 HOME 中构造旧版 18 文件布局快照，不依赖 Git 历史。"""
-        plugin = plugin_dir(home)
-        for name in ("decision.py", "evidence.py", "dispatch.py", "protocol.py"):
-            (plugin / name).unlink()
+        plugin = self._remove_modules(
+            home, NEW_FILES + ("decision.py", "evidence.py", "dispatch.py", "protocol.py"))
         observation = plugin / "observation.py"
         observation.write_text("# baseline observation snapshot\n", encoding="utf-8")
         manifest_path = plugin / ".agy-bridge-files"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         files = manifest["files"]
-        for name in ("decision.py", "evidence.py", "dispatch.py", "protocol.py"):
-            files.pop(name)
         files["observation.py"] = hashlib.sha256(
             observation.read_bytes()).hexdigest()
         self._write_manifest(plugin, manifest)
@@ -630,15 +654,7 @@ class InstallTests(unittest.TestCase):
 
     def _downgrade_to_r2_layout(self, home: Path) -> Path:
         """在临时 HOME 中构造 R2 的 19 文件布局快照，不依赖 Git 历史。"""
-        plugin = plugin_dir(home)
-        for name in ("dispatch.py", "protocol.py"):
-            (plugin / name).unlink()
-        manifest_path = plugin / ".agy-bridge-files"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for name in ("dispatch.py", "protocol.py"):
-            manifest["files"].pop(name)
-        self._write_manifest(plugin, manifest)
-        return plugin
+        return self._remove_modules(home, NEW_FILES + ("dispatch.py", "protocol.py"))
 
     def test_baseline_layout_upgrade_replaces_tree_and_installed_commands_run(self):
         with tempfile.TemporaryDirectory() as td:
@@ -661,7 +677,7 @@ class InstallTests(unittest.TestCase):
             self.assertIn("dispatch.py", manifest["files"])
             self.assertIn("protocol.py", manifest["files"])
             self.assertNotIn("observation.py", manifest["files"])
-            self.assertEqual(len(manifest["files"]), 21)
+            self.assertEqual(len(manifest["files"]), 21 + len(NEW_FILES))
             self.assertEqual(
                 json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))["disabled"],
                 True)
@@ -771,7 +787,7 @@ class InstallTests(unittest.TestCase):
             self.assertTrue((plugin / "protocol.py").is_file())
             manifest = json.loads(
                 (plugin / ".agy-bridge-files").read_text(encoding="utf-8"))
-            self.assertEqual(len(manifest["files"]), 21)
+            self.assertEqual(len(manifest["files"]), 21 + len(NEW_FILES))
             self.assertEqual(
                 json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))["disabled"],
                 True)
@@ -802,7 +818,7 @@ class InstallTests(unittest.TestCase):
             home = Path(td)
             self.assertEqual(run_install(home, "install").returncode, 0)
             plugin = plugin_dir(home)
-            for missing in ("dispatch.py", "protocol.py"):
+            for missing in ("dispatch.py", "protocol.py") + NEW_FILES:
                 with self.subTest(missing=missing):
                     self.assertEqual(run_install(home, "install").returncode, 0)
                     (plugin / missing).unlink()

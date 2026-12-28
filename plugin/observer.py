@@ -21,7 +21,8 @@ from decision import (
     Evidence,
     decide,
 )
-from evidence import EvidenceState, needs_full_row
+from evidence import EvidenceState
+from records import needs_full_row
 from hook import Stop
 from tasks import (
     KEEP,
@@ -488,8 +489,8 @@ class Observation:
                 or cand.transcript_missing != self.state.transcript_missing)
 
     async def _read_cycle(self, version: int):
-        index_snapshot = self.reader.capture_full_index()
-        self.reader.reset_full_witnesses()
+        index_snapshot = self.reader.fulltext.capture_full_index()
+        self.reader.fulltext.reset_full_witnesses()
         cand = self.state.copy()
         base_step = self.state.last_step
         self._incorporate_staged_stops(cand, explicit=True)
@@ -531,7 +532,7 @@ class Observation:
                 except Exception:
                     verified = False
                 if not verified:
-                    self.reader.restore_full_index(index_snapshot)
+                    self.reader.fulltext.restore_full_index(index_snapshot)
                     return None
         else:
             cand.partial_line = False
@@ -596,7 +597,7 @@ class Observation:
             cand.cancel_boundary = cand.last_step
         if cand.cancel_boundary is not None:
             cand.stops = [s for s in cand.stops if cand.keep_after_cancel(s)]
-        current_witnesses = tuple(self.reader.full_witnesses())
+        current_witnesses = tuple(self.reader.fulltext.full_witnesses())
         if current_witnesses:
             merged = list(cand.full_witnesses)
             for witness in current_witnesses:
@@ -606,12 +607,12 @@ class Observation:
         if not await self._verify_full_witnesses(
                 current_witnesses, tuple(cand.full_witnesses)):
             self._discard_full_candidate(cand)
-            self.reader.restore_full_index(index_snapshot)
+            self.reader.fulltext.restore_full_index(index_snapshot)
         if checked and cand.canceled_background:
             confirmed = await self._reader_call(
                 self.reader.background_cancellations, cand.evidence.pending)
             if confirmed != cand.canceled_background:
-                self.reader.restore_full_index(index_snapshot)
+                self.reader.fulltext.restore_full_index(index_snapshot)
                 return None
         if result is not None and not cand.transcript_missing:
             try:
@@ -620,7 +621,7 @@ class Observation:
             except Exception:
                 verified = False
             if not verified:
-                self.reader.restore_full_index(index_snapshot)
+                self.reader.fulltext.restore_full_index(index_snapshot)
                 return None
         return {
             "candidate": cand,
@@ -793,7 +794,7 @@ class Observation:
                 if isinstance(result, dict):
                     snapshot = result.get("index_snapshot")
                     if snapshot is not None:
-                        self.reader.restore_full_index(snapshot)
+                        self.reader.fulltext.restore_full_index(snapshot)
                 boundary = self.state.last_step
                 if isinstance(result, dict):
                     candidate = result.get("candidate")

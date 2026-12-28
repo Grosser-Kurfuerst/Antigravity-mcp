@@ -85,6 +85,6 @@ python3 -B -m unittest discover -s tests -p 'test_regressions.py' -v
 bash -n scripts/install.sh
 ```
 
-其中 `tests/test_recovery.py` 覆盖失联恢复、等待断线/终止和重启拒绝旧 ID；`tests/test_limits.py` 覆盖并发连接、文件读取并发、字节预算、极限转义与凭据阻断；`tests/test_transcript.py` 覆盖全文增量索引、重复刷新、追加/半行/冲突/重写和 32/64/128 轮性能计量；`tests/test_regressions.py` 覆盖 F1～F10 回归；`tests/test_install.py` 覆盖隔离 HOME 下的安装、入口固定与 HOME/UID 校验、18/19/21 文件布局升级与直接卸载、冲突/链接/清单夹带拒绝、升级中途失败回滚、运行目录锁和重复卸载。离线版本、规模、性能与安装证据见[验证记录](docs/validation.md#7-r0r3-缺陷修复与重构离线验收记录)。
+其中 `tests/test_recovery.py` 覆盖失联恢复、等待断线/终止和重启拒绝旧 ID；`tests/test_limits.py` 覆盖并发连接、文件读取并发、字节预算、极限转义与凭据阻断；`tests/test_transcript.py` 覆盖全文增量索引、重复刷新、追加/半行/冲突/重写和 32/64/128 轮性能计量；`tests/test_regressions.py` 覆盖 F1～F10 回归；`tests/test_install.py` 覆盖隔离 HOME 下的安装、入口固定与 HOME/UID 校验、历史完整布局升级与直接卸载、冲突/链接/清单夹带拒绝、升级中途失败回滚、运行目录锁和重复卸载。离线版本、规模、性能与安装证据见[验证记录](docs/validation.md#7-r0r3-缺陷修复与重构离线验收记录)。
 
 详见[需求文档](docs/requirements.md)、[系统设计](docs/design.md)、[首版实现计划](docs/implementation/README.md)、[联调记录与验证计划](docs/validation.md)和[文档索引](docs/README.md)。

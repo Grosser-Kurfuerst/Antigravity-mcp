@@ -9,7 +9,8 @@ from helpers import (make_background_finish, make_background_start,
                      make_tool_planner, make_truncated_row, make_user_input,
                      sample_background_rows, transcript_logs,
                      write_transcript)
-from evidence import EvidenceState, needs_full_row
+from evidence import EvidenceState
+from records import needs_full_row
 from transcript import TranscriptReader
 
 
