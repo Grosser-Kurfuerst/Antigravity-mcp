@@ -394,11 +394,9 @@ def decide(evidence: Evidence, policy: DecisionPolicy | None = None) -> Decision
                          activity="busy", recheck=RECHECK_POLL)
 
     # 9. S−：无更新证据时保持运行，有更新证据时按无有效 S+ 重判。
-    stops = evidence.stops
     if latest is not None and not latest.fully_idle:
         if not newer_evidence_after_stop(evidence, latest):
             return _running(evidence)
-        stops = ()
         latest = None
 
     # 10. 有效 S+。

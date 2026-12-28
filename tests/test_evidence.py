@@ -305,9 +305,15 @@ class EvidenceReplayTests(unittest.TestCase):
         self.assertTrue(ev.reply_source_row is not None)
         self.assertFalse(ev.result_incomplete)
         carried = EvidenceState(cid, initial_pending=frozenset({"c1/task-init"}))
-        carried.apply_row(make_truncated_row(make_background_start(cid, 0), k=4))
-        carried.invalidate_full_events()
+        original = make_background_start(cid, 0)
+        carried.apply_row(make_truncated_row(original, k=4), resolved=original)
+        self.assertEqual(carried.pending, {"c1/task-init", "c1/task-0"})
+        transition = carried.invalidate_full_events()
+        self.assertTrue(transition.changed)
         self.assertEqual(carried.pending, {"c1/task-init"})
+        self.assertEqual(set(carried.background_unresolved), {0})
+        carried.apply_resolved_pending("background", 0, original)
+        self.assertEqual(carried.pending, {"c1/task-init", "c1/task-0"})
 
 
 class EvidenceIncrementalPerformanceTests(unittest.TestCase):

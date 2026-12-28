@@ -947,20 +947,14 @@ class TaskManager:
                 if result_text is None or reply_step is None:
                     state = "uncertain"
                     reason = "result_incomplete"
-                    result_text = None
-                    reply_step = None
                 else:
                     size = len(result_text.encode("utf-8"))
                     if privacy.contains_secret(result_text):
                         state = "uncertain"
                         reason = "sensitive_result"
-                        result_text = None
-                        reply_step = None
                     elif not self.result_budget_ok(record.task_id, size):
                         state = "uncertain"
                         reason = "resource_limit"
-                        result_text = None
-                        reply_step = None
                     else:
                         self.result_bytes_used += size
                         record.result_text = result_text

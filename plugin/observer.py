@@ -272,15 +272,12 @@ class Observation:
         cand.full_witnesses = ()
         cand.evidence.invalidate_full_events()
 
-    def _drain_activities(self, *, explicit_boundary: int | None = None) -> list[Activity]:
-        drained: list[Activity] = []
+    def _drain_activities(self, *, explicit_boundary: int | None = None) -> None:
         for item in self.manager.take_activities(self.slot):
-            drained.append(item)
             if item.reason == EVENT_GAP:
                 self.event_gap = True
             else:
                 self._staged_stops.append((item, explicit_boundary))
-        return drained
 
     @staticmethod
     def _invalidate_stops(cand: ObservationState, *,
@@ -635,7 +632,7 @@ class Observation:
 
     def _stamp(self, cand: ObservationState, run_state: str | None,
                fresh_idle: bool, budget_failed: bool, *,
-               target_conflict: bool, history_invalid: bool) -> tuple:
+               observed_mismatch: bool, history_invalid: bool) -> tuple:
         record = self.record
         facts = cand.evidence
         return (
@@ -653,7 +650,7 @@ class Observation:
             facts.ambiguous_input,
             facts.last_ambiguous_step,
             facts.first_input_mismatch,
-            target_conflict,
+            observed_mismatch,
             history_invalid,
             cand.transcript_missing,
             cand.partial_line,
@@ -705,8 +702,7 @@ class Observation:
             if self.manager.slots.get(self.record.conversation_id) is not self.slot:
                 return
             self.slot.wake.clear()
-            drained_items = self._drain_activities()
-            drained = bool(drained_items)
+            self._drain_activities()
             version = self.slot.version
             result = await self._read_cycle(version)
             if self.manager.closing:
@@ -749,13 +745,13 @@ class Observation:
             receipt_pending = (self.record.delivery is None
                                and self.record.state not in TERMINAL_TASK_STATES)
             history_invalid = bool(cand.history_changed or facts.history_changed)
-            target_conflict = bool(cand.target_mismatch or self._target_conflict)
-            base_target_mismatch = bool(
-                target_conflict or self.record.reason == "target_mismatch")
-            target_failed = bool(
+            observed_mismatch = bool(cand.target_mismatch or self._target_conflict)
+            target_mismatch = bool(
+                observed_mismatch or self.record.reason == "target_mismatch")
+            confirmed_target_failure = bool(
                 target_error and not receipt_pending and not stale
                 and self.record.state not in TERMINAL_TASK_STATES)
-            conflict_target = bool(base_target_mismatch or target_failed)
+            target_blocked = bool(target_mismatch or confirmed_target_failure)
             budget_failed = bool(
                 facts.reply_step is not None and facts.reply_text is not None
                 and not self.manager.result_budget_ok(
@@ -763,15 +759,13 @@ class Observation:
                     len(facts.reply_text.encode("utf-8"))))
             stamp = self._stamp(
                 cand, run_state, fresh_idle, budget_failed,
-                target_conflict=target_conflict,
+                observed_mismatch=observed_mismatch,
                 history_invalid=history_invalid)
             if stamp != self.last_stamp:
                 self.last_stamp = stamp
                 self.retries_done = 0
                 self.retry_at = None
                 self.poll_count = 0
-                if drained:
-                    self.poll_count = 0
             if self.retry_at is not None and self.clock() >= self.retry_at:
                 self.retries_done += 1
                 self.retry_at = None
@@ -784,12 +778,12 @@ class Observation:
             base_evidence = self._evidence(
                 cand, run_state=run_state, fresh_idle=fresh_idle,
                 budget_failed=budget_failed, target_error=target_error,
-                stale=stale, target_mismatch=base_target_mismatch,
+                stale=stale, target_mismatch=target_mismatch,
                 history_changed=history_invalid)
             decision = decide(base_evidence, policy)
 
             models_allowed = not (
-                receipt_pending or conflict_target or history_invalid)
+                receipt_pending or target_blocked or history_invalid)
             if stale:
                 observed_models = list(self.record.observed_models)
             else:
@@ -817,7 +811,7 @@ class Observation:
                     reply_step = decision.candidate_reply_step
             release = bool(decision.release_slot)
             published_input_step = (None if (
-                conflict_target or facts.ambiguous_input or history_invalid)
+                target_blocked or facts.ambiguous_input or history_invalid)
                 else facts.input_step)
             needs_commit = (
                 release
@@ -826,7 +820,7 @@ class Observation:
                 or decision.delivery != self.record.delivery
                 or (published_input_step is not None
                     and self.record.input_step != published_input_step)
-                or (conflict_target
+                or (target_blocked
                     and self.record.state not in TERMINAL_TASK_STATES
                     and self.record.input_step is not None)
                 or actual_model != self.record.actual_model
@@ -863,7 +857,7 @@ class Observation:
                         or decision.state in ("completed", "canceled", "failed",
                                               "uncertain"))
                     else KEEP)
-                if conflict_target:
+                if target_blocked:
                     commit_input_step = None
                 elif published_input_step is not None:
                     commit_input_step = published_input_step
