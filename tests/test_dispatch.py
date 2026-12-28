@@ -1063,19 +1063,44 @@ class AgentApiAdapterTests(unittest.IsolatedAsyncioTestCase):
             ({"response": '{"response":{}}'}, "missing_send_message"),
             ({"response": '{"response":{"sendMessage":{"conversationId":"c2"}}}'},
              "target_mismatch"),
+            ({"response": '{"response":{"sendMessage":{"conversation_id":"c2"}}}'},
+             "target_mismatch"),
+            ({"response": '{"conversationId":"c2","response":{"sendMessage":{}}}'},
+             "target_mismatch"),
+            ({"response": '{"response":{"conversation":{"id":"c2"},"sendMessage":{}}}'},
+             "target_mismatch"),
+            ({"response": '{"response":{"sendMessage":{"conversation":{"id":"c2"}}}}'},
+             "target_mismatch"),
+            # 非零退出或错误字段中仍带完整冲突 JSON 时保留目标冲突。
+            ({"exit_code": 1,
+              "response": '{"error":{"code":"FAILED"},"response":{"sendMessage":{"conversationId":"c2"}}}'},
+             "target_mismatch"),
+            ({"response": '{"error":{"code":"FAILED"},"response":{"sendMessage":{"conversationId":"c2"}}}'},
+             "target_mismatch"),
+            # 任意错误文本中的 ID 不算冲突；无冲突时按原有规则分类。
+            ({"response": '{"error":{"message":"target c2 failed"},"response":{"sendMessage":{}}}'},
+             "top_level_error"),
+            ({"exit_code": 1, "response": '{"error":{"code":"x"},"response":{"sendMessage":{}}}'},
+             "exit_status"),
+            ({"response": '{"response":{"sendMessage":{}}}'}, None),
             ({"response": 'not-json'}, "invalid_response"),
         ]
         with isolated_env(self.home):
             for spec, reason in cases:
-                with self.subTest(reason=reason):
+                with self.subTest(reason=reason, spec=spec):
                     write_agentapi_script(self.home, record, **spec)
                     receipt = await agentapi.send_message("c1", "x", timeout=2.0)
-                    self.assertEqual((receipt.kind, receipt.reason), ("unknown", reason))
+                    if reason is None:
+                        self.assertEqual((receipt.kind, receipt.reason), ("accepted", None))
+                    else:
+                        self.assertEqual((receipt.kind, receipt.reason), ("unknown", reason))
 
-            write_agentapi_script(self.home, record, response="x" * 200)
-            with mock.patch.object(agentapi, "OUTPUT_LIMIT", 20):
-                receipt = await agentapi.send_message("c1", "x", timeout=2.0)
-            self.assertEqual((receipt.kind, receipt.reason), ("unknown", "output_limit"))
+            conflict_prefix = '{"response":{"sendMessage":{"conversationId":"c2"}}}'
+            for payload in (conflict_prefix, "x" * 200):
+                write_agentapi_script(self.home, record, response=payload)
+                with mock.patch.object(agentapi, "OUTPUT_LIMIT", 20):
+                    receipt = await agentapi.send_message("c1", "x", timeout=2.0)
+                self.assertEqual((receipt.kind, receipt.reason), ("unknown", "output_limit"))
 
             write_agentapi_script(self.home, record, sleep=0.5)
             start = time.monotonic()

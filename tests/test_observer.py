@@ -1157,11 +1157,13 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
 
                     # 完整记录暂缺：result_incomplete，补 full 后恢复。
                     app3 = self.make_app(home, cid="c3")
+                    full_recovered = "补读完整开头__" + "补" * 60 + "__补读完整结尾"
                     main = [
                         input_row(0, "截断补读"),
                         {"step_index": 1, "source": "MODEL",
                          "type": "PLANNER_RESPONSE", "status": "DONE",
-                         "model": "gemini-4-neon-high", "content": "截断",
+                         "model": "gemini-4-neon-high",
+                         "content": full_recovered[:12] + "…" + full_recovered[-12:],
                          "truncated_fields": ["content"]},
                     ]
                     write_transcript(home, "c3", main, full_rows=[])
@@ -1174,7 +1176,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                         lambda d: d["reason"] == "result_incomplete", timeout=3)
                     self.assertEqual(incomplete["state"], "uncertain")
                     self.assertNotIn("result", incomplete)
-                    full_row = dict(main[1]) | {"content": "补读后的完整正文"}
+                    full_row = dict(main[1]) | {"content": full_recovered}
                     full_row.pop("truncated_fields", None)
                     logs = home / ".gemini" / "antigravity" / "brain" / "c3" / ".system_generated" / "logs"
                     (logs / "transcript_full.jsonl").write_text(
@@ -1187,7 +1189,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     recovered3 = await app3.dispatch("wait", {
                         "task_id": task3["task_id"], "timeout_seconds": 2}, req(6))
                     self.assertEqual(recovered3["state"], "completed")
-                    self.assertEqual(recovered3["result"]["text"], "补读后的完整正文")
+                    self.assertEqual(recovered3["result"]["text"], full_recovered)
 
                     # 历史变化：uncertain / history_changed，不交付正文。
                     app4 = self.make_app(home, cid="c4")
@@ -1264,7 +1266,8 @@ class ObserverProcessTests(unittest.TestCase):
                     main_reply = {
                         "step_index": 3, "source": "MODEL",
                         "type": "PLANNER_RESPONSE", "status": "DONE",
-                        "model": "gemini-4-neon-high", "content": "截断",
+                        "model": "gemini-4-neon-high",
+                        "content": full_text[:12] + "…" + full_text[-12:],
                         "truncated_fields": ["content"],
                     }
                     full_reply = {

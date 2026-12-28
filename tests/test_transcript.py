@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import simple_history, write_transcript
+from helpers import simple_history, truncated_content, write_transcript
 
 import files
 import transcript
@@ -155,15 +155,18 @@ class TranscriptTests(unittest.TestCase):
     def test_truncated_content_reads_full_record(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
-            full = simple_history("c1", reply="完整正文内容")
+            full_text = "完整开头标记__" + "正" * 60 + "__完整结尾标记"
+            full = simple_history("c1", reply=full_text)
             main = [dict(row) for row in full]
             main[1] = {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
-                       "status": "DONE", "content": "截断", "truncated_fields": ["content"]}
+                       "status": "DONE", "model": "gemini-4-neon-high",
+                       "content": truncated_content(full_text, 12),
+                       "truncated_fields": ["content"]}
             write_transcript(home, "c1", main, full_rows=full)
             baseline = transcript.baseline("c1", root=home)
             self.assertEqual(baseline.reply_step, 1)
             reader = transcript.TranscriptReader("c1", root=home)
-            self.assertEqual(reader.read_full(1, main[1])["content"], "完整正文内容")
+            self.assertEqual(reader.read_full(1, main[1])["content"], full_text)
 
             write_transcript(home, "c1", main, full_rows=[main[0]])
             with self.assertRaises(transcript.TranscriptError) as ctx:
@@ -188,12 +191,14 @@ class TranscriptTests(unittest.TestCase):
             with self.subTest(main_tools=main_tools):
                 with tempfile.TemporaryDirectory() as td:
                     home = Path(td)
-                    full = simple_history("c1", reply="完整正文")
+                    full_text = "工具冲突开头__" + "工" * 60 + "__工具冲突结尾"
+                    full = simple_history("c1", reply=full_text)
                     full[1] = dict(full[1]) | {"tool_calls": [{"name": "run_command"}]}
                     main = [dict(row) for row in full]
                     main[1] = {
                         "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
-                        "status": "DONE", "content": "截断",
+                        "status": "DONE", "model": "gemini-4-neon-high",
+                        "content": truncated_content(full_text, 12),
                         "truncated_fields": ["content"],
                     }
                     if main_tools is not None:
@@ -382,19 +387,83 @@ class TranscriptTests(unittest.TestCase):
     def test_read_full_duplicate_same_row_and_conflicts(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
-            full = simple_history("c1", reply="完整正文")
+            full_text = "重复记录开头__" + "复" * 60 + "__重复记录结尾"
+            full = simple_history("c1", reply=full_text)
             main = [dict(row) for row in full]
             main[1] = {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
-                       "status": "DONE", "content": "截断", "truncated_fields": ["content"]}
+                       "status": "DONE", "model": "gemini-4-neon-high",
+                       "content": truncated_content(full_text, 12),
+                       "truncated_fields": ["content"]}
             write_transcript(home, "c1", main, full_rows=full + [full[1]])
             reader = transcript.TranscriptReader("c1", root=home)
             row = reader.read_full(1, main[1])
-            self.assertEqual(row["content"], "完整正文")
+            self.assertEqual(row["content"], full_text)
             conflict = dict(full[1]) | {"content": "不同"}
             write_transcript(home, "c1", main, full_rows=[full[0], full[1], conflict])
             with self.assertRaises(transcript.TranscriptError) as ctx:
                 reader.read_full(1, main[1])
             self.assertEqual(ctx.exception.code, "result_incomplete")
+
+    def test_full_alignment_content_edges_models_and_ambiguous_layouts(self):
+        full_text = "对齐开头标记__" + "齐" * 60 + "__对齐结尾标记"
+        full = simple_history("c1", reply=full_text)[1]
+        main = {
+            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "model": "gemini-4-neon-high",
+            "content": truncated_content(full_text, 12),
+            "truncated_fields": ["content"],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            reader = transcript.TranscriptReader("c1", root=home)
+            write_transcript(home, "c1", [main], full_rows=[])
+            with self.assertRaises(transcript.TranscriptError) as ctx:
+                reader.read_full(1, main)
+            self.assertEqual(ctx.exception.code, "result_incomplete")
+
+            # 主/全文模型不一致必须拒绝；仅一侧有可信模型时可沿用。
+            write_transcript(home, "c1", [main], full_rows=[
+                dict(full, model="gemini-4-neon-xhigh")])
+            with self.assertRaises(transcript.TranscriptError) as ctx:
+                reader.read_full(1, main)
+            self.assertEqual(ctx.exception.code, "result_incomplete")
+            write_transcript(home, "c1", [main], full_rows=[
+                {k: v for k, v in full.items() if k != "model"}])
+            self.assertEqual(reader.read_full(1, main)["model"], "gemini-4-neon-high")
+            main_without_model = {k: v for k, v in main.items() if k != "model"}
+            write_transcript(home, "c1", [main_without_model], full_rows=[full])
+            self.assertEqual(reader.read_full(1, main_without_model)["model"],
+                             "gemini-4-neon-high")
+
+            # 首尾必须同时精确匹配，且全文中间确有省略内容。
+            for bad in (
+                full_text.replace("对齐开头标记", "错误开头标记", 1),
+                full_text[:-1] + "错",
+                full_text[:12] + full_text[-12:],
+            ):
+                write_transcript(home, "c1", [main], full_rows=[dict(full, content=bad)])
+                with self.assertRaises(transcript.TranscriptError) as ctx:
+                    reader.read_full(1, main)
+                self.assertEqual(ctx.exception.code, "result_incomplete")
+
+            # 省略符不唯一、无首尾或与全文逐字相同之外的未知布局均拒绝。
+            for content in (
+                "前…中…后",
+                "…" + full_text[-12:],
+                full_text[:12] + "…",
+                "只有截断标记",
+            ):
+                bad_main = dict(main, content=content)
+                write_transcript(home, "c1", [bad_main], full_rows=[full])
+                with self.assertRaises(transcript.TranscriptError) as ctx:
+                    reader.read_full(1, bad_main)
+                self.assertEqual(ctx.exception.code, "result_incomplete")
+
+            # 主记录与全文逐字一致可直接通过，即使没有省略符。
+            same = dict(main, content="逐字一致", truncated_fields=[])
+            write_transcript(home, "c1", [same], full_rows=[
+                dict(full, content="逐字一致")])
+            self.assertEqual(reader.read_full(1, same)["content"], "逐字一致")
 
     def test_verify_unchanged_and_unsafe_files(self):
         with tempfile.TemporaryDirectory() as td:

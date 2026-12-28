@@ -214,7 +214,7 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
                 text = "𠮷a" * 4149 + "𠮷"
                 self.assertEqual(len(text), 8299)
                 input_step = input_row(2, "长结果")
-                truncated = reply_row(3, "截断")
+                truncated = reply_row(3, text[:12] + "…" + text[-12:])
                 truncated["truncated_fields"] = ["content"]
                 full_reply = reply_row(3, text)
                 append_main(home, "c1", [input_step, truncated])

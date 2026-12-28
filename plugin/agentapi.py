@@ -46,6 +46,27 @@ def _argv(conversation_id: str, prompt: str, model: str | None, env) -> list[str
     return argv
 
 
+def _payload_conflicts(payload: dict, conversation_id: str) -> bool:
+    containers = [payload]
+    response = payload.get("response")
+    if isinstance(response, dict):
+        containers.append(response)
+        send = response.get("sendMessage")
+        if isinstance(send, dict):
+            containers.append(send)
+    for container in containers:
+        for key in ("conversationId", "conversation_id"):
+            value = container.get(key)
+            if isinstance(value, str) and value and value != conversation_id:
+                return True
+        conversation = container.get("conversation")
+        if isinstance(conversation, dict):
+            value = conversation.get("id")
+            if isinstance(value, str) and value and value != conversation_id:
+                return True
+    return False
+
+
 async def send_message(conversation_id: str, prompt: str, *, model: str | None = None,
                        env=None, timeout: float | None = None) -> WriteReceipt:
     if not isinstance(prompt, str) or prompt.startswith("-"):
@@ -108,11 +129,15 @@ async def send_message(conversation_id: str, prompt: str, *, model: str | None =
         return WriteReceipt("unknown", conversation_id, "timeout", True)
     if overflowed or len(out_bytes) > OUTPUT_LIMIT or len(err_bytes) > OUTPUT_LIMIT:
         return WriteReceipt("unknown", conversation_id, "output_limit", True)
-    if proc.returncode != 0:
-        return WriteReceipt("unknown", conversation_id, "exit_status", True)
     try:
         payload = parse_json_object(out_bytes.strip())
     except IpcError:
+        payload = None
+    if isinstance(payload, dict) and _payload_conflicts(payload, conversation_id):
+        return WriteReceipt("unknown", conversation_id, "target_mismatch", False)
+    if proc.returncode != 0:
+        return WriteReceipt("unknown", conversation_id, "exit_status", True)
+    if payload is None:
         return WriteReceipt("unknown", conversation_id, "invalid_response", True)
     error = payload.get("error")
     if error not in (None, False, "", {}, []):
@@ -125,15 +150,4 @@ async def send_message(conversation_id: str, prompt: str, *, model: str | None =
         return WriteReceipt("unknown", conversation_id, "missing_send_message", True)
     if send.get("error") not in (None, False, "", {}, []):
         return WriteReceipt("unknown", conversation_id, "top_level_error", True)
-    values = [
-        send.get("conversationId"), send.get("conversation_id"),
-        response.get("conversationId"), payload.get("conversationId"),
-    ]
-    for container in (send, response, payload):
-        conversation = container.get("conversation")
-        if isinstance(conversation, dict):
-            values.append(conversation.get("id"))
-    for value in values:
-        if isinstance(value, str) and value and value != conversation_id:
-            return WriteReceipt("unknown", conversation_id, "target_mismatch", False)
     return WriteReceipt("accepted", conversation_id, None, True)

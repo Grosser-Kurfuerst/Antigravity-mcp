@@ -907,7 +907,10 @@ class Sidecar:
     def _apply_send_receipt(self, record, slot, inbox, receipt,
                             conversation_id: str, request_id: str,
                             task_id: str) -> dict:
-        # 明确目标冲突或未核实目标的回执始终优先处理，禁止自动确认或交付正文。
+        # 迟到回执不得改写观察器已提交的终态快照。
+        if record.state in ("completed", "canceled", "failed"):
+            return snapshot(record)
+        # 明确目标冲突或未核实目标的回执优先冻结，禁止自动确认、恢复或交付正文。
         if receipt.kind != "not_sent":
             conflict = (
                 (receipt.conversation_id is not None
@@ -917,9 +920,6 @@ class Sidecar:
             )
             if conflict:
                 return self._freeze_send_target_mismatch(record, slot)
-        # 迟到回执不得改写观察器已提交的终态。
-        if record.state in ("completed", "canceled", "failed"):
-            return snapshot(record)
         record.last_observed_at = self.manager.timestamp()
         if receipt.kind == "not_sent":
             self.manager.release_slot(conversation_id, task_id)

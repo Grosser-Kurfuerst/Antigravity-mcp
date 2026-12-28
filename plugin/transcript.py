@@ -11,6 +11,7 @@ from pathlib import Path
 
 import files
 import limits
+import privacy
 from hook import conversation_id
 from ipc import IpcError, parse_json_object
 
@@ -27,6 +28,7 @@ NOTICE_HEADER = re.compile(
 USER_REQUEST_OPEN = "<USER_REQUEST>\n"
 USER_REQUEST_CLOSE = "\n</USER_REQUEST>"
 EXTERNAL_BLOCKS = ("ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE")
+OMISSION_MARKER = "…"
 
 
 def _finished_task_id(text: str) -> str | None:
@@ -84,6 +86,47 @@ def extract_user_request(content: str) -> str | None:
     return content[start:index]
 
 
+def retained_fragments(content: str) -> tuple[str, str] | None:
+    """从主记录截断文本中提取唯一省略号两侧的保留首尾。"""
+    if not isinstance(content, str) or content.count(OMISSION_MARKER) != 1:
+        return None
+    prefix, suffix = content.split(OMISSION_MARKER)
+    if not prefix or not suffix:
+        return None
+    return prefix, suffix
+
+
+def align_content(main_content: str, full_content: str, *, truncated: bool,
+                  fragment_parser=retained_fragments) -> bool:
+    """核对完整正文与主记录：逐字一致，或严格匹配唯一解析出的保留首尾。"""
+    if not isinstance(main_content, str) or not isinstance(full_content, str):
+        return False
+    if full_content == main_content:
+        return True
+    if not truncated:
+        return False
+    try:
+        fragments = fragment_parser(main_content)
+    except Exception:
+        return False
+    if not isinstance(fragments, tuple) or len(fragments) != 2:
+        return False
+    prefix, suffix = fragments
+    if not isinstance(prefix, str) or not isinstance(suffix, str):
+        return False
+    if not prefix or not suffix:
+        return False
+    if not full_content.startswith(prefix) or not full_content.endswith(suffix):
+        return False
+    return len(full_content) > len(prefix) + len(suffix)
+
+
+def _trusted_model(value) -> str | None:
+    if isinstance(value, str) and value and not privacy.contains_secret(value):
+        return value
+    return None
+
+
 def _canonical_row_digest(row: dict) -> str:
     raw = json.dumps(row, sort_keys=True, ensure_ascii=False, allow_nan=False,
                      separators=(",", ":")).encode("utf-8")
@@ -111,6 +154,7 @@ class Baseline:
     reply_step: int | None
     reply_model: str | None
     last_row_digest: str | None = None
+    full_witnesses: tuple[FileWitness, ...] = ()
 
     @classmethod
     def empty(cls, cid: str) -> "Baseline":
@@ -131,6 +175,26 @@ class TranscriptCursor:
     mtime_ns: int = 0
     complete: bool = True
     file_digest: str = ""
+
+
+@dataclass(frozen=True)
+class FileWitness:
+    file_name: str
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+    digest: str = ""
+
+
+@dataclass(frozen=True)
+class ClearWitness:
+    conversation_id: str
+    project_id: str | None
+    environment_id: str | None
+    cursor: TranscriptCursor
+    full_witnesses: tuple[FileWitness, ...] = ()
+    ending: str | None = None
 
 
 @dataclass(frozen=True)
@@ -185,17 +249,14 @@ def cursor_from_baseline(value: Baseline) -> TranscriptCursor:
 
 
 class _Evidence:
-    def __init__(self) -> None:
-        self.last = -1
+    def __init__(self, last: int = -1) -> None:
+        self.last = last
         self.pending: set[str] = set()
-        self.extra_input = False
         self.partial = False
         self.incomplete = False
         self.current_input_step: int | None = None
-        self.model_since_input = False
         self.last_reply_step: int | None = None
         self.last_reply_input_step: int | None = None
-        self.last_reply_had_tools = False
         self.last_reply_model: str | None = None
         self.input_step: int | None = None
         self.reply_step: int | None = None
@@ -217,6 +278,9 @@ class _Evidence:
         if not isinstance(text, str):
             raise TranscriptError("activity_unknown", "会话记录正文无效。")
         tool_calls = row.get("tool_calls")
+        model = _trusted_model(row.get("model"))
+        if any(field != "content" for field in truncated):
+            raise TranscriptError("activity_unknown", "会话记录含未支持截断字段。")
         if "content" in truncated:
             if full_loader is None:
                 raise TranscriptError("activity_unknown", "会话记录正文不完整。")
@@ -224,7 +288,7 @@ class _Evidence:
                 full = full_loader(idx, row)
             except TranscriptError:
                 raise TranscriptError("activity_unknown", "会话记录正文不完整。") from None
-            if not isinstance(full.get("content"), str):
+            if not isinstance(full, dict) or not isinstance(full.get("content"), str):
                 raise TranscriptError("activity_unknown", "完整正文无效。")
             text = full["content"]
             full_truncated = full.get("truncated_fields", [])
@@ -234,20 +298,15 @@ class _Evidence:
             if full_truncated:
                 raise TranscriptError("activity_unknown", "完整正文仍不完整。")
             tool_calls = full.get("tool_calls")
-        if any(field != "content" for field in truncated):
-            raise TranscriptError("activity_unknown", "会话记录含未支持截断字段。")
+            model = _trusted_model(full.get("model"))
         if tool_calls is not None and not isinstance(tool_calls, list):
             raise TranscriptError("activity_unknown", "工具调用信息无效。")
         if kind == "USER_INPUT":
             if source != "USER_EXPLICIT" or status != "DONE":
-                self.extra_input = True
-            elif extract_user_request(text) is None:
                 raise TranscriptError("activity_unknown", "无法识别用户输入。")
-            elif self.current_input_step is not None and not self.model_since_input:
-                self.extra_input = True
-            else:
-                self.current_input_step = idx
-                self.model_since_input = False
+            if extract_user_request(text) is None:
+                raise TranscriptError("activity_unknown", "无法识别用户输入。")
+            self.current_input_step = idx
         elif kind == "GENERIC" and status == "RUNNING":
             starts = list(START.finditer(text))
             if len(starts) != 1 or starts[0].group(1) != f"{cid}/task-{idx}":
@@ -258,14 +317,12 @@ class _Evidence:
             if task_id is not None:
                 self.pending.discard(task_id)
         elif kind == "PLANNER_RESPONSE" and source == "MODEL" and status == "DONE":
-            self.last_reply_had_tools = bool(tool_calls)
             if not tool_calls and text.strip():
                 self.last_reply_input_step = self.current_input_step
                 self.last_reply_step = idx
-                self.last_reply_model = row.get("model") if isinstance(row.get("model"), str) else None
+                self.last_reply_model = model
                 self.input_step = self.last_reply_input_step
                 self.reply_step = idx
-                self.model_since_input = True
             else:
                 self.last_reply_step = None
                 self.last_reply_input_step = None
@@ -283,6 +340,8 @@ class TranscriptReader:
                      / ".system_generated" / "logs")
         self.main_path = self.logs / "transcript.jsonl"
         self.full_path = self.logs / "transcript_full.jsonl"
+        self._last_full_witness: FileWitness | None = None
+        self._full_witnesses: list[FileWitness] = []
 
     def _read_fd(self, fd: int, code: str, *, overflow_code: str | None = None) -> bytes:
         try:
@@ -306,8 +365,16 @@ class TranscriptReader:
         if fd is None:
             raise TranscriptError(code, "会话记录缺失或不可读。")
         try:
-            info = os.fstat(fd)
-            return self._read_fd(fd, code, overflow_code=overflow_code), info
+            before = os.fstat(fd)
+            data = self._read_fd(fd, code, overflow_code=overflow_code)
+            after = os.fstat(fd)
+            before_key = (before.st_dev, before.st_ino, before.st_size,
+                          before.st_mtime_ns)
+            after_key = (after.st_dev, after.st_ino, after.st_size,
+                         after.st_mtime_ns)
+            if before_key != after_key or len(data) != after.st_size:
+                raise TranscriptError(code, "会话记录在读取期间发生变化。")
+            return data, after
         finally:
             try:
                 os.close(fd)
@@ -459,11 +526,155 @@ class TranscriptReader:
         return (info.st_size == cursor.size
                 and info.st_mtime_ns == cursor.mtime_ns)
 
+    def reset_full_witnesses(self) -> None:
+        self._full_witnesses = []
+        self._last_full_witness = None
+
+    def full_witnesses(self) -> tuple[FileWitness, ...]:
+        return tuple(self._full_witnesses)
+
+    def full_witness(self) -> FileWitness | None:
+        return self._last_full_witness
+
+    def verify_full_witness(self, witness: FileWitness | None) -> bool:
+        if not isinstance(witness, FileWitness) or witness.file_name != self.full_path.name:
+            return False
+        fd = files.open_relative(self.full_path, self.root, directory=False)
+        if fd is None:
+            return False
+        try:
+            info = os.fstat(fd)
+            if ((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                    != (witness.dev, witness.ino, witness.size, witness.mtime_ns)):
+                return False
+            if info.st_size <= 0:
+                return False
+            try:
+                tail = os.pread(fd, 1, info.st_size - 1)
+            except (AttributeError, OSError):
+                return False
+            return tail == b"\n"
+        except OSError:
+            return False
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def verify_full_prefix(self, witness: FileWitness | None) -> bool:
+        """确认旧边界时的全文前缀未变；允许边界之后纯追加。"""
+        if (not isinstance(witness, FileWitness)
+                or witness.file_name != self.full_path.name
+                or not witness.digest):
+            return False
+        fd = files.open_relative(self.full_path, self.root, directory=False)
+        if fd is None:
+            return False
+        try:
+            info = os.fstat(fd)
+            if ((info.st_dev, info.st_ino) != (witness.dev, witness.ino)
+                    or info.st_size < witness.size):
+                return False
+            remaining = witness.size
+            digest = hashlib.sha256()
+            offset = 0
+            while remaining > 0:
+                chunk = os.pread(fd, min(65536, remaining), offset)
+                if not chunk:
+                    return False
+                digest.update(chunk)
+                offset += len(chunk)
+                remaining -= len(chunk)
+            return digest.hexdigest() == witness.digest
+        except (AttributeError, OSError):
+            return False
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _snapshot_full_witness(self) -> FileWitness | None:
+        try:
+            raw, info = self._read_bounded(self.full_path, "result_incomplete",
+                                           overflow_code="resource_limit")
+        except TranscriptError:
+            return None
+        return FileWitness(
+            file_name=self.full_path.name,
+            dev=info.st_dev,
+            ino=info.st_ino,
+            size=info.st_size,
+            mtime_ns=info.st_mtime_ns,
+            digest=hashlib.sha256(raw).hexdigest(),
+        )
+
+    def _align_full_row(self, row: dict, main_row: dict | None) -> dict:
+        if (not all(isinstance(row.get(key), str) for key in ("source", "type", "status"))
+                or not isinstance(row.get("content"), str)):
+            raise TranscriptError("result_incomplete", "完整正文记录无效。")
+        full_truncated = row.get("truncated_fields", [])
+        if (not isinstance(full_truncated, list)
+                or not all(isinstance(v, str) for v in full_truncated)):
+            raise TranscriptError("result_incomplete", "完整正文截断信息无效。")
+        if full_truncated:
+            raise TranscriptError("result_incomplete", "完整正文仍被截断。")
+        full_tools = row.get("tool_calls")
+        if full_tools is not None and not isinstance(full_tools, list):
+            raise TranscriptError("result_incomplete", "工具调用信息无效。")
+        full_model = _trusted_model(row.get("model"))
+        if main_row is None:
+            aligned = dict(row)
+            if full_model is None:
+                aligned.pop("model", None)
+            else:
+                aligned["model"] = full_model
+            return aligned
+        if not isinstance(main_row, dict):
+            raise TranscriptError("result_incomplete", "主记录正文无效。")
+        full_step = row.get("step_index")
+        main_step = main_row.get("step_index")
+        if (type(full_step) is not int or full_step < 0
+                or type(main_step) is not int or main_step < 0
+                or full_step != main_step):
+            raise TranscriptError("result_incomplete", "完整正文与主记录步骤冲突。")
+        for key in ("source", "type", "status"):
+            if not isinstance(main_row.get(key), str) or row.get(key) != main_row.get(key):
+                raise TranscriptError("result_incomplete", "完整正文与主记录冲突。")
+        main_tools = main_row.get("tool_calls")
+        if main_tools is not None and not isinstance(main_tools, list):
+            raise TranscriptError("result_incomplete", "工具调用信息无效。")
+        if (main_tools or []) != (full_tools or []):
+            raise TranscriptError("result_incomplete", "完整正文与主记录冲突。")
+        main_truncated = main_row.get("truncated_fields", [])
+        if (not isinstance(main_truncated, list)
+                or not all(isinstance(v, str) for v in main_truncated)
+                or any(field != "content" for field in main_truncated)):
+            raise TranscriptError("result_incomplete", "主记录截断信息无效。")
+        main_content = main_row.get("content", "")
+        if not isinstance(main_content, str):
+            raise TranscriptError("result_incomplete", "主记录正文无效。")
+        if not align_content(main_content, row["content"],
+                             truncated="content" in main_truncated):
+            raise TranscriptError("result_incomplete", "完整正文与主记录内容冲突。")
+        main_model = _trusted_model(main_row.get("model"))
+        if main_model is not None and full_model is not None and main_model != full_model:
+            raise TranscriptError("result_incomplete", "完整正文与主记录模型冲突。")
+        selected_model = full_model or main_model
+        aligned = dict(row)
+        if selected_model is None:
+            aligned.pop("model", None)
+        else:
+            aligned["model"] = selected_model
+        return aligned
+
     def read_full(self, step_index: int, main_row: dict | None = None) -> dict:
         if type(step_index) is not int or step_index < 0:
             raise TranscriptError("result_incomplete", "步骤号无效。")
-        raw, _ = self._read_bounded(self.full_path, "result_incomplete",
-                                    overflow_code="resource_limit")
+        self._last_full_witness = None
+        raw, info = self._read_bounded(self.full_path, "result_incomplete",
+                                      overflow_code="resource_limit")
         try:
             rows = self._lines(raw, "result_incomplete")
         except TranscriptError as exc:
@@ -485,33 +696,99 @@ class TranscriptReader:
                 same = False
             if not same:
                 raise TranscriptError("result_incomplete", "完整正文存在冲突。")
-        row = matches[0]
-        if (not all(isinstance(row.get(key), str) for key in ("source", "type", "status"))
-                or not isinstance(row.get("content"), str)):
-            raise TranscriptError("result_incomplete", "完整正文记录无效。")
-        full_truncated = row.get("truncated_fields", [])
-        if (not isinstance(full_truncated, list)
-                or not all(isinstance(v, str) for v in full_truncated)):
-            raise TranscriptError("result_incomplete", "完整正文截断信息无效。")
-        if full_truncated:
-            raise TranscriptError("result_incomplete", "完整正文仍被截断。")
-        full_tools = row.get("tool_calls")
-        if full_tools is not None and not isinstance(full_tools, list):
-            raise TranscriptError("result_incomplete", "工具调用信息无效。")
-        if main_row is not None:
-            if (row.get("step_index") != main_row.get("step_index")
-                    or row.get("source") != main_row.get("source")
-                    or row.get("type") != main_row.get("type")
-                    or row.get("status") != main_row.get("status")):
-                raise TranscriptError("result_incomplete", "完整正文与主记录冲突。")
-            main_tools = main_row.get("tool_calls")
-            if main_tools is not None and not isinstance(main_tools, list):
-                raise TranscriptError("result_incomplete", "工具调用信息无效。")
-            if (main_tools or []) != (full_tools or []):
-                raise TranscriptError("result_incomplete", "完整正文与主记录冲突。")
-        return row
+        aligned = self._align_full_row(matches[0], main_row)
+        witness = FileWitness(
+            file_name=self.full_path.name,
+            dev=info.st_dev,
+            ino=info.st_ino,
+            size=info.st_size,
+            mtime_ns=info.st_mtime_ns,
+            digest=hashlib.sha256(raw).hexdigest(),
+        )
+        self._last_full_witness = witness
+        self._full_witnesses.append(witness)
+        return aligned
 
-    def baseline(self) -> Baseline:
+    @staticmethod
+    def _baseline_from_rows(cid: str, cursor: TranscriptCursor, evidence,
+                            pending: set[str], full_witnesses: tuple[FileWitness, ...]) -> Baseline:
+        return Baseline(
+            conversation_id=cid,
+            last_step=evidence.last,
+            file_name=cursor.file_name,
+            dev=cursor.dev,
+            ino=cursor.ino,
+            consumed=cursor.consumed,
+            digest=cursor.digest,
+            pending=frozenset(pending),
+            input_step=evidence.input_step,
+            reply_step=evidence.reply_step,
+            reply_model=evidence.last_reply_model,
+            last_row_digest=cursor.last_row_digest,
+            full_witnesses=full_witnesses,
+        )
+
+    def _baseline_from_clear(self, witness: ClearWitness) -> Baseline:
+        if (not isinstance(witness, ClearWitness)
+                or witness.conversation_id != self.cid
+                or not isinstance(witness.cursor, TranscriptCursor)
+                or witness.cursor.conversation_id != self.cid):
+            raise TranscriptError("activity_unknown", "旧会话边界证明无效。")
+        self.reset_full_witnesses()
+        if any(not self.verify_full_prefix(item) for item in witness.full_witnesses):
+            raise TranscriptError("activity_unknown", "旧全文证明已变化。")
+        try:
+            result = self.refresh(witness.cursor)
+        except TranscriptError as exc:
+            raise TranscriptError("activity_unknown", exc.message) from None
+        if result.missing or not result.complete:
+            raise TranscriptError("activity_unknown", "会话记录不完整。")
+        cursor = result.cursor
+        if not isinstance(cursor, TranscriptCursor) or cursor.file_name is None:
+            raise TranscriptError("activity_unknown", "会话记录边界无效。")
+        rows = list(result.rows)
+        if rows:
+            evidence = _Evidence(last=witness.cursor.last_step)
+            for row in rows:
+                evidence.append(row, self.cid, self.read_full)
+            last_row = rows[-1]
+            if not (last_row.get("type") == "PLANNER_RESPONSE"
+                    and last_row.get("source") == "MODEL"
+                    and last_row.get("status") == "DONE"
+                    and not last_row.get("tool_calls")
+                    and evidence.reply_step == evidence.last
+                    and evidence.last_reply_input_step is not None
+                    and evidence.input_step is not None
+                    and evidence.input_step > witness.cursor.last_step):
+                raise TranscriptError("activity_unknown", "边界后末轮不是完整的普通回复。")
+            full_witnesses = self.full_witnesses()
+            if witness.full_witnesses and not full_witnesses:
+                current = self._snapshot_full_witness()
+                if current is None:
+                    raise TranscriptError("activity_unknown", "完整记录不可用。")
+                full_witnesses = (current,)
+            baseline = self._baseline_from_rows(
+                self.cid, cursor, evidence, evidence.pending, full_witnesses)
+        else:
+            evidence = _Evidence(last=witness.cursor.last_step)
+            full_witnesses = ()
+            if witness.full_witnesses:
+                current = self._snapshot_full_witness()
+                if current is None:
+                    raise TranscriptError("activity_unknown", "完整记录不可用。")
+                full_witnesses = (current,)
+            baseline = self._baseline_from_rows(
+                self.cid, cursor, evidence, set(), full_witnesses)
+        if not self.verify_cursor(cursor):
+            raise TranscriptError("activity_unknown", "会话记录已发生变化。")
+        if any(not self.verify_full_witness(item) for item in baseline.full_witnesses):
+            raise TranscriptError("activity_unknown", "完整记录已发生变化。")
+        return baseline
+
+    def baseline(self, clear_witness: ClearWitness | None = None) -> Baseline:
+        if clear_witness is not None:
+            return self._baseline_from_clear(clear_witness)
+        self.reset_full_witnesses()
         raw, info = self._read_bounded(self.main_path, "activity_unknown")
         try:
             parsed = self._lines(raw, "activity_unknown")
@@ -542,10 +819,11 @@ class TranscriptReader:
         evidence = _Evidence()
         for row in rows:
             evidence.append(row, self.cid, self.read_full)
+        full_witnesses = self.full_witnesses()
+        if any(not self.verify_full_witness(witness) for witness in full_witnesses):
+            raise TranscriptError("activity_unknown", "完整记录在读取期间发生变化。")
         if evidence.last < 0:
             raise TranscriptError("activity_unknown", "会话记录为空。")
-        if evidence.extra_input:
-            raise TranscriptError("activity_unknown", "会话记录包含额外输入。")
         last_row = rows[-1]
         if not (last_row.get("type") == "PLANNER_RESPONSE"
                 and last_row.get("source") == "MODEL"
@@ -567,6 +845,7 @@ class TranscriptReader:
             reply_step=evidence.reply_step,
             reply_model=evidence.last_reply_model,
             last_row_digest=last_digest,
+            full_witnesses=full_witnesses,
         )
 
     def verify_unchanged(self, baseline: Baseline) -> None:
@@ -577,6 +856,9 @@ class TranscriptReader:
                 or len(raw) != baseline.consumed
                 or hashlib.sha256(raw).hexdigest() != baseline.digest):
             raise TranscriptError("activity_unknown", "会话记录已发生变化。")
+        if any(not self.verify_full_witness(witness)
+               for witness in baseline.full_witnesses):
+            raise TranscriptError("activity_unknown", "完整记录已发生变化。")
 
 
 def baseline(cid: str, *, root: Path | None = None) -> Baseline:
