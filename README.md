@@ -6,7 +6,7 @@ Sidecar 和 Stop Hook 以全局插件形式安装，由 App 启用和启动。Si
 
 ## 当前状态与验收范围
 
-**CLI 和插件已实现，可供测试，完整桌面验收尚未通过。** 这版在隔离环境通过了 142 项测试。Codex 派发后中断等待，Pi 使用同一任务 ID 取回了结果。该测试使用真实客户端和模拟上游。
+**CLI 和插件已实现，可供测试，完整桌面验收尚未通过。** 这版在隔离环境通过了 218 项测试。Codex 派发后中断等待，Pi 使用同一任务 ID 取回了结果。该测试使用真实客户端和模拟上游。R0～R3 的 F1～F10 回归、长会话读取性能与 18/19/21 文件布局安装验证已通过离线隔离测试；真机 A1～A9 仍未执行。
 
 早期原型已在 Antigravity Server 2.43.1 上验证普通用户消息、桌面可见性及 Neon High 和 XHigh 续发。当前 CLI 的隔离测试、实际安装和待验证项分列在[验收记录](docs/validation.md#6-cli-集成验收记录)，完整判据见[首版验收用例](docs/implementation/P3-release.md#5-a1a9-整体验收)。
 
@@ -75,9 +75,10 @@ agy-bridge status "$TASK_ID" --json
 
 ```bash
 python3 -B -m unittest discover -s tests -v
+python3 -B -m unittest discover -s tests -p 'test_regressions.py' -v
 bash -n scripts/install.sh
 ```
 
-其中 `tests/test_recovery.py` 覆盖失联恢复、等待断线/终止和重启拒绝旧 ID；`tests/test_limits.py` 覆盖并发连接、文件读取并发、字节预算、极限转义与凭据阻断；`tests/test_install.py` 覆盖隔离 HOME 下的安装、入口固定与 HOME/UID 校验、冲突/链接/清单夹带拒绝、升级中途失败回滚、运行目录锁和重复卸载。真机 A1–A9 尚未执行，未执行项不能计为通过；早期原型探测记录也不等同于本版 CLI 与插件的真机验收证据。
+其中 `tests/test_recovery.py` 覆盖失联恢复、等待断线/终止和重启拒绝旧 ID；`tests/test_limits.py` 覆盖并发连接、文件读取并发、字节预算、极限转义与凭据阻断；`tests/test_transcript.py` 覆盖全文增量索引、重复刷新、追加/半行/冲突/重写和 32/64/128 轮性能计量；`tests/test_regressions.py` 覆盖 F1～F10 回归；`tests/test_install.py` 覆盖隔离 HOME 下的安装、入口固定与 HOME/UID 校验、18/19/21 文件布局升级与直接卸载、冲突/链接/清单夹带拒绝、升级中途失败回滚、运行目录锁和重复卸载。真机 A1–A9 尚未执行，未执行项不能计为通过；早期原型探测记录也不等同于本版 CLI 与插件的真机验收证据。离线版本、规模、性能与安装证据见[验证记录](docs/validation.md#7-r0r3-缺陷修复与重构离线验收记录)。
 
 详见[需求文档](docs/requirements.md)、[系统设计](docs/design.md)、[首版实现计划](docs/implementation/README.md)、[联调记录与验证计划](docs/validation.md)和[文档索引](docs/README.md)。

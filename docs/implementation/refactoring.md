@@ -1,6 +1,6 @@
 # 首版缺陷修复与架构重构实施方案
 
-**状态为待实施。** 基线为 `5a31bfb`，运行代码与 `5bd4703` 相同。适用于已有 P0～P3 的仓库。按本文即可实施并完成离线验收，无需原对话、私有实验文件或真实账号。基线的 142 项自动化测试通过，以下十个缺陷已通过额外的隔离回放或直接调用复现。实际桌面上的发生频率未知。
+**状态为已实施并完成离线验收（A1～A9 真机验收仍未执行）。** 基线为 `5a31bfb`，运行代码与 `5bd4703` 相同。按本文完成 R0～R3 迁移与隔离验证：R0 `9e0224b`、R1 `77f53af`（定向打回 `9e01725`）、R2 `edc8b15`（定向打回 `008a0e5`）、R3 代码至 `1515ccf`。离线证据、版本规模、F1～F10、性能与安装记录见[验证记录 §7](../validation.md#7-r0r3-缺陷修复与重构离线验收记录)。基线的 142 项自动化测试通过，以下十个缺陷已通过额外的隔离回放或直接调用复现。实际桌面上的发生频率未知。
 
 先阻止错误结果交付，再解决任务卡住和会话无法复用，最后调整模块边界。保留 CLI、同用户 Unix Socket、单个常驻 Sidecar 和短进程 Stop Hook。沿用 [CLI v1 契约](README.md)、[任务状态和结果](../design.md#4-任务的状态与结果) 与 [A1～A9 发布条件](P3-release.md#5-a1a9-整体验收)。下文细化原手册中执行顺序和重新接入的判据。
 
@@ -58,11 +58,17 @@ F2、F7 及性能测试共用合成截断规则。令 `short = full[:k] + "…" 
 | F9 插话前的旧 Stop | U0 → S+，等到 `result_incomplete` → 一次追加 H1、R2，保持 IDLE，不发新 Stop。基线错误释放并显示 `clear` | 任务为 `uncertain / ambiguous_input`，无正文，仍占位。会话不能显示 `clear`，尝试续发时写入次数不变。再发新 S+ 后才可释放，沿原历史续发成功一次，旧任务永不交付 |
 | F10 非完成快照 | U0 → R1、IDLE，不发 Stop，五次复查后读 `status` 和 `wait --timeout 0`。基线两者均在 `uncertain / missing_stop` 返回 `reply_step=1` | 两者均无 `reply_step` 和 `result` 键，等待结果为 `uncertain`。补 S+ 后等到完成，两者均含步骤 1 和同一正文首页，等待结果为 `finished` |
 
-**R0 验收。** 先运行原套件。在 `tests/test_regressions.py` 直写修正后的断言（R0 阶段文件名为 `tests/regression_cases.py`，R1 完成时重命名并纳入默认发现），下面第二条独立运行，保留每项失败的实际值和预期值。不得用 `skip`、`expectedFailure`、捕获所有异常或断言旧错误行为来取得通过。
+**R0 验收。** 先运行原套件。R0 在 `tests/regression_cases.py` 直写修正后的断言（历史提交 `9e0224b` 使用该文件名），从该提交只读导出后单独运行；R1 在 `b009e4c` 起重命名为 `tests/test_regressions.py` 并纳入默认发现，当前仓库按该文件名运行。保留每项失败的实际值和预期值，不得用 `skip`、`expectedFailure`、捕获所有异常或断言旧错误行为来取得通过。
 
 ```bash
+# 当前仓库：原套件（含 F1～F10 回归）
 python3 -B -m unittest discover -s tests -v
+# 当前仓库：单独运行回归文件
 python3 -B -m unittest discover -s tests -p 'test_regressions.py' -v
+# 历史 R0 基线回放：导出后单独运行 regression_cases.py，预期 F1～F10 暴露失败
+TMP=$(mktemp -d)
+git archive 9e0224b | tar -x -C "$TMP"
+(cd "$TMP" && python3 -B -m unittest discover -s tests -p 'regression_cases.py' -v)
 ```
 
 在基线上原套件全通过，F1～F10 各有可解释的失败证据，F8 应能定位到未定义符号。服务启动失败、测试自身抛错或随机超时不算复现。按 R3 的性能样本记录读次数和字节数。用 `git status --short` 和 `git diff --cached --stat` 确认本阶段只改测试和必要的验收记录。
@@ -234,6 +240,8 @@ GetConversation、派发回执 ────────────────�
 - 在 `tests/test_install.py` 用临时 HOME 构造不同布局的安装快照。另在有 Git 历史的验收环境用 `git archive 5a31bfb` 导出旧版，先用旧脚本安装，再用新脚本升级或卸载。不要让仓库单测依赖 Git 历史。用清单中的命令从安装目录启动 Sidecar 和 Hook，从仓库外运行已安装 CLI。
 
 ### 5.4 R3 验收
+
+**实施结果（离线）。** R3 拆分、全文增量索引与 18/19/21 布局安装验证已完成；R0～R3 合计 218 项自动化测试通过，`test_regressions.py` 连续三次各 36 项通过，`bash -n scripts/install.sh` 和 `git diff --check` 通过。详细提交、规模、F1～F10、性能、安装与未验证项见[验证记录 §7](../validation.md#7-r0r3-缺陷修复与重构离线验收记录)。
 
 - 以 v1 契约和本方案修正后的 F1～F10 为准，其余行为对照基线逐一验证六个命令的帮助、JSON 成功与失败、非 JSON 输出、退出码、Neon High/XHigh、默认环境断言、跨页查询、分页全文和超时。忽略实例 ID、时钟等动态值，单独断言它们的格式及跨调用关系。故意绕过 CLI 直接发非法帧，仍须被拒绝且写入为零。
 - 重跑同会话抢发、新建和续发交错、提前 Stop、断线去重、不同会话并行、回执与失联竞态。每种顺序都核对实际写入次数和目标。项目配置扫描被屏障暂停时，其他已完成任务仍可查询。

@@ -21,6 +21,12 @@
 
 总量约 1,300–2,150 行，不计测试、打包脚本和文档。按最终归属统计一次，允许 P0/P1 先写后续文件中需要的最小函数。每阶段先用隔离测试验证，再做其真机检查。若暂时没有桌面权限，记录未验证项，可继续离线开发。只有 P3 的完整验收通过才可发布。
 
+## 实施现状（R3 后）
+
+P0～P3 与 R0～R3 已在仓库落地，运行代码为 `plugin/` 下 21 个文件。`protocol.py` 提供共享 v1 格式、校验和错误文案；`targets.py` 提供实例游标仓库与不阻塞事件循环的 `TargetService`；`sidecar.py` 只负责连接、生命周期、路由和依赖组装；`dispatch.py` 组合派发流程并调用 `tasks.TaskManager` 的同步登记、回执、回滚与占位方法；`evidence.py`/`decision.py`/`observer.py` 承担唯一事实解析、决策与观察循环；`transcript.py` 为每次读取维护全文增量索引。`scripts/install.sh` 当前安装 21 文件，并允许精确识别 18/19/21 文件完整历史布局用于升级或卸载。
+
+离线验证命令为 `python3 -B -m unittest discover -s tests -v`（隔离环境 218 项通过）和 `bash -n scripts/install.sh`；F1～F10、性能和安装布局证据见[验证记录 §7](../validation.md#7-r0r3-缺陷修复与重构离线验收记录)。**真机 A1～A9 尚未执行，不能视为首版发布验收通过。**
+
 ## 架构和不变量
 
 ```text

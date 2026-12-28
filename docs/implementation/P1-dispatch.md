@@ -130,3 +130,5 @@ printf '%s' '只回复 SEND-OK' | agy-bridge send --session "$SESSION_ID" --expe
 - `test_dispatch.py` 用模拟 HTTP 服务、替身进程和屏障检查请求体、argv、同 ID 冲突、两次并发续发、并行新建、窗口内抢发、先有通知后有回执、CLI 断开。每个可提交请求至多写一次。已受理后丢失响应不能补发。错误身份、未知模型拒绝和静默回退分别测试。
 - 创建与续发竞态测试用屏障控制顺序。让新会话先进入列表，续发预占后阻塞 `get`，先投递早到的 Stop，再放行创建回执，最后解除 `get` 阻塞。断言创建任务唯一绑定、通知仅归该任务、续发报 `busy`，`agentapi` 写入次数为 0。再交换两个响应的先后顺序，结论相同。
 - 真机检查 A1 的选择、A2 两个工作区、A3 的普通用户气泡、A5 的占位。核对列表、创建和续发返回的目标、投递事实及桌面可见性。记录 `agentapi` 的脱敏回执结构。两轮模型与结果回收留给 P2，失败恢复矩阵留给 P3。
+
+**R3 实施注记。** 最终实现中 `plugin/targets.py` 还包含按实例创建并持有 `limits`/`clock` 的 `CursorStore`、把配置扫描放入 `asyncio.to_thread` 的 `TargetService`（项目核实、跨页回退、精确环境校验和列表分页）；派发流程在 `plugin/dispatch.py` 的 `Dispatcher`，`sidecar.py` 只组装依赖与路由。任务登记、回执收口、回滚和占位变更仍由 `tasks.TaskManager` 的同步方法完成，目标导致的业务拒绝由 `Sidecar.dispatch` 统一转为协议错误。
