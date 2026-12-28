@@ -158,22 +158,6 @@ class RefreshResult:
     cursor: TranscriptCursor
     missing: bool = False
 
-    @property
-    def steps(self) -> list[dict]:
-        return self.rows
-
-    @property
-    def line_complete(self) -> bool:
-        return self.complete
-
-    @property
-    def next_cursor(self) -> TranscriptCursor:
-        return self.cursor
-
-    @property
-    def partial(self) -> bool:
-        return not self.complete
-
 
 def cursor_from_baseline(value: Baseline) -> TranscriptCursor:
     if value.file_name is None and value.dev is None and value.ino is None:

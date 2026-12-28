@@ -1050,9 +1050,9 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     type(self).refresh_calls += 1
                     return super().refresh(cursor)
 
-                def baseline(self):
+                def baseline(self, clear_witness=None):
                     type(self).baseline_calls += 1
-                    return super().baseline()
+                    return super().baseline(clear_witness)
 
                 def verify_cursor(self, cursor):
                     type(self).verify_calls += 1

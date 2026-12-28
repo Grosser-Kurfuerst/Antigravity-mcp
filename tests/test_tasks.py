@@ -163,7 +163,37 @@ class ReleaseWakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event.is_set())
         self.assertNotIn("c1", manager.slots)
         self.assertEqual(manager.session_activity["c1"], "clear")
+        self.assertNotIn("c1", manager.session_clear_witness)
         manager.detach_waiter(handle, event)
+
+        # 收紧 ClearWitness：裸游标或任意对象不得保存或补造归属。
+        for number, invalid in enumerate((
+                TranscriptCursor("c1"), object(),
+                ClearWitness("c2", "p1", None, TranscriptCursor("c1"))), 2):
+            next_id = manager.task_id(req(number))
+            next_record = manager.create_task(
+                next_id, "send", req(number), "p1", None, None, "x")
+            next_record.conversation_id = "c1"
+            manager.bind_slot(
+                "c1", next_id, started_ns=0, baseline=Baseline.empty("c1"),
+                inbox=StopInbox("c1", started_ns=0), activity="busy")
+            manager.release_slot(
+                "c1", next_id, activity="clear", clear_witness=invalid)
+            self.assertNotIn("c1", manager.session_clear_witness)
+            self.assertEqual(manager.session_activity["c1"], "clear")
+
+        clear = ClearWitness(
+            "c1", "p1", None, TranscriptCursor("c1"), full_witnesses=())
+        final_id = manager.task_id(req(8))
+        final_record = manager.create_task(
+            final_id, "send", req(8), "p1", None, None, "x")
+        final_record.conversation_id = "c1"
+        manager.bind_slot(
+            "c1", final_id, started_ns=0, baseline=Baseline.empty("c1"),
+            inbox=StopInbox("c1", started_ns=0), activity="busy")
+        manager.release_slot(
+            "c1", final_id, activity="clear", clear_witness=clear)
+        self.assertIs(manager.session_clear_witness["c1"], clear)
 
 
 class ManagerReceiptOwnershipTests(unittest.IsolatedAsyncioTestCase):

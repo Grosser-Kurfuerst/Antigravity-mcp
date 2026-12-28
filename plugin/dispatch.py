@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 
 import protocol
 from conversations import Conversation, WriteReceipt
@@ -14,7 +13,7 @@ from tasks import (
     snapshot,
     wait_task,
 )
-from transcript import Baseline, ClearWitness, TranscriptCursor, TranscriptError
+from transcript import Baseline, ClearWitness, TranscriptError
 
 
 class Dispatcher:
@@ -93,19 +92,6 @@ class Dispatcher:
             raise self._error("upstream_unavailable")
 
     @staticmethod
-    def _normalize_clear_witness(witness, conversation: Conversation):
-        if isinstance(witness, ClearWitness):
-            return witness
-        if isinstance(witness, TranscriptCursor):
-            return ClearWitness(
-                conversation_id=conversation.conversation_id,
-                project_id=conversation.project_id,
-                environment_id=conversation.environment_id,
-                cursor=witness,
-            )
-        return None
-
-    @staticmethod
     def _clear_witness_matches(witness: ClearWitness,
                                conversation: Conversation) -> bool:
         return (witness.conversation_id == conversation.conversation_id
@@ -114,16 +100,6 @@ class Dispatcher:
 
     def _drop_clear_witness(self, conversation_id: str) -> None:
         self.manager.drop_clear_witness(conversation_id)
-
-    @staticmethod
-    def _supports_clear_baseline(reader) -> bool:
-        method = getattr(reader, "baseline", None)
-        if not callable(method):
-            return False
-        try:
-            return "clear_witness" in inspect.signature(method).parameters
-        except (TypeError, ValueError):
-            return False
 
     async def start(self, args: dict, request_id: str, task_id: str) -> dict:
         project_id = args["project_id"]
@@ -257,9 +233,8 @@ class Dispatcher:
                 raise self._error("busy")
             if conversation.run_state != "RUN_STATE_IDLE":
                 raise self._error("activity_unknown")
-            raw_witness = self.manager.session_clear_witness.get(conversation_id)
-            witness = self._normalize_clear_witness(raw_witness, conversation)
-            if raw_witness is not None and witness is None:
+            witness = self.manager.session_clear_witness.get(conversation_id)
+            if witness is not None and not isinstance(witness, ClearWitness):
                 self._drop_clear_witness(conversation_id)
                 raise self._error("activity_unknown")
             if witness is not None and not self._clear_witness_matches(
@@ -268,23 +243,19 @@ class Dispatcher:
                 raise self._error("target_mismatch", extra={
                     "conversation_id": conversation_id})
             reader = self._reader_factory(conversation_id)
-            use_witness = witness is not None and self._supports_clear_baseline(reader)
             try:
                 async with self._read_semaphore:
                     self._ensure_reservation(reservation)
-                    if use_witness:
-                        baseline = await asyncio.to_thread(
-                            reader.baseline, clear_witness=witness)
-                    else:
-                        baseline = await asyncio.to_thread(reader.baseline)
+                    baseline = await asyncio.to_thread(
+                        reader.baseline, clear_witness=witness)
             except TaskError:
                 raise
             except TranscriptError as exc:
-                if use_witness:
+                if witness is not None:
                     self._drop_clear_witness(conversation_id)
                 raise self._error("activity_unknown", exc.message) from None
             except Exception:
-                if use_witness:
+                if witness is not None:
                     self._drop_clear_witness(conversation_id)
                 raise self._error("activity_unknown") from None
             self._ensure_reservation(reservation)
@@ -303,7 +274,7 @@ class Dispatcher:
             await self.targets.conversation_exists_allowed(
                 latest.project_id, latest.environment_id)
             self._ensure_reservation(reservation)
-            if use_witness and not self._clear_witness_matches(witness, latest):
+            if witness is not None and not self._clear_witness_matches(witness, latest):
                 self._drop_clear_witness(conversation_id)
                 raise self._error("target_mismatch", extra={
                     "conversation_id": conversation_id})
@@ -318,11 +289,11 @@ class Dispatcher:
             except TaskError:
                 raise
             except TranscriptError as exc:
-                if use_witness:
+                if witness is not None:
                     self._drop_clear_witness(conversation_id)
                 raise self._error("activity_unknown", exc.message) from None
             except Exception:
-                if use_witness:
+                if witness is not None:
                     self._drop_clear_witness(conversation_id)
                 raise self._error("activity_unknown") from None
             # 以下为无 await 的最终提交段：再次复核预占和全局 stale 后才登记任务/占位。
@@ -391,33 +362,24 @@ class Dispatcher:
 
     async def _session_clear_witness_valid(self,
                                            conversation: Conversation) -> bool:
-        conversation_id = conversation.conversation_id
-        raw_witness = self.manager.session_clear_witness.get(conversation_id)
-        witness = self._normalize_clear_witness(raw_witness, conversation)
-        if witness is None or not self._clear_witness_matches(witness, conversation):
+        cid = conversation.conversation_id
+        witness = self.manager.session_clear_witness.get(cid)
+        if (not isinstance(witness, ClearWitness)
+                or not self._clear_witness_matches(witness, conversation)):
             return False
         try:
-            reader = self._reader_factory(conversation_id)
-        except Exception:
-            return False
-        verify = getattr(reader, "verify_cursor", None)
-        if not callable(verify):
-            return False
-        try:
-            result = verify(witness.cursor)
-            if inspect.isawaitable(result):
-                result = await result
-            if result is not True:
-                return False
-            if witness.full_witnesses:
-                verify_full = getattr(reader, "verify_full_witness", None)
-                if not callable(verify_full):
+            reader = self._reader_factory(cid)
+            async with self._read_semaphore:
+                verified = await asyncio.to_thread(
+                    reader.verify_cursor, witness.cursor)
+                if verified is not True:
                     return False
-                for item in witness.full_witnesses:
-                    value = verify_full(item)
-                    if inspect.isawaitable(value):
-                        value = await value
-                    if value is not True:
+                if witness.full_witnesses:
+                    full_ok = await asyncio.to_thread(
+                        lambda: all(
+                            reader.verify_full_witness(item) is True
+                            for item in witness.full_witnesses))
+                    if not full_ok:
                         return False
             return True
         except Exception:
@@ -443,11 +405,10 @@ class Dispatcher:
             elif remembered == "clear":
                 # 旧 clear 仅在目标、主记录边界及全文指纹未变化时复用；不扫描全量历史。
                 # 文件追加或状态变化只影响本次展示，不丢弃边界证明，交给 send 路径核验旧前缀。
-                raw_witness = self.manager.session_clear_witness.get(
+                witness = self.manager.session_clear_witness.get(
                     args["conversation_id"])
-                witness = self._normalize_clear_witness(raw_witness, conversation)
-                if raw_witness is not None and (
-                        witness is None
+                if witness is not None and (
+                        not isinstance(witness, ClearWitness)
                         or not self._clear_witness_matches(witness, conversation)):
                     self._drop_clear_witness(args["conversation_id"])
                 if conversation.run_state != "RUN_STATE_IDLE":

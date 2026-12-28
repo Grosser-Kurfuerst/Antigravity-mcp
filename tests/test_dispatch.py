@@ -62,8 +62,9 @@ class FakeTranscript:
         self.calls = 0
         self.verified = 0
 
-    def baseline(self):
+    def baseline(self, clear_witness=None):
         self.calls += 1
+        self.clear_witness = clear_witness
         if self.baseline_error:
             raise TranscriptError("activity_unknown", self.baseline_error)
         value = baseline()
@@ -384,7 +385,8 @@ class SendStateAndRaceTests(BaseDispatchTest):
         with isolated_env(home):
             app = sidecar.Sidecar(
                 instance_id="a" * 32, get_conversation=fake_get,
-                send_message=fake_send, transcript_reader=lambda cid: FakeTranscript())
+                send_message=fake_send, transcript_reader=lambda cid: FakeTranscript(),
+                observer_factory=lambda *_: None)
             first = asyncio.create_task(app.dispatch(
                 "send", {"conversation_id": "c1", "prompt": "one"}, req(1)))
             await entered.wait()
@@ -566,7 +568,8 @@ class SendStateAndRaceTests(BaseDispatchTest):
             app = sidecar.Sidecar(
                 instance_id="a" * 32, get_conversation=fake_get,
                 create_conversation=fake_create, send_message=fake_send,
-                transcript_reader=lambda cid: FakeTranscript())
+                transcript_reader=lambda cid: FakeTranscript(),
+                observer_factory=lambda *_: None)
             status = await app.dispatch("status", {"conversation_id": "c1"}, req(1))
             self.assertEqual(status["active_task_id"], None)
             start_task = asyncio.create_task(app.dispatch(
@@ -601,7 +604,8 @@ class SendStateAndRaceTests(BaseDispatchTest):
                 with isolated_env(home):
                     app = sidecar.Sidecar(instance_id="a" * 32,
                                           create_conversation=fake_create,
-                                          transcript_reader=lambda cid: FakeTranscript())
+                                          transcript_reader=lambda cid: FakeTranscript(),
+                                          observer_factory=lambda *_: None)
                     task = asyncio.create_task(app.dispatch(
                         "start", {"project_id": "p1", "prompt": "x"}, req(1)))
                     await create_started.wait()
@@ -657,7 +661,8 @@ class DispatchSafetyTests(BaseDispatchTest):
         with isolated_env(home):
             app = sidecar.Sidecar(
                 instance_id="a" * 32, get_conversation=fake_get,
-                send_message=fake_send, transcript_reader=lambda cid: FakeTranscript())
+                send_message=fake_send, transcript_reader=lambda cid: FakeTranscript(),
+                observer_factory=lambda *_: None)
             error = await self.get_error(app.dispatch(
                 "send", {"conversation_id": "c1", "prompt": "x"}, req(1)))
             self.assertEqual(error.code, "target_mismatch")
@@ -690,6 +695,7 @@ class DispatchSafetyTests(BaseDispatchTest):
             app = sidecar.Sidecar(
                 instance_id="a" * 32, get_conversation=fake_get,
                 send_message=fake_send, transcript_reader=lambda cid: FakeTranscript(),
+                observer_factory=lambda *_: None,
                 limits=tasks.Limits(max_active_tasks=1, max_requests=10,
                                     max_cursors=2, cursor_idle_seconds=600.0))
             first = asyncio.create_task(app.dispatch(
@@ -750,7 +756,8 @@ class DispatchSafetyTests(BaseDispatchTest):
 
         with isolated_env(home):
             app = sidecar.Sidecar(instance_id="a" * 32, get_conversation=bad_get,
-                                  transcript_reader=lambda cid: FakeTranscript())
+                                  transcript_reader=lambda cid: FakeTranscript(),
+                                  observer_factory=lambda *_: None)
             with mock.patch.object(tasks, "LOGGER") as logger:
                 error = await self.get_error(app.dispatch(
                     "send", {"conversation_id": "c1", "prompt": "x"}, req(1)))
@@ -793,7 +800,8 @@ class ReceiptAndWriteTimingTests(BaseDispatchTest):
 
         app = sidecar.Sidecar(
             instance_id="a" * 32, get_conversation=fake_get,
-            send_message=fake_send, transcript_reader=ReaderFactory())
+            send_message=fake_send, transcript_reader=ReaderFactory(),
+            observer_factory=lambda *_: None)
         return home, app, get_calls, send_calls, reader
 
     def setUp(self):
@@ -958,7 +966,8 @@ class ReceiptAndWriteTimingTests(BaseDispatchTest):
             app = sidecar.Sidecar(
                 instance_id="a" * 32, get_conversation=fake_get,
                 send_message=fake_send,
-                transcript_reader=lambda cid: FakeTranscript())
+                transcript_reader=lambda cid: FakeTranscript(),
+                observer_factory=lambda *_: None)
             prompt = "行1\n\"引号\" `$HOME` ; | &"
             data = await app.dispatch(
                 "send", {"conversation_id": "c1", "prompt": prompt}, req(9))
@@ -1004,7 +1013,8 @@ class ReceiptAndWriteTimingTests(BaseDispatchTest):
             app2 = sidecar.Sidecar(
                 instance_id="b" * 32, get_conversation=get_p2,
                 send_message=send_never,
-                transcript_reader=lambda cid: FakeTranscript())
+                transcript_reader=lambda cid: FakeTranscript(),
+                observer_factory=lambda *_: None)
             error = await self.get_error(app2.dispatch(
                 "send", {"conversation_id": "c1", "prompt": "x"}, req(4)))
             self.assertEqual(error.code, "target_unverified")
@@ -1017,7 +1027,8 @@ class ReceiptAndWriteTimingTests(BaseDispatchTest):
             app3 = sidecar.Sidecar(
                 instance_id="c" * 32, get_conversation=archived,
                 send_message=send_never,
-                transcript_reader=lambda cid: FakeTranscript())
+                transcript_reader=lambda cid: FakeTranscript(),
+                observer_factory=lambda *_: None)
             error = await self.get_error(app3.dispatch(
                 "send", {"conversation_id": "c1", "prompt": "x"}, req(5)))
             self.assertEqual(error.code, "target_unavailable")
@@ -1052,7 +1063,8 @@ class ReceiptAndWriteTimingTests(BaseDispatchTest):
             app2 = sidecar.Sidecar(
                 instance_id="b" * 32, get_conversation=get_dup,
                 send_message=send_dup,
-                transcript_reader=lambda cid: FakeTranscript())
+                transcript_reader=lambda cid: FakeTranscript(),
+                observer_factory=lambda *_: None)
             error = await self.get_error(app2.dispatch(
                 "send", {"conversation_id": "c1", "prompt": "x"}, req(2)))
             self.assertEqual(error.code, "target_unverified")

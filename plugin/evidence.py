@@ -205,14 +205,6 @@ class EvidenceState:
     def input_steps(self) -> tuple[int, ...]:
         return tuple(self._input_steps_list)
 
-    @property
-    def input_main_row(self) -> dict | None:
-        if not self.input_unresolved:
-            return None
-        step = min(self.input_unresolved)
-        row = self.input_unresolved[step]
-        return dict(row) if isinstance(row, dict) else None
-
     def copy(self) -> "EvidenceState":
         clone = EvidenceState.__new__(EvidenceState)
         for name, value in self.__dict__.items():

@@ -132,7 +132,7 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
             class SlowReader:
                 def __init__(self, cid):
                     self.cid = cid
-                def baseline(self):
+                def baseline(self, clear_witness=None):
                     return Baseline.empty(self.cid)
                 def verify_unchanged(self, value):
                     return None
@@ -147,6 +147,20 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
                             active[0] -= 1
                     current = cursor if isinstance(cursor, TranscriptCursor) else TranscriptCursor(self.cid)
                     return RefreshResult([], True, current, False)
+                def capture_full_index(self):
+                    return (None, [], set())
+                def restore_full_index(self, snapshot):
+                    return None
+                def reset_full_witnesses(self):
+                    return None
+                def full_witnesses(self):
+                    return ()
+                def verify_full_witness(self, witness):
+                    return True
+                def verify_full_prefixes(self, witnesses, trusted=None):
+                    return True
+                def verify_cursor(self, cursor):
+                    return isinstance(cursor, TranscriptCursor) and cursor.file_name is None
 
             async def fake_get(cid):
                 return conversations.Conversation(cid, "p1", "w1", "RUN_STATE_IDLE", ())

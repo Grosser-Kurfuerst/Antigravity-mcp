@@ -105,8 +105,6 @@ class Sidecar:
             reader = self._reader_factory(record.conversation_id)
         except Exception:
             return None
-        if not callable(getattr(reader, "refresh", None)):
-            return None
         source = (inbox if self._activity_source_factory is None
                   else self._activity_source_factory(record, slot, inbox))
         observer = Observation(

@@ -134,14 +134,6 @@ class StopInbox:
             self._ready.clear()
         return activity
 
-    def pop_ready(self) -> list[Activity]:
-        items: list[Activity] = []
-        while True:
-            item = self.pop_nowait()
-            if item is None:
-                return items
-            items.append(item)
-
     async def next_activity(self) -> Activity:
         """按顺序消费一次；等待被取消时不清空已排队的信号。"""
         while True:
@@ -150,11 +142,6 @@ class StopInbox:
                 return item
             self._ready.clear()
             await self._ready.wait()
-
-    async def wait_ready(self) -> None:
-        await self._ready.wait()
-
-
 
 
 @dataclass
@@ -227,18 +214,10 @@ class Observation:
 
     # ---------- 异步读取封装 ----------
 
-    async def _reader_call(self, name: str, *args):
-        method = getattr(self.reader, name, None)
-        if method is None:
-            raise TranscriptError("activity_unknown", "记录适配器不支持该操作。")
-        semaphore = self.read_semaphore
-        if semaphore is None:
-            if inspect.iscoroutinefunction(method):
-                return await method(*args)
+    async def _reader_call(self, method, *args):
+        if self.read_semaphore is None:
             return await asyncio.to_thread(method, *args)
-        async with semaphore:
-            if inspect.iscoroutinefunction(method):
-                return await method(*args)
+        async with self.read_semaphore:
             return await asyncio.to_thread(method, *args)
 
     async def _getter_call(self):
@@ -250,7 +229,7 @@ class Observation:
     async def _read_full_row(self, row: dict):
         try:
             full = await self._reader_call(
-                "read_full", row.get("step_index"), row)
+                self.reader.read_full, row.get("step_index"), row)
         except TranscriptError as exc:
             code = "resource_limit" if exc.code == "resource_limit" else "result_incomplete"
             return None, code
@@ -258,75 +237,35 @@ class Observation:
             return None, "result_incomplete"
         return full, None
 
-    def _reset_full_witnesses(self) -> None:
-        reset = getattr(self.reader, "reset_full_witnesses", None)
-        if callable(reset):
-            try:
-                reset()
-            except Exception:
-                pass
-
-    def _current_full_witnesses(self) -> tuple:
-        getter = getattr(self.reader, "full_witnesses", None)
-        if not callable(getter):
-            return ()
-        try:
-            return tuple(getter() or ())
-        except Exception:
-            return ()
-
     async def _verify_full_witnesses(self, exact: tuple, stored: tuple) -> bool:
-        verifier = getattr(self.reader, "verify_full_witness", None)
-        if not callable(verifier):
-            return True
         for witness in exact:
             try:
-                value = await self._reader_call("verify_full_witness", witness)
+                value = await self._reader_call(
+                    self.reader.verify_full_witness, witness)
             except Exception:
                 return False
             if value is not True:
                 return False
-        prefix = getattr(self.reader, "verify_full_prefix", None)
-        if not callable(prefix):
-            return True
+        witnesses = tuple(stored)
+        witnesses += tuple(witness for witness in exact if witness not in witnesses)
         trusted: dict[int, str] = {}
-        for witness in stored:
-            pairs = getattr(witness, "step_digests", ()) or ()
+        for witness in witnesses:
+            pairs = witness.step_digests
             if not isinstance(pairs, tuple):
                 continue
             for item in pairs:
                 if (isinstance(item, tuple) and len(item) == 2
                         and type(item[0]) is int and isinstance(item[1], str)):
                     trusted[item[0]] = item[1]
-        accepts_trusted = True
-        try:
-            params = list(inspect.signature(prefix).parameters.values())
-            accepts_trusted = len(params) >= 2
-        except (TypeError, ValueError):
-            accepts_trusted = True
         pending = [witness for witness in stored if witness not in exact]
         if not pending:
             return True
-        batch_verify = getattr(self.reader, "verify_full_prefixes", None)
-        if callable(batch_verify):
-            try:
-                value = await self._reader_call(
-                    "verify_full_prefixes", pending, trusted)
-            except Exception:
-                return False
-            return value is True
-        for witness in pending:
-            try:
-                if accepts_trusted:
-                    value = await self._reader_call(
-                        "verify_full_prefix", witness, trusted)
-                else:
-                    value = await self._reader_call("verify_full_prefix", witness)
-            except Exception:
-                return False
-            if value is not True:
-                return False
-        return True
+        try:
+            value = await self._reader_call(
+                self.reader.verify_full_prefixes, pending, trusted)
+        except Exception:
+            return False
+        return value is True
 
     def _discard_full_candidate(self, cand: ObservationState) -> None:
         """全文文件指纹失效时撤销全文推导事实并恢复原步骤待补项。"""
@@ -501,11 +440,8 @@ class Observation:
         return changed, max_invalidation
 
     async def _read_cycle(self, version: int):
-        capture_index = getattr(self.reader, "capture_full_index", None)
-        restore_index = getattr(self.reader, "restore_full_index", None)
-        index_snapshot = capture_index() if callable(capture_index) else None
-        can_restore = callable(restore_index) and index_snapshot is not None
-        self._reset_full_witnesses()
+        index_snapshot = self.reader.capture_full_index()
+        self.reader.reset_full_witnesses()
         cand = self.state.copy()
         base_step = self.state.last_step
         self._incorporate_staged_stops(cand, explicit=True)
@@ -513,7 +449,7 @@ class Observation:
         cycle_rows: list[dict] = []
         row_invalidation: tuple[int | None, bool] = (None, False)
         try:
-            result = await self._reader_call("refresh", self.state.cursor)
+            result = await self._reader_call(self.reader.refresh, self.state.cursor)
         except TranscriptError as exc:
             if exc.code == "resource_limit":
                 cand.evidence.sticky_resource_limit = True
@@ -524,19 +460,16 @@ class Observation:
             cand.history_changed = True
             result = None
         if result is not None:
-            cand.transcript_missing = bool(getattr(result, "missing", False))
-            complete = bool(getattr(result, "complete", True))
+            cand.transcript_missing = result.missing
+            complete = result.complete
             cand.partial_line = not complete and not cand.transcript_missing
             if not cand.transcript_missing:
-                new_cursor = getattr(result, "cursor", None)
-                if isinstance(new_cursor, TranscriptCursor):
-                    cand.cursor = new_cursor
-                rows = list(getattr(result, "rows", getattr(result, "steps", [])) or [])
+                cand.cursor = result.cursor
+                rows = list(result.rows)
                 cycle_rows = rows
                 rows_new = bool(rows)
                 row_invalidation = await self._apply_rows(cand, rows)
-                if isinstance(cand.cursor, TranscriptCursor):
-                    cand.evidence.advance_boundary(cand.cursor.last_step)
+                cand.evidence.advance_boundary(cand.cursor.last_step)
                 resolved, resolved_invalidation = await self._resolve_pending(cand)
                 rows_new = rows_new or resolved
                 if resolved_invalidation is not None:
@@ -544,16 +477,14 @@ class Observation:
                     if max_invalidation is None or resolved_invalidation > max_invalidation:
                         max_invalidation = resolved_invalidation
                     row_invalidation = (max_invalidation, unbounded)
-                if (isinstance(cand.cursor, TranscriptCursor)
-                        and getattr(self.reader, "verify_cursor", None) is not None):
-                    try:
-                        verified = await self._reader_call("verify_cursor", cand.cursor)
-                    except Exception:
-                        verified = False
-                    if not verified:
-                        if can_restore:
-                            restore_index(index_snapshot)
-                        return None
+                try:
+                    verified = await self._reader_call(
+                        self.reader.verify_cursor, cand.cursor)
+                except Exception:
+                    verified = False
+                if not verified:
+                    self.reader.restore_full_index(index_snapshot)
+                    return None
         else:
             cand.partial_line = False
 
@@ -606,7 +537,7 @@ class Observation:
             cand, explicit=True, after_rows=True,
             rows=cycle_rows, base_step=base_step,
             row_invalidation=row_invalidation)
-        current_witnesses = tuple(self._current_full_witnesses())
+        current_witnesses = tuple(self.reader.full_witnesses())
         if current_witnesses:
             merged = list(cand.full_witnesses)
             for witness in current_witnesses:
@@ -616,18 +547,15 @@ class Observation:
         if not await self._verify_full_witnesses(
                 current_witnesses, tuple(cand.full_witnesses)):
             self._discard_full_candidate(cand)
-            if can_restore:
-                restore_index(index_snapshot)
-        if (result is not None and not cand.transcript_missing
-                and isinstance(cand.cursor, TranscriptCursor)
-                and getattr(self.reader, "verify_cursor", None) is not None):
+            self.reader.restore_full_index(index_snapshot)
+        if result is not None and not cand.transcript_missing:
             try:
-                verified = await self._reader_call("verify_cursor", cand.cursor)
+                verified = await self._reader_call(
+                    self.reader.verify_cursor, cand.cursor)
             except Exception:
                 verified = False
             if not verified:
-                if can_restore:
-                    restore_index(index_snapshot)
+                self.reader.restore_full_index(index_snapshot)
                 return None
         return {
             "candidate": cand,
@@ -640,7 +568,7 @@ class Observation:
             "verified_target": verified_target,
             "version": version,
             "full_witnesses": tuple(cand.full_witnesses),
-            "index_snapshot": index_snapshot if can_restore else None,
+            "index_snapshot": index_snapshot,
         }
 
     # ---------- 证据与调度 ----------
@@ -790,9 +718,8 @@ class Observation:
             if self.slot.version != version:
                 if isinstance(result, dict):
                     snapshot = result.get("index_snapshot")
-                    restore_index = getattr(self.reader, "restore_full_index", None)
-                    if snapshot is not None and callable(restore_index):
-                        restore_index(snapshot)
+                    if snapshot is not None:
+                        self.reader.restore_full_index(snapshot)
                 boundary = self.state.last_step
                 if isinstance(result, dict):
                     candidate = result.get("candidate")

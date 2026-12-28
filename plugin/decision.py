@@ -23,12 +23,6 @@ NEEDS_INPUT_REASONS = frozenset({
     "APPROVAL_REQUIRED",
 })
 KNOWN_STOP_REASONS = frozenset({"NO_TOOL_CALL", "USER_CANCELED"}) | FAILURE_REASONS
-MISSING_REASONS = frozenset({
-    "missing_stop",
-    "result_incomplete",
-    "input_unverified",
-    "unknown_termination",
-})
 REJECTION_REASONS = frozenset({
     "initial_rejected", "first_input_rejected", "rejected",
 })

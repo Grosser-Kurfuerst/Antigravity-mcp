@@ -84,13 +84,11 @@ class TaskRecord:
     baseline: Baseline | None = None
     input_step: int | None = None
     reply_step: int | None = None
-    result: dict | None = None
     result_text: str | None = None
     run_state: str | None = None
     last_observed_at: str | None = None
     stale: bool = False
     pending_background: int | None = None
-    notify_task_id: str | None = None
 
 
 @dataclass
@@ -182,8 +180,6 @@ def snapshot(record: TaskRecord, *, offset: int = 0, limit: int = 4096) -> dict:
                 "truncated": truncated,
                 "next_offset": end if truncated else None,
             }
-        elif record.result is not None:
-            data["result"] = record.result
     return data
 
 
@@ -238,7 +234,7 @@ class TaskManager:
         self.create_windows: dict[str, CreateWindow] = {}
         self.known_conversations: dict[str, int] = {}
         self.session_activity: dict[str, str] = {}
-        self.session_clear_witness: dict[str, object] = {}
+        self.session_clear_witness: dict[str, ClearWitness] = {}
         self.result_bytes_used = 0
         self._result_reservations: dict[str, int] = {}
         self._orphan_waiters: dict[str, set] = {}
@@ -672,7 +668,6 @@ class TaskManager:
             record.input_step = None
             record.reply_step = None
             record.result_text = None
-            record.result = None
             record.last_observed_at = self.timestamp()
             slot.activity = "unknown"
             self.bump_slot(slot)
@@ -688,7 +683,6 @@ class TaskManager:
             record.input_step = None
             record.reply_step = None
             record.result_text = None
-            record.result = None
             slot.activity = "unknown"
             self._wake_waiters(record.task_id)
             self.release_slot(conversation_id, record.task_id)
@@ -809,7 +803,7 @@ class TaskManager:
 
     def release_slot(self, conversation_id: str, task_id: str, *,
                      activity: str | None = None,
-                     clear_witness: object | None = None) -> None:
+                     clear_witness: ClearWitness | None = None) -> None:
         slot = self.slots.get(conversation_id)
         if slot is not None and slot.task_id == task_id:
             self.slots.pop(conversation_id, None)
@@ -819,17 +813,10 @@ class TaskManager:
                 self.inboxes.pop(conversation_id, None)
             if activity is not None:
                 self.session_activity[conversation_id] = activity
-                if activity == "clear" and isinstance(clear_witness, ClearWitness):
-                    self.session_clear_witness[conversation_id] = clear_witness
-                elif activity == "clear" and isinstance(clear_witness, TranscriptCursor):
-                    record = self.tasks.get(task_id)
-                    self.session_clear_witness[conversation_id] = ClearWitness(
-                        conversation_id=conversation_id,
-                        project_id=record.project_id if record is not None else None,
-                        environment_id=record.environment_id if record is not None else None,
-                        cursor=clear_witness,
-                    )
-                elif activity == "clear" and clear_witness is not None:
+                if (activity == "clear"
+                        and isinstance(clear_witness, ClearWitness)
+                        and clear_witness.conversation_id == conversation_id
+                        and isinstance(clear_witness.cursor, TranscriptCursor)):
                     self.session_clear_witness[conversation_id] = clear_witness
                 else:
                     self.session_clear_witness.pop(conversation_id, None)
@@ -984,11 +971,9 @@ class TaskManager:
                     self.result_bytes_used += size
                     record.result_text = result_text
                     record.reply_step = reply_step
-                    record.result = None
         if state != "completed":
             record.reply_step = None
             record.result_text = None
-            record.result = None
         record.state = state
         record.reason = reason
         if state in TERMINAL_TASK_STATES:
@@ -1035,7 +1020,6 @@ class TaskManager:
         record.reason = "internal_error"
         record.reply_step = None
         record.result_text = None
-        record.result = None
         record.actual_model = None
         slot.activity = "unknown"
         self.session_activity[cid] = "unknown"

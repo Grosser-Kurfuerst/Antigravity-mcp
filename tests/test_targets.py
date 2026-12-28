@@ -33,6 +33,17 @@ def config(pid, name="", environments=None):
     return value
 
 
+def projects_via_service(**args):
+    async def unused(*_args, **_kwargs):
+        raise AssertionError("项目分页不应访问上游会话")
+    async def call():
+        service = targets.TargetService(
+            get_conversation=unused, list_conversations=unused,
+            store=targets.CursorStore())
+        return await service.projects(args)
+    return asyncio.run(call())
+
+
 class TargetCatalogTests(unittest.TestCase):
     def test_projects_listing_sorting_defaults_and_partial(self):
         with tempfile.TemporaryDirectory() as td:
@@ -43,7 +54,7 @@ class TargetCatalogTests(unittest.TestCase):
             write_project_config(home, "p4.json", config("p4", "两环境", [("w2", "二"), ("w1", "一")]))
             write_project_config(home, "broken.json", "{bad")
             with isolated_env(home):
-                data = targets.projects(page_size=20)
+                data = projects_via_service(page_size=20)
             self.assertEqual(data["coverage"], "partial")
             self.assertEqual(data["reason"], "invalid_config")
             self.assertIsNone(data["next_cursor"])
@@ -70,7 +81,7 @@ class TargetCatalogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             with isolated_env(home):
-                data = targets.projects()
+                data = projects_via_service()
             self.assertEqual(data["items"], [])
             self.assertEqual(data["coverage"], "partial")
             self.assertEqual(data["reason"], "config_unavailable")
@@ -79,7 +90,7 @@ class TargetCatalogTests(unittest.TestCase):
             write_project_config(home, "b.json", config("dup", "乙"))
             write_project_config(home, "ok.json", config("ok", "正常"))
             with isolated_env(home):
-                data = targets.projects()
+                data = projects_via_service()
                 self.assertEqual([item["project_id"] for item in data["items"]], ["ok"])
                 self.assertEqual(data["coverage"], "partial")
                 self.assertIn("duplicate_project_id", data["reason"])
@@ -87,7 +98,7 @@ class TargetCatalogTests(unittest.TestCase):
                     targets.verify_target("dup", None)
                 self.assertEqual(ctx.exception.code, "target_unverified")
                 with self.assertRaises(targets.TargetError) as ctx:
-                    targets.projects(project_id="dup")
+                    projects_via_service(project_id="dup")
                 self.assertEqual(ctx.exception.code, "target_unverified")
 
 
@@ -214,15 +225,24 @@ class CursorAndTargetDispatchTests(unittest.IsolatedAsyncioTestCase):
 
                 second = await app.dispatch("projects", {"page_size": 2}, "7" * 32)
                 next_token = second["next_cursor"]
-                (home / ".gemini" / "config" / "projects" / "p3.json").unlink()
-                third = await app.dispatch("projects", {"page_size": 2, "cursor": next_token}, "8" * 32)
-                self.assertEqual([item["project_id"] for item in third["items"]], ["p4"])
+                projects_dir = home / ".gemini" / "config" / "projects"
+                (projects_dir / "p3.json").unlink()
+                (projects_dir / "p4.json").unlink()
+                write_project_config(home, "p6.json", config("p6", "项目6"))
+                write_project_config(home, "broken.json", "{bad")
+                third = await app.dispatch(
+                    "projects", {"page_size": 2, "cursor": next_token}, "8" * 32)
+                self.assertEqual(third["items"], [])
                 self.assertEqual(third["coverage"], "partial")
-                self.assertEqual(third["reason"], "project_disappeared")
+                self.assertEqual(third["reason"], "invalid_config,project_disappeared")
                 self.assertIsNotNone(third["next_cursor"])
                 fourth = await app.dispatch(
                     "projects", {"page_size": 2, "cursor": third["next_cursor"]}, "9" * 32)
                 self.assertEqual([item["project_id"] for item in fourth["items"]], ["p5"])
+                self.assertEqual(fourth["coverage"], "partial")
+                self.assertEqual(fourth["reason"], "invalid_config")
+                self.assertIsNone(fourth["next_cursor"])
+                self.assertNotIn("p6", json.dumps(fourth))
 
     async def test_sessions_cursor_filtering_empty_page_disappear_and_fallback(self):
         with tempfile.TemporaryDirectory() as td:

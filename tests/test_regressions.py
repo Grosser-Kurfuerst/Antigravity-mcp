@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from helpers import (
     MockUpstream,
@@ -56,6 +57,7 @@ import conversations
 import tasks as tasks_module
 import sidecar
 import tasks
+import transcript
 
 
 def cfg(pid="p1", env="w1"):
@@ -1185,6 +1187,47 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                                 (recovered["state"], recovered["result"]["text"]),
                                 ("completed", full_text))
                             self.assertNotIn("c1", h.app.manager.slots)
+
+        for failure in ("false", "raise"):
+            with self.subTest(batch_failure=failure), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                with isolated_env(home), backoff():
+                    async with ReplayHarness(home) as h:
+                        task_id = await self._start_task(h, "批量核验失败")
+                        user = [make_user_input(0, "批量核验失败")]
+                        append_main_rows(home, "c1", user)
+                        append_full_rows(home, "c1", user)
+                        await h.sync(task_id)
+                        main_reply = make_truncated_row(make_reply(1, full_text), 12)
+                        full_reply = make_reply(1, full_text)
+                        append_main_rows(home, "c1", [main_reply])
+                        append_full_rows(home, "c1", [full_reply])
+                        await h.sync(task_id)
+                        self.assertEqual((await h.status(task_id))["state"], "verifying")
+                        append_full_rows(home, "c1", [
+                            make_reply(1, "冲突旧正文__" + "旧" * 80 + "__冲突结尾")])
+                        calls = []
+
+                        def fail_batch(_self, _witnesses, _trusted=None):
+                            calls.append(1)
+                            if failure == "raise":
+                                raise RuntimeError("batch verification failed")
+                            return False
+
+                        with mock.patch.object(
+                                transcript.TranscriptReader, "verify_full_prefixes",
+                                fail_batch):
+                            await h.stop(fully_idle=True)
+                            await h.sync(task_id)
+                            blocked = await h.finish_budget(task_id)
+                        self.assertGreaterEqual(len(calls), 1)
+                        self.assertEqual(
+                            (blocked["state"], blocked["reason"]),
+                            ("uncertain", "result_incomplete"))
+                        self.assert_no_reply_fields(blocked)
+                        self.assertEqual(
+                            [c for c in h.commits if c["task_id"] == task_id
+                             and c.get("state") == "completed"], [])
 
     async def test_f7_invalidated_full_notice_restores_pending_and_never_revives(self):
         full_finish = make_background_finish(3, "c1", 2)

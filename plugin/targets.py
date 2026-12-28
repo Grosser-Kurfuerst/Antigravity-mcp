@@ -210,61 +210,36 @@ def environment_allowed(project_id: str, environment_id: str | None, *,
     return any(env["environment_id"] == environment_id for env in item["environments"])
 
 
-def projects(project_id: str | None = None, page_size: int = 20, cursor: str | None = None,
-             *, catalog: Catalog | None = None, store: CursorStore | None = None) -> dict:
-    """同步项目分页辅助；调用方需要游标时显式提供实例级 store。"""
-    if cursor is not None:
-        if store is None:
-            raise TargetError("invalid_cursor", "游标无效或已失效，请从第一页重新查询。")
-        entry = store.get(cursor, "projects", project_id, page_size)
-        ids = list(entry.data.get("ids", []))
-        offset = entry.data.get("offset", 0)
-        current = load_catalog()
-        items: list[dict] = []
-        disappeared = False
-        for pid in ids[offset:offset + page_size]:
-            item = current.items.get(pid)
-            if item is None:
-                disappeared = True
-                continue
-            items.append(dict(item))
-        next_offset = offset + len(ids[offset:offset + page_size])
-        coverage = current.coverage
-        reasons = []
-        if current.reason:
-            reasons.append(current.reason)
-        if disappeared:
-            coverage = "partial"
-            reasons.append("project_disappeared")
-        next_cursor = None
-        if next_offset < len(ids):
-            next_cursor = store.create("projects", project_id, page_size,
-                                       {"ids": ids, "offset": next_offset})
-        result = {"items": items, "coverage": coverage, "next_cursor": next_cursor}
-        if reasons:
-            result["reason"] = ",".join(reasons)
-        return result
-    current = catalog or load_catalog()
-    if project_id is not None:
-        if project_id in current.conflicts:
-            raise TargetError("target_unverified", "不能查询存在冲突的项目配置。")
-        item = current.items.get(project_id)
+def _project_page(catalog: Catalog, store: CursorStore, ids: list[str],
+                  offset: int, page_size: int,
+                  project_id: str | None) -> dict:
+    """按首页固定的 ID 序列切片，用最新目录取值并推进偏移与游标。"""
+    slice_ids = ids[offset:offset + page_size]
+    items: list[dict] = []
+    disappeared = False
+    for pid in slice_ids:
+        item = catalog.items.get(pid)
         if item is None:
-            raise TargetError("target_unverified", "无法核实目标项目。")
-        ids = [project_id]
-    else:
-        ids = list(current.order)
-    page_ids = ids[:page_size]
-    items = [dict(current.items[pid]) for pid in page_ids]
-    next_cursor = None
-    if page_size < len(ids):
-        if store is None:
-            store = CursorStore()
-        next_cursor = store.create("projects", project_id, page_size,
-                                   {"ids": ids, "offset": page_size})
-    result = {"items": items, "coverage": current.coverage, "next_cursor": next_cursor}
-    if current.reason:
-        result["reason"] = current.reason
+            disappeared = True
+            continue
+        items.append(dict(item))
+    next_offset = offset + len(slice_ids)
+    coverage = catalog.coverage
+    reasons = [catalog.reason] if catalog.reason else []
+    if disappeared:
+        coverage = "partial"
+        reasons.append("project_disappeared")
+    result = {
+        "items": items,
+        "coverage": coverage,
+        "next_cursor": None,
+    }
+    if next_offset < len(ids):
+        result["next_cursor"] = store.create(
+            "projects", project_id, page_size,
+            {"ids": list(ids), "offset": next_offset})
+    if reasons:
+        result["reason"] = ",".join(reasons)
     return result
 
 
@@ -353,35 +328,10 @@ class TargetService:
         cursor = args.get("cursor")
         if cursor is not None:
             entry = self.store.get(cursor, "projects", project_id, page_size)
-            ids = list(entry.data.get("ids", []))
-            offset = entry.data.get("offset", 0)
             current = await self.load_catalog()
-            items: list[dict] = []
-            disappeared = False
-            for pid in ids[offset:offset + page_size]:
-                item = current.items.get(pid)
-                if item is None:
-                    disappeared = True
-                    continue
-                items.append(dict(item))
-            next_offset = offset + len(ids[offset:offset + page_size])
-            coverage = current.coverage
-            reasons = []
-            if current.reason:
-                reasons.append(current.reason)
-            if disappeared:
-                coverage = "partial"
-                reasons.append("project_disappeared")
-            next_cursor = None
-            if next_offset < len(ids):
-                next_cursor = self.store.create(
-                    "projects", project_id, page_size,
-                    {"ids": ids, "offset": next_offset})
-            result = {"items": items, "coverage": coverage,
-                      "next_cursor": next_cursor}
-            if reasons:
-                result["reason"] = ",".join(reasons)
-            return result
+            return _project_page(
+                current, self.store, list(entry.data.get("ids", [])),
+                entry.data.get("offset", 0), page_size, project_id)
         catalog = await self.load_catalog()
         if project_id is not None:
             if project_id in catalog.conflicts:
@@ -394,8 +344,10 @@ class TargetService:
                     "next_cursor": None,
                     "reason": reason,
                 }
-        return projects(project_id, page_size, None,
-                        catalog=catalog, store=self.store)
+            ids = [project_id]
+        else:
+            ids = list(catalog.order)
+        return _project_page(catalog, self.store, ids, 0, page_size, project_id)
 
     async def sessions(self, args: dict) -> dict:
         project_id = args["project_id"]
