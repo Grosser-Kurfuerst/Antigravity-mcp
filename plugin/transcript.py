@@ -494,6 +494,7 @@ class TranscriptReader:
                 witness.mtime_ns, witness.digest,
                 tuple(sorted(expected.items())),
                 info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                info.st_ctime_ns,
             )
             if self._last_prefix_verify is not None and self._last_prefix_verify[0] == key:
                 return self._last_prefix_verify[1]

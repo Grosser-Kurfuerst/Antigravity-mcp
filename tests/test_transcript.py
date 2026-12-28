@@ -670,6 +670,32 @@ class FullIndexPerformanceTests(unittest.TestCase):
             self.assertEqual(reader2.read_full(1, new_main2[1])["content"],
                              "z" * 8200)
 
+    def test_multiple_stored_prefixes_verify_in_one_stream_and_detect_conflict(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            main_path, full_path, main_rows, _ = write_long_rounds(home, 4)
+            reader = transcript.TranscriptReader("c1", root=home)
+            reader.read_full(1, main_rows[1])
+            witness_one = reader.full_witness()
+            self.assertIsNotNone(witness_one)
+            append_full_rows(home, "c1", [make_reply(8, "第一次追加")])
+            reader.read_full(8, None)
+            witness_two = reader.full_witness()
+            self.assertIsNotNone(witness_two)
+            self.assertGreater(witness_two.size, witness_one.size)
+            current_size = full_path.stat().st_size
+            with _measure_file_reads({"full": full_path}) as counts:
+                self.assertTrue(reader.verify_full_prefixes(
+                    [witness_one, witness_two]))
+            self.assertLessEqual(counts["full_bytes_read"], current_size)
+            append_full_rows(home, "c1", [make_reply(1, "冲突副本")])
+            with _measure_file_reads({"full": full_path}) as counts:
+                self.assertFalse(reader.verify_full_prefixes(
+                    [witness_one, witness_two],
+                    {1: witness_one.step_digests[0][1]}))
+            self.assertLessEqual(
+                counts["full_bytes_read"], full_path.stat().st_size)
+
     def test_write_precheck_bytes_reported_separately_and_reader_index_released(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
