@@ -5,9 +5,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import (ReplayHarness, append_full_rows, append_main_rows,
+from helpers import (ReplayHarness, append_full_rows, append_main_rows, append_rows,
                      isolated_env, make_background_finish, make_background_start,
-                     make_reply, make_truncated_row, make_user_input)
+                     make_canceled_tool, make_reply, make_tool_planner,
+                     make_truncated_row, make_user_input)
 import tasks
 from decision import Activity
 
@@ -33,6 +34,51 @@ class QueueSource:
 
 
 class ActivityAndCloseTests(unittest.IsolatedAsyncioTestCase):
+    async def tick(self, h, seconds):
+        self.assertEqual(h.wait_records[-1]["deadline"] - h.clock(), seconds)
+        seq = h.wait_seq
+        h.clock.advance(seconds)
+        await h.wait_until(lambda: h.wait_seq > seq or not h.app.manager.slots,
+                           "定时观察没有推进")
+
+    async def test_poll_backoff_reset_and_stop_interrupt(self):
+        with tempfile.TemporaryDirectory() as td, isolated_env(Path(td)):
+            async with ReplayHarness(Path(td), run_state="RUN_STATE_RUNNING",
+                                     initial_rows=[make_user_input(0, "观察任务")]) as h:
+                task_id = await start_task(h)
+                await h.wait_until(lambda: h.obs_waiting, "首次检查未完成")
+                for seconds in (1, 2, 4, 8, 32):
+                    await self.tick(h, seconds)
+                await h.sync(task_id)  # 无新证据的唤醒不重置退避。
+                append_rows(h.home, h.cid, [make_tool_planner(1)])
+                await self.tick(h, 32)
+                for seconds in (1, 2, 4, 8):
+                    await self.tick(h, seconds)
+                self.assertEqual(h.wait_records[-1]["deadline"] - h.clock(), 32)
+                h.run_state = "RUN_STATE_IDLE"
+                append_rows(h.home, h.cid, [make_reply(2, "完成")])
+                await h.stop()
+                await h.wait_until(lambda: not h.app.manager.slots, "Hook 未唤醒长间隔观察")
+                self.assertEqual((await h.status(task_id))["result"]["text"], "完成")
+
+    async def test_missing_stop_and_cancel_keep_fast_verification(self):
+        for canceled in (False, True):
+            with self.subTest(canceled=canceled), tempfile.TemporaryDirectory() as td, isolated_env(Path(td)):
+                tail = make_canceled_tool(1) if canceled else make_reply(1, "完成")
+                async with ReplayHarness(Path(td), initial_rows=[
+                        make_user_input(0, "观察任务"), tail]) as h:
+                    task_id = await start_task(h)
+                    await h.wait_until(lambda: h.obs_waiting, "没有进入复查")
+                    for delay in ((0.25,) if canceled else (0.25, 0.5, 1, 2, 4)):
+                        await self.tick(h, delay)
+                    record = h.app.manager.tasks[task_id]
+                    if canceled:
+                        self.assertEqual((record.state, record.reason), ("canceled", "canceled_step"))
+                        self.assertFalse(h.app.manager.slots)
+                    else:
+                        self.assertEqual((record.state, record.reason), ("uncertain", "missing_stop"))
+                        self.assertEqual(h.wait_records[-1]["deadline"] - h.clock(), 32)
+
     async def test_custom_next_activity_source_drives_observation_and_settles_once(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

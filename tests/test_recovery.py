@@ -6,16 +6,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
-from helpers import (BIN, MockUpstream, append_rows, isolated_env, make_env,
+from helpers import (fast_observation, BIN, MockUpstream, append_rows, isolated_env, make_env,
                      make_reply, make_user_input, read_recorded_args, run_cli,
                      run_hook, simple_history, single_json, start_sidecar,
                      stop_process, wait_sidecar_ready, write_agentapi_script,
                      write_project_config, write_transcript)
 
 import conversations
-import observer
 import sidecar
 import tasks
 from hook import Stop
@@ -74,7 +72,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                     "created", "new1", None, True,
                     conversations.Conversation("new1", "p1", "w1", "RUN_STATE_IDLE", ()))
 
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, get_conversation=fake_get,
@@ -134,7 +132,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                         "upstream_unavailable", conversations.UPSTREAM_MESSAGE)
                 return conversations.Conversation(cid, "p1", "w1", "RUN_STATE_IDLE", ())
 
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, create_conversation=fake_create,
@@ -197,7 +195,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                     project = "p2" if variant == "mismatch" else "p1"
                     return conversations.Conversation(cid, project, "w1", "RUN_STATE_IDLE", ())
 
-                with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+                with fast_observation():
                     with isolated_env(home):
                         app = sidecar.Sidecar(
                             instance_id="a" * 32, create_conversation=fake_create,
@@ -265,7 +263,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                     conversations.Conversation(cid, project_id, environment_id,
                                                "RUN_STATE_IDLE", ()))
 
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, get_conversation=fake_get,
@@ -345,7 +343,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
             limits = tasks.Limits(max_active_tasks=1, max_requests=64,
                                   max_cursors=2, cursor_idle_seconds=600.0)
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, get_conversation=fake_get,
@@ -453,7 +451,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 send_calls.append((cid, prompt))
                 return conversations.WriteReceipt("accepted", cid, None, True)
 
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, get_conversation=fake_get,
@@ -541,7 +539,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                     conversations.Conversation(cid, project_id, environment_id,
                                                "RUN_STATE_IDLE", ()))
 
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, get_conversation=fake_get,

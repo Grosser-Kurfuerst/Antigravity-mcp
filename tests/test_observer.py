@@ -6,16 +6,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
-from helpers import (MockUpstream, append_rows, isolated_env, make_reply,
+from helpers import (fast_observation, MockUpstream, append_rows, isolated_env, make_reply,
                      make_user_input, read_recorded_args, run_cli, run_hook,
                      single_json, simple_history, start_sidecar, stop_process,
                      wait_sidecar_ready, write_agentapi_script,
                      write_project_config, write_transcript)
 
 import conversations
-import observer
 import sidecar
 import transcript
 from hook import Stop
@@ -301,7 +299,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                  "status": "DONE", "model": "gemini-4-neon-high", "content": "全部通过"},
             ]
             write_transcript(home, "c1", augmented[:4])  # 步骤 0..3 已落盘
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = self.make_app(home)
                     started = await app.dispatch("start", {
@@ -346,7 +344,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
             write_transcript(home, "c1", [make_user_input(0, "运行测试")])
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = self.make_app(home)
                     started = await app.dispatch("start", {
@@ -673,7 +671,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     "accepted", conversation_id, None, True)
 
             prompt = "冲突屏障任务"
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = self.make_app(
                         home, get_conversation=fake_get, send_receipt=fake_send)
@@ -748,7 +746,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     "accepted", conversation_id, None, True)
 
             prompt = "先认领再冲突"
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = self.make_app(
                         home, get_conversation=fake_get, send_receipt=fake_send)
@@ -817,7 +815,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     # 首个输入不匹配：不得跳过并认领后面同文输入，也不升级投递。
                     app = self.make_app(home, cid="c2")
@@ -889,7 +887,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
             write_project_config(home, "p1.json", cfg())
             rows = sample_rows()
             write_transcript(home, "c1", rows[:4])
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = self.make_app(home)
                     started = await app.dispatch("start", {
@@ -971,7 +969,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
             write_transcript(home, "c1", [make_user_input(0, "新后台")])
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = self.make_app(home)
                     task = await app.dispatch("start", {
@@ -1042,7 +1040,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                 send_calls.append((cid, prompt))
                 return conversations.WriteReceipt("accepted", cid, None, True)
 
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, get_conversation=fake_get,
@@ -1148,7 +1146,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     return conversations.WriteReceipt(
                         "accepted", cid, None, True)
 
-                with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+                with fast_observation():
                     with isolated_env(home):
                         cursor = transcript.TranscriptReader("c1").refresh().cursor
                         witness = transcript.ClearWitness(
@@ -1233,7 +1231,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
             write_project_config(home, "p1.json", cfg())
             write_transcript(home, "c1", [
                 make_user_input(0, "超限"), make_reply(1, "123456")])
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     from tasks import Limits
                     app = self.make_app(home, limits=Limits(max_result_bytes=5))
@@ -1255,7 +1253,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = self.make_app(home, cid="c1")
                     write_transcript(home, "c1", sample_rows()[:2])
@@ -1354,7 +1352,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
             token = "secret-token-sensitive"
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home, {"ANTIGRAVITY_CSRF_TOKEN": token}):
                     app = self.make_app(home, cid="c1")
                     write_transcript(home, "c1", [

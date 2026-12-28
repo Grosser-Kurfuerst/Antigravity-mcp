@@ -18,6 +18,7 @@ import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugin"
@@ -620,6 +621,13 @@ def append_rows(home: Path, cid: str, rows: list[dict], *,
     """先追加主记录；full_rows=None 复用主记录，显式空列表表示暂无全文。"""
     append_main_rows(home, cid, rows)
     append_full_rows(home, cid, rows if full_rows is None else full_rows)
+
+
+def fast_observation():
+    """缩短使用真实时钟的集成测试，保留两套退避各自的检查次数。"""
+    import limits
+    return mock.patch.multiple(limits, POLL_BACKOFF=(0.01,) * len(limits.POLL_BACKOFF),
+                               VERIFY_BACKOFF=(0.01,) * len(limits.VERIFY_BACKOFF))
 
 
 class ControlledClock:

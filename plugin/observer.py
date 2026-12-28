@@ -38,8 +38,7 @@ from transcript import (
 )
 
 LOGGER = logging.getLogger(__name__)
-BACKOFF = limits.BACKOFF
-MAX_MISSING_CHECKS = 5
+MAX_MISSING_CHECKS = len(limits.VERIFY_BACKOFF)
 
 MAX_PENDING_EVENTS = limits.MAX_PENDING_EVENTS
 MAX_SEEN_EVENTS = limits.MAX_SEEN_EVENTS
@@ -183,7 +182,8 @@ class Observation:
         self.get_conversation = get_conversation
         self.read_semaphore = read_semaphore
         self.clock = manager.clock if clock is None else clock
-        self.backoff = tuple(BACKOFF if backoff is None else backoff)
+        self.poll_backoff = limits.POLL_BACKOFF if backoff is None else tuple(backoff)
+        self.verify_backoff = limits.VERIFY_BACKOFF if backoff is None else tuple(backoff)
         baseline = record.baseline if isinstance(record.baseline, Baseline) else None
         cursor = (cursor_from_baseline(baseline) if baseline is not None
                   else TranscriptCursor(record.conversation_id))
@@ -633,7 +633,6 @@ class Observation:
     def _stamp(self, cand: ObservationState, run_state: str | None,
                fresh_idle: bool, budget_failed: bool, *,
                observed_mismatch: bool, history_invalid: bool) -> tuple:
-        record = self.record
         facts = cand.evidence
         return (
             cand.last_step,
@@ -643,7 +642,6 @@ class Observation:
             cand.observed_idle,
             cand.tool_after_stop,
             self.event_gap,
-            record.delivery,
             facts.input_step,
             facts.input_first_seen,
             facts.input_unverified,
@@ -761,8 +759,7 @@ class Observation:
                 cand, run_state, fresh_idle, budget_failed,
                 observed_mismatch=observed_mismatch,
                 history_invalid=history_invalid)
-            if stamp != self.last_stamp:
-                self.last_stamp = stamp
+            if (stamp, self.record.delivery) != self.last_stamp:
                 self.retries_done = 0
                 self.retry_at = None
                 self.poll_count = 0
@@ -781,6 +778,8 @@ class Observation:
                 stale=stale, target_mismatch=target_mismatch,
                 history_changed=history_invalid)
             decision = decide(base_evidence, policy)
+            # 本轮确认输入也会更新 delivery，只有外部回执应重置下一轮计时。
+            self.last_stamp = (stamp, decision.delivery)
 
             models_allowed = not (
                 receipt_pending or target_blocked or history_invalid)
@@ -893,26 +892,24 @@ class Observation:
             now = self.clock()
             if decision.recheck == RECHECK_MISSING:
                 if self.retry_at is None:
-                    index = min(self.retries_done, len(self.backoff) - 1)
-                    self.retry_at = now + self.backoff[index]
+                    index = min(self.retries_done, len(self.verify_backoff) - 1)
+                    self.retry_at = now + self.verify_backoff[index]
             elif decision.recheck == RECHECK_CANCEL:
                 if self.retry_at is None:
-                    self.retry_at = now + self.backoff[0]
+                    self.retry_at = now + self.verify_backoff[0]
             else:
                 self.retry_at = None
             if self.retry_at is not None:
                 deadline = self.retry_at
             elif decision.recheck == RECHECK_UNKNOWN:
-                deadline = now + self.backoff[-1]
+                deadline = now + self.poll_backoff[-1]
             else:
-                index = min(self.poll_count, len(self.backoff) - 1)
-                deadline = now + self.backoff[index]
+                index = min(self.poll_count, len(self.poll_backoff) - 1)
+                deadline = now + self.poll_backoff[index]
             outcome = await self._wait_change(deadline)
             if outcome == "time":
                 if self.retry_at is None:
                     self.poll_count += 1
-            else:
-                self.poll_count = 0
 
     async def run(self) -> None:
         pump = asyncio.create_task(

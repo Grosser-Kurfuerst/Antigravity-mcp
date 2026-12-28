@@ -4,15 +4,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
-from helpers import (ControlledClock, append_full_rows, append_main_rows,
+from helpers import (fast_observation, ControlledClock, append_full_rows, append_main_rows,
                      append_rows, isolated_env, make_reply, make_user_input,
                      simple_history, write_project_config, write_transcript)
 
 import conversations
 import ipc
-import observer
 import sidecar
 from hook import Stop
 
@@ -56,7 +54,7 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
             write_transcript(home, "c1", simple_history("c1"))
             clock = ControlledClock(1000.0)
             send_calls = []
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = self.make_app(home, clock=clock,
                                         send_calls=send_calls)
@@ -122,7 +120,7 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
             write_transcript(home, "c1", simple_history("c1"))
             sock_path = home / "control-test.sock"
             send_calls = []
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = self.make_app(home, send_calls=send_calls)
                     sent = await app.dispatch("send", {
@@ -246,7 +244,7 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
             write_transcript(home, "c1", simple_history("c1"))
             write_transcript(home, "c2", simple_history("c2"))
             send_calls = []
-            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+            with fast_observation():
                 with isolated_env(home):
                     app = self.make_app(home, send_calls=send_calls)
                     sent1 = await app.dispatch("send", {
