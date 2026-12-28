@@ -615,6 +615,13 @@ def append_full_rows(home: Path, cid: str, rows: list[dict]) -> None:
     _write_jsonl(full, rows, append=True)
 
 
+def append_rows(home: Path, cid: str, rows: list[dict], *,
+                full_rows: list[dict] | None = None) -> None:
+    """先追加主记录；full_rows=None 复用主记录，显式空列表表示暂无全文。"""
+    append_main_rows(home, cid, rows)
+    append_full_rows(home, cid, rows if full_rows is None else full_rows)
+
+
 class ControlledClock:
     def __init__(self, start: float = 1000.0):
         self.value = float(start)
@@ -769,8 +776,6 @@ class ReplayHarness:
         try:
             reader = self.app._reader_factory(record.conversation_id)
         except Exception:
-            return None
-        if not callable(getattr(reader, "refresh", None)):
             return None
         source = (inbox if self._activity_source_factory is None
                   else self._activity_source_factory(record, slot, inbox))

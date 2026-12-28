@@ -1,13 +1,12 @@
 import asyncio
-import json
 import secrets
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from helpers import (ReplayHarness, isolated_env, make_reply, make_user_input,
-                     append_full_rows, append_main_rows, simple_history,
+from helpers import (ReplayHarness, append_rows, isolated_env, make_reply,
+                     make_tool_planner, make_user_input, simple_history,
                      write_long_rounds, write_project_config, write_transcript)
 
 import conversations
@@ -24,39 +23,6 @@ def req(number: int) -> str:
 
 def cfg(pid="p1"):
     return {"id": pid, "name": "项目"}
-
-
-def append_rows(home: Path, cid: str, rows: list[dict]) -> None:
-    logs = home / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    with open(logs / "transcript.jsonl", "a", encoding="utf-8") as stream:
-        for row in rows:
-            stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-    # 将完整记录与主记录保持一致（本测试无截断）。
-    with open(logs / "transcript_full.jsonl", "a", encoding="utf-8") as stream:
-        for row in rows:
-            stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-
-
-def input_row(step: int, text: str) -> dict:
-    return {
-        "step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
-        "status": "DONE", "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>",
-    }
-
-
-def tool_row(step: int, model: str) -> dict:
-    return {
-        "step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE",
-        "status": "DONE", "model": model, "tool_calls": [{"name": "run_command"}],
-    }
-
-
-def reply_row(step: int, model: str, text: str) -> dict:
-    return {
-        "step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE",
-        "status": "DONE", "model": model, "content": text,
-    }
 
 
 class SnapshotOrderTests(unittest.IsolatedAsyncioTestCase):
@@ -89,9 +55,9 @@ class SnapshotOrderTests(unittest.IsolatedAsyncioTestCase):
                     "conversation_id": "c1", "prompt": "第一轮",
                     "model": "neon-high",
                 }, req(1))
-                rows1 = [input_row(2, "第一轮")]
-                rows1 += [tool_row(step, "gemini-4-neon-high") for step in range(3, 12)]
-                rows1.append(reply_row(12, "gemini-4-neon-high", "第一轮结果"))
+                rows1 = [make_user_input(2, "第一轮")]
+                rows1 += [make_tool_planner(step, "gemini-4-neon-high") for step in range(3, 12)]
+                rows1.append(make_reply(12, "第一轮结果", model="gemini-4-neon-high"))
                 append_rows(home, "c1", rows1)
                 self.assertTrue(await stop_at("c1"))
                 waited1 = await app.dispatch("wait", {
@@ -107,9 +73,9 @@ class SnapshotOrderTests(unittest.IsolatedAsyncioTestCase):
                     "conversation_id": "c1", "prompt": "第二轮",
                     "model": "neon-xhigh",
                 }, req(3))
-                rows2 = [input_row(13, "第二轮")]
-                rows2 += [tool_row(step, "gemini-4-neon-xhigh") for step in range(14, 18)]
-                rows2.append(reply_row(18, "gemini-4-neon-xhigh", "第二轮结果"))
+                rows2 = [make_user_input(13, "第二轮")]
+                rows2 += [make_tool_planner(step, "gemini-4-neon-xhigh") for step in range(14, 18)]
+                rows2.append(make_reply(18, "第二轮结果", model="gemini-4-neon-xhigh"))
                 append_rows(home, "c1", rows2)
                 self.assertTrue(await stop_at("c1"))
                 waited2 = await app.dispatch("wait", {
@@ -135,8 +101,8 @@ class SnapshotOrderTests(unittest.IsolatedAsyncioTestCase):
 
                 # 晚到的新轮次、人工插话与文件改写不改旧任务快照。
                 append_rows(home, "c1", [
-                    input_row(19, "人工插话"),
-                    reply_row(20, "gemini-4-neon-high", "人工回复"),
+                    make_user_input(19, "人工插话"),
+                    make_reply(20, "人工回复", model="gemini-4-neon-high"),
                 ])
                 await asyncio.sleep(0.05)
                 again = await app.dispatch("status", {"task_id": first["task_id"]}, req(7))
@@ -481,8 +447,7 @@ class BaselineRetentionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(h.app.manager.tasks[first_id].baseline)
                     rows = [make_user_input(64, "第一轮续发"),
                             make_reply(65, "第一轮结果")]
-                    append_main_rows(home, "c1", rows)
-                    append_full_rows(home, "c1", rows)
+                    append_rows(home, "c1", rows)
                     await h.sync(first_id)
                     await h.stop(fully_idle=True)
                     await h.sync(first_id)
@@ -498,8 +463,7 @@ class BaselineRetentionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(h.app.manager.tasks[second_id].baseline)
                     rows = [make_user_input(66, "第二轮续发"),
                             make_reply(67, "第二轮结果")]
-                    append_main_rows(home, "c1", rows)
-                    append_full_rows(home, "c1", rows)
+                    append_rows(home, "c1", rows)
                     await h.sync(second_id)
                     await h.stop(fully_idle=True)
                     await h.sync(second_id)

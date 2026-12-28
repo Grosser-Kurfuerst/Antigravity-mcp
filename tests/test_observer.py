@@ -8,9 +8,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import (MockUpstream, isolated_env, read_recorded_args, run_cli,
-                     run_hook, single_json, simple_history, start_sidecar,
-                     stop_process, wait_sidecar_ready, write_agentapi_script,
+from helpers import (MockUpstream, append_rows, isolated_env, make_reply,
+                     make_user_input, read_recorded_args, run_cli, run_hook,
+                     single_json, simple_history, start_sidecar, stop_process,
+                     wait_sidecar_ready, write_agentapi_script,
                      write_project_config, write_transcript)
 
 import conversations
@@ -51,32 +52,6 @@ def sample_rows(cid="c1", prompt="运行测试"):
         {"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE",
          "status": "DONE", "model": "gemini-4-neon-high", "content": "3 项测试通过"},
     ]
-
-
-def input_row(step, text):
-    return {"step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
-            "status": "DONE", "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>"}
-
-
-def reply_row(step, text, model="gemini-4-neon-high"):
-    return {"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE",
-            "status": "DONE", "model": model, "content": text}
-
-
-def append_rows(home, cid, rows, *, full_rows=None):
-    logs = home / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    with open(logs / "transcript.jsonl", "a", encoding="utf-8") as stream:
-        for row in rows:
-            stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-    full = rows if full_rows is None else full_rows
-    with open(logs / "transcript_full.jsonl", "a", encoding="utf-8") as stream:
-        for row in full:
-            stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-
-
-def overwrite_rows(home, cid, rows, full_rows=None):
-    write_transcript(home, cid, rows, full_rows=full_rows)
 
 
 class DecideTests(unittest.TestCase):
@@ -370,7 +345,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
-            write_transcript(home, "c1", [input_row(0, "运行测试")])
+            write_transcript(home, "c1", [make_user_input(0, "运行测试")])
             with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     app = self.make_app(home)
@@ -382,7 +357,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                         app, started["task_id"],
                         lambda d: d["state"] == "verifying" and d.get("input_step") == 0)
                     self.assertNotIn("result", state)
-                    append_rows(home, "c1", [reply_row(1, "延迟落盘回复")])
+                    append_rows(home, "c1", [make_reply(1, "延迟落盘回复")])
                     waited = await app.dispatch("wait", {
                         "task_id": started["task_id"], "timeout_seconds": 2}, req(2))
                     self.assertEqual(waited["state"], "completed")
@@ -393,7 +368,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
-            write_transcript(home, "c1", [input_row(0, "运行测试"), reply_row(1, "旧答案")])
+            write_transcript(home, "c1", [make_user_input(0, "运行测试"), make_reply(1, "旧答案")])
             entered = asyncio.Event()
             release = asyncio.Event()
             calls = [0]
@@ -412,7 +387,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     "prompt": "运行测试"}, req(1))
                 await asyncio.wait_for(entered.wait(), 2)
                 # 读取会话状态期间追加额外输入并注入 Stop，版本变化必须丢弃候选。
-                append_rows(home, "c1", [input_row(2, "人工插话")])
+                append_rows(home, "c1", [make_user_input(2, "人工插话")])
                 await self.stop(app)
                 release.set()
                 state = await self.wait_for(
@@ -423,7 +398,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("c1", app.manager.slots)
                 self.assertGreaterEqual(calls[0], 2)
                 # 旧 Stop 在输入边界无法证明结束，不提前放行；补收尾回复与新 Stop 才释放。
-                append_rows(home, "c1", [reply_row(3, "收尾回复")])
+                append_rows(home, "c1", [make_reply(3, "收尾回复")])
                 await self.stop(app)
                 await self.wait_for(
                     app, started["task_id"],
@@ -465,8 +440,8 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     "conversation_id": "c1", "prompt": "回执前完成"}, req(1)))
                 await asyncio.wait_for(send_entered.wait(), 2)
                 append_rows(home, "c1", [
-                    input_row(2, "回执前完成"),
-                    reply_row(3, "提前完成的结果"),
+                    make_user_input(2, "回执前完成"),
+                    make_reply(3, "提前完成的结果"),
                 ])
                 await self.stop(app)
                 await asyncio.wait_for(observed.wait(), 2)
@@ -541,8 +516,8 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     "conversation_id": "c1", "prompt": "未知后可恢复"}, req(1)))
                 await asyncio.wait_for(send_entered.wait(), 2)
                 append_rows(home, "c1", [
-                    input_row(2, "未知后可恢复"),
-                    reply_row(3, "匹配恢复的结果"),
+                    make_user_input(2, "未知后可恢复"),
+                    make_reply(3, "匹配恢复的结果"),
                 ])
                 await self.stop(app)
                 await asyncio.wait_for(observed.wait(), 2)
@@ -608,8 +583,8 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                             "conversation_id": "c1", "prompt": "冲突场景"}, req(1)))
                         await asyncio.wait_for(send_entered.wait(), 2)
                         append_rows(home, "c1", [
-                            input_row(2, "冲突场景"),
-                            reply_row(3, "不应交付的正文"),
+                            make_user_input(2, "冲突场景"),
+                            make_reply(3, "不应交付的正文"),
                         ])
                         await self.stop(app)
                         await asyncio.wait_for(observed.wait(), 2)
@@ -713,8 +688,8 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(accepted["delivery"], "accepted")
                     if change_main_record:
                         append_rows(home, "c1", [
-                            input_row(2, prompt),
-                            reply_row(3, "不应交付的正文"),
+                            make_user_input(2, prompt),
+                            make_reply(3, "不应交付的正文"),
                         ])
                     await self.stop(app)
                     get_gate.set()
@@ -784,7 +759,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     send_gate.set()
                     accepted = await asyncio.wait_for(send_task, 2)
                     self.assertEqual(accepted["delivery"], "accepted")
-                    append_rows(home, "c1", [input_row(2, prompt)])
+                    append_rows(home, "c1", [make_user_input(2, prompt)])
                     claimed = await self.wait_for(
                         app, task_id, lambda d: d.get("input_step") == 2)
                     self.assertEqual(claimed["state"], "verifying")
@@ -846,7 +821,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                 with isolated_env(home):
                     # 首个输入不匹配：不得跳过并认领后面同文输入，也不升级投递。
                     app = self.make_app(home, cid="c2")
-                    rows = [input_row(0, "其他内容"), input_row(1, "运行测试")]
+                    rows = [make_user_input(0, "其他内容"), make_user_input(1, "运行测试")]
                     write_transcript(home, "c2", rows)
                     created = await app.dispatch("start", {
                         "project_id": "p1", "environment_id": "w1",
@@ -891,7 +866,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     # start 的 created_only 在有匹配输入和 Stop 后升级并完成。
                     app4 = self.make_app(home, cid="c5")
                     write_transcript(home, "c5", [
-                        input_row(0, "运行测试"), reply_row(1, "升级成功")])
+                        make_user_input(0, "运行测试"), make_reply(1, "升级成功")])
                     upgraded = await app4.dispatch("start", {
                         "project_id": "p1", "environment_id": "w1",
                         "prompt": "运行测试"}, req(6))
@@ -924,7 +899,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     await self.wait_for(
                         app, started["task_id"],
                         lambda d: d["state"] == "running")
-                    append_rows(home, "c1", [input_row(4, "人工插话")])
+                    append_rows(home, "c1", [make_user_input(4, "人工插话")])
                     state = await self.wait_for(
                         app, started["task_id"],
                         lambda d: d["reason"] == "ambiguous_input")
@@ -933,11 +908,11 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("result", state)
                     await self.stop(app, fully_idle=False)
                     append_rows(home, "c1", [
-                        reply_row(5, "人工回复"),
+                        make_reply(5, "人工回复"),
                         {"step_index": 6, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
                          "status": "DONE",
                          "content": '<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=c1/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id "c1/task-2" finished with result:\n</SYSTEM_MESSAGE>'},
-                        reply_row(7, "最终结果"),
+                        make_reply(7, "最终结果"),
                     ])
                     state = await self.wait_for(
                         app, started["task_id"],
@@ -958,8 +933,8 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     sent = await app.dispatch("send", {
                         "conversation_id": "c1", "prompt": "下一轮"}, req(3))
                     self.assertEqual(sent["delivery"], "accepted")
-                    append_rows(home, "c1", [input_row(8, "下一轮")])
-                    append_rows(home, "c1", [reply_row(9, "新轮结果")])
+                    append_rows(home, "c1", [make_user_input(8, "下一轮")])
+                    append_rows(home, "c1", [make_reply(9, "新轮结果")])
                     await self.stop(app)
                     waited = await app.dispatch("wait", {
                         "task_id": sent["task_id"], "timeout_seconds": 2}, req(4))
@@ -977,7 +952,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     source = OnlySource()
                     app2 = self.make_app(home, cid="c2", activity_source=source)
                     write_transcript(home, "c2", [
-                        input_row(0, "只有空原因"), reply_row(1, "不能交付")])
+                        make_user_input(0, "只有空原因"), make_reply(1, "不能交付")])
                     task2 = await app2.dispatch("start", {
                         "project_id": "p1", "environment_id": "w1",
                         "prompt": "只有空原因"}, req(5))
@@ -995,7 +970,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
-            write_transcript(home, "c1", [input_row(0, "新后台")])
+            write_transcript(home, "c1", [make_user_input(0, "新后台")])
             with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     app = self.make_app(home)
@@ -1020,7 +995,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                         {"step_index": 2, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
                          "status": "DONE",
                          "content": '<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=c1/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id "c1/task-1" finished with result:\n</SYSTEM_MESSAGE>'},
-                        reply_row(3, "新后台后的回复"),
+                        make_reply(3, "新后台后的回复"),
                     ])
                     missing = await self.wait_for(
                         app, task["task_id"],
@@ -1078,7 +1053,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                             "conversation_id": "c1", "prompt": "第一轮"}, req(1))
                         self.assertEqual(sent["delivery"], "accepted")
                         append_rows(home, "c1", [
-                            input_row(2, "第一轮"), reply_row(3, "第一轮回复")])
+                            make_user_input(2, "第一轮"), make_reply(3, "第一轮回复")])
                         await self.stop(app, "c1")
                         done = await self.wait_for(
                             app, sent["task_id"], lambda d: d["state"] == "completed")
@@ -1099,12 +1074,12 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
 
                         # 桌面继续新一轮并加入未结束后台与进度，服务仍报告 IDLE。
                         append_rows(home, "c1", [
-                            input_row(4, "桌面新一轮"),
+                            make_user_input(4, "桌面新一轮"),
                             {"step_index": 5, "source": "MODEL", "type": "GENERIC",
                              "status": "RUNNING",
                              "content": "Tool is running as a background task "
                                         "with task id: c1/task-5\nTask Description: new"},
-                            reply_row(6, "进度"),
+                            make_reply(6, "进度"),
                         ])
                         CountingReader.refresh_calls = 0
                         CountingReader.baseline_calls = 0
@@ -1257,7 +1232,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
             write_transcript(home, "c1", [
-                input_row(0, "超限"), reply_row(1, "123456")])
+                make_user_input(0, "超限"), make_reply(1, "123456")])
             with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     from tasks import Limits
@@ -1329,7 +1304,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                         "conversation_id": "c2"}, req(5))
                     self.assertEqual(session["activity"], "clear")
                     append_rows(home, "c2", [
-                        input_row(4, "取消后的收尾轮"), reply_row(5, "取消后的收尾回复")])
+                        make_user_input(4, "取消后的收尾轮"), make_reply(5, "取消后的收尾回复")])
                     sent = await app2.dispatch("send", {
                         "conversation_id": "c2", "prompt": "取消后下一轮"}, req(6))
                     self.assertEqual(sent["delivery"], "accepted")
@@ -1337,10 +1312,10 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     # 单个工具取消后继续正常回复，不得误报取消。
                     app3 = self.make_app(home, cid="c3")
                     rows = [
-                        input_row(0, "取消后继续"),
+                        make_user_input(0, "取消后继续"),
                         {"step_index": 1, "source": "MODEL", "type": "GENERIC",
                          "status": "CANCELED", "content": "canceled tool"},
-                        reply_row(2, "继续完成"),
+                        make_reply(2, "继续完成"),
                     ]
                     write_transcript(home, "c3", rows)
                     task3 = await app3.dispatch("start", {
@@ -1355,7 +1330,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     # 无 Stop 的末尾取消步骤：复查一致后报 canceled_step。
                     app4 = self.make_app(home, cid="c4")
                     rows4 = [
-                        input_row(0, "取消"),
+                        make_user_input(0, "取消"),
                         {"step_index": 1, "source": "MODEL", "type": "GENERIC",
                          "status": "CANCELED", "content": "canceled tool"},
                     ]
@@ -1383,8 +1358,8 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                 with isolated_env(home, {"ANTIGRAVITY_CSRF_TOKEN": token}):
                     app = self.make_app(home, cid="c1")
                     write_transcript(home, "c1", [
-                        input_row(0, "敏感结果"),
-                        reply_row(1, f"结果是 {token}"),
+                        make_user_input(0, "敏感结果"),
+                        make_reply(1, f"结果是 {token}"),
                     ])
                     task = await app.dispatch("start", {
                         "project_id": "p1", "environment_id": "w1",
@@ -1405,7 +1380,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     # 缺失 Stop：五次退避后 uncertain missing_stop，补 Stop 后恢复完成。
                     app2 = self.make_app(home, cid="c2")
                     write_transcript(home, "c2", [
-                        input_row(0, "缺 Stop"), reply_row(1, "恢复结果")])
+                        make_user_input(0, "缺 Stop"), make_reply(1, "恢复结果")])
                     task2 = await app2.dispatch("start", {
                         "project_id": "p1", "environment_id": "w1",
                         "prompt": "缺 Stop"}, req(3))
@@ -1428,7 +1403,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     app3 = self.make_app(home, cid="c3")
                     full_recovered = "补读完整开头__" + "补" * 60 + "__补读完整结尾"
                     main = [
-                        input_row(0, "截断补读"),
+                        make_user_input(0, "截断补读"),
                         {"step_index": 1, "source": "MODEL",
                          "type": "PLANNER_RESPONSE", "status": "DONE",
                          "model": "gemini-4-neon-high",
@@ -1463,14 +1438,14 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     # 历史变化：uncertain / history_changed，不交付正文。
                     app4 = self.make_app(home, cid="c4")
                     write_transcript(home, "c4", [
-                        input_row(0, "历史"), reply_row(1, "旧正文")])
+                        make_user_input(0, "历史"), make_reply(1, "旧正文")])
                     task4 = await app4.dispatch("start", {
                         "project_id": "p1", "environment_id": "w1",
                         "prompt": "历史"}, req(7))
                     await self.wait_for(app4, task4["task_id"],
                                         lambda d: d.get("input_step") == 0)
-                    overwrite_rows(home, "c4", [
-                        input_row(0, "历史"), reply_row(1, "被替换")])
+                    write_transcript(home, "c4", [
+                        make_user_input(0, "历史"), make_reply(1, "被替换")])
                     changed = await self.wait_for(
                         app4, task4["task_id"],
                         lambda d: d["reason"] == "history_changed")

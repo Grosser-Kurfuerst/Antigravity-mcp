@@ -8,8 +8,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import (MockControlServer, isolated_env, run_cli, simple_history,
-                     single_json, write_project_config, write_transcript)
+from helpers import (MockControlServer, append_rows, isolated_env, make_reply,
+                     make_user_input, run_cli, simple_history, single_json,
+                     write_project_config, write_transcript)
 
 import conversations
 import ipc
@@ -29,25 +30,6 @@ def req(number: int) -> str:
 def cfg(pid="p1", env="w1"):
     return {"id": pid, "name": "项目", "environments": {
         "environments": [{"id": env, "name": env}]}}
-
-
-def input_row(step, text):
-    return {"step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
-            "status": "DONE", "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>"}
-
-
-def reply_row(step, text, model="gemini-4-neon-high"):
-    return {"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE",
-            "status": "DONE", "model": model, "content": text}
-
-
-def append_rows(home, cid, rows):
-    logs = home / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    for name in ("transcript.jsonl", "transcript_full.jsonl"):
-        with open(logs / name, "a", encoding="utf-8") as stream:
-            for row in rows:
-                stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
 class LimitTests(unittest.IsolatedAsyncioTestCase):
@@ -246,7 +228,7 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(create_calls, [])
 
                         append_rows(home, "c1", [
-                            input_row(2, "轮一"), reply_row(3, "12345")])
+                            make_user_input(2, "轮一"), make_reply(3, "12345")])
                         await self.stop(app, "c1")
                         done = await self.wait_for(
                             app, first["task_id"], lambda d: d["state"] == "completed")
@@ -260,7 +242,7 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(send_calls, ["c1", "c2"])
                         self.assertEqual(app.manager.reserved_result_bytes(), 6)
                         append_rows(home, "c2", [
-                            input_row(2, "轮二"), reply_row(3, "67890")])
+                            make_user_input(2, "轮二"), make_reply(3, "67890")])
                         await self.stop(app, "c2")
                         done2 = await self.wait_for(
                             app, second["task_id"], lambda d: d["state"] == "completed")
@@ -299,7 +281,7 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
                         sent = await app.dispatch("send", {
                             "conversation_id": "c5", "prompt": "超限"}, req(1))
                         append_rows(home, "c5", [
-                            input_row(2, "超限"), reply_row(3, "123456")])
+                            make_user_input(2, "超限"), make_reply(3, "123456")])
                         await self.stop(app, "c5")
                         limited = await self.wait_for(
                             app, sent["task_id"],
@@ -380,13 +362,13 @@ class EscapeAndPrivacyTests(unittest.IsolatedAsyncioTestCase):
                         sent = await app.dispatch("send", {
                             "conversation_id": "c2", "prompt": "工具令牌"}, req(2))
                         append_rows(home, "c2", [
-                            input_row(2, "工具令牌"),
+                            make_user_input(2, "工具令牌"),
                             {"step_index": 3, "source": "MODEL",
                              "type": "PLANNER_RESPONSE", "status": "DONE",
                              "model": f"model-{token}",
                              "tool_calls": [{"name": f"tool-{token}"}],
                              "content": f"工具记录 {token}"},
-                            reply_row(4, "干净结果"),
+                            make_reply(4, "干净结果"),
                         ])
                         inbox = app.inboxes["c2"]
                         while time.monotonic_ns() <= inbox.started_ns:
@@ -416,8 +398,8 @@ class EscapeAndPrivacyTests(unittest.IsolatedAsyncioTestCase):
                         sensitive = await app.dispatch("send", {
                             "conversation_id": "c3", "prompt": "最终令牌"}, req(4))
                         append_rows(home, "c3", [
-                            input_row(2, "最终令牌"),
-                            reply_row(3, f"泄露 {token} 内容"),
+                            make_user_input(2, "最终令牌"),
+                            make_reply(3, f"泄露 {token} 内容"),
                         ])
                         inbox3 = app.inboxes["c3"]
                         while time.monotonic_ns() <= inbox3.started_ns:

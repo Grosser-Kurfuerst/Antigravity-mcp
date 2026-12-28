@@ -8,10 +8,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import (BIN, MockUpstream, isolated_env, make_env,
-                     read_recorded_args, run_cli, run_hook, simple_history,
-                     single_json, start_sidecar, stop_process,
-                     wait_sidecar_ready, write_agentapi_script,
+from helpers import (BIN, MockUpstream, append_rows, isolated_env, make_env,
+                     make_reply, make_user_input, read_recorded_args, run_cli,
+                     run_hook, simple_history, single_json, start_sidecar,
+                     stop_process, wait_sidecar_ready, write_agentapi_script,
                      write_project_config, write_transcript)
 
 import conversations
@@ -28,25 +28,6 @@ def req(number: int) -> str:
 def cfg(pid="p1", env="w1"):
     return {"id": pid, "name": "项目", "environments": {
         "environments": [{"id": env, "name": env}]}}
-
-
-def input_row(step, text):
-    return {"step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
-            "status": "DONE", "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>"}
-
-
-def reply_row(step, text, model="gemini-4-neon-high"):
-    return {"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE",
-            "status": "DONE", "model": model, "content": text}
-
-
-def append_rows(home, cid, rows):
-    logs = home / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    for name in ("transcript.jsonl", "transcript_full.jsonl"):
-        with open(logs / name, "a", encoding="utf-8") as stream:
-            for row in rows:
-                stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -124,7 +105,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                         app, sent["task_id"], lambda d: d.get("stale") is False)
                     self.assertNotIn("result", recovered)
                     append_rows(home, "c1", [
-                        input_row(2, "目标失联"), reply_row(3, "恢复后的结果")])
+                        make_user_input(2, "目标失联"), make_reply(3, "恢复后的结果")])
                     await self.stop(app, "c1")
                     waited = await app.dispatch("wait", {
                         "task_id": sent["task_id"], "timeout_seconds": 2}, req(3))
@@ -171,7 +152,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone(app.manager.slots["c7"].observe)
 
                     append_rows(home, "c7", [
-                        input_row(0, "创建后核实失败"), reply_row(1, "不应在失联时交付")])
+                        make_user_input(0, "创建后核实失败"), make_reply(1, "不应在失联时交付")])
                     await self.stop(app, "c7")
                     await asyncio.sleep(0.08)
                     frozen = await app.dispatch("status", {
@@ -226,7 +207,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                             "prompt": "冲突恢复"}, req(1))
                         self.assertEqual(created["delivery"], "created_only")
                         write_transcript(home, "c8", [
-                            input_row(0, "冲突恢复"), reply_row(1, "不应交付")])
+                            make_user_input(0, "冲突恢复"), make_reply(1, "不应交付")])
                         await self.stop(app, "c8")
                         await self.wait_for(
                             app, created["task_id"],
@@ -234,7 +215,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                         if variant == "history":
                             # 失联期间记录被替换（历史不连续）。
                             write_transcript(home, "c8", [
-                                input_row(0, "冲突恢复"), reply_row(1, "替换后的正文")])
+                                make_user_input(0, "冲突恢复"), make_reply(1, "替换后的正文")])
                         fail[0] = False
                         app.manager.request_recheck(created["task_id"])
                         if variant == "mismatch":
@@ -294,7 +275,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                             "conversation_id": "c1", "prompt": "归档前"}, req(1))
                         self.assertEqual(sent["delivery"], "accepted")
                         append_rows(home, "c1", [
-                            input_row(2, "归档前"), reply_row(3, "不应交付")])
+                            make_user_input(2, "归档前"), make_reply(3, "不应交付")])
                         archived[0] = True
                         app.manager.request_recheck(sent["task_id"])
                         frozen = await self.wait_for(
@@ -381,7 +362,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(sent["delivery"], "accepted")
                             frozen_ids.append(sent["task_id"])
                             append_rows(home, cid, [
-                                input_row(2, "流程"), input_row(3, "人工插话")])
+                                make_user_input(2, "流程"), make_user_input(3, "人工插话")])
                             await self.stop(app, cid)
                             version = app.manager.slots[cid].version
                             pending_release = await self.wait_for(
@@ -395,7 +376,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                             self.assertNotIn("result", pending_release)
                             # 仅有 H 收尾的旧 Stop 不得提前释放占位；补收尾回复与新 Stop 才释放。
                             self.assertIn(cid, app.manager.slots)
-                            append_rows(home, cid, [reply_row(4, "收尾回复")])
+                            append_rows(home, cid, [make_reply(4, "收尾回复")])
                             await self.stop(app, cid)
                             frozen = await self.wait_for(
                                 app, sent["task_id"],
@@ -639,7 +620,7 @@ class RecoveryProcessTests(unittest.TestCase):
                 self.assertEqual(sent.returncode, 0, sent.stderr)
                 task = single_json(sent.stdout)["data"]
                 append_rows(home, "c1", [
-                    input_row(2, "持久结果"), reply_row(3, "上游断开仍可读")])
+                    make_user_input(2, "持久结果"), make_reply(3, "上游断开仍可读")])
                 hook = run_hook(home, json.dumps({
                     "hookEventName": "Stop", "conversationId": "c1",
                     "rootConversationId": "", "fullyIdle": True,
@@ -734,7 +715,7 @@ class RecoveryProcessTests(unittest.TestCase):
                 waiter.communicate(timeout=3)
                 # Sidecar 与观察器继续存活，随后完成的同一任务仍可等待。
                 append_rows(home, "c1", [
-                    input_row(2, "等待断线"), reply_row(3, "断线后仍完成")])
+                    make_user_input(2, "等待断线"), make_reply(3, "断线后仍完成")])
                 hook = run_hook(home, json.dumps({
                     "hookEventName": "Stop", "conversationId": "c1",
                     "rootConversationId": "", "fullyIdle": True,

@@ -1,5 +1,4 @@
 import asyncio
-import json
 import secrets
 import tempfile
 import time
@@ -7,8 +6,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import (ControlledClock, isolated_env, simple_history,
-                     write_project_config, write_transcript)
+from helpers import (ControlledClock, append_full_rows, append_main_rows,
+                     append_rows, isolated_env, make_reply, make_user_input,
+                     simple_history, write_project_config, write_transcript)
 
 import conversations
 import ipc
@@ -24,32 +24,6 @@ def req(number: int) -> str:
 def cfg(pid="p1", env="w1"):
     return {"id": pid, "name": "项目", "environments": {
         "environments": [{"id": env, "name": env}]}}
-
-
-def input_row(step, text):
-    return {"step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
-            "status": "DONE", "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>"}
-
-
-def reply_row(step, text, model="gemini-4-neon-high"):
-    return {"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE",
-            "status": "DONE", "model": model, "content": text}
-
-
-def append_main(home, cid, rows):
-    logs = home / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    with open(logs / "transcript.jsonl", "a", encoding="utf-8") as stream:
-        for row in rows:
-            stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-
-
-def append_full(home, cid, rows):
-    logs = home / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    with open(logs / "transcript_full.jsonl", "a", encoding="utf-8") as stream:
-        for row in rows:
-            stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
 class WaitTests(unittest.IsolatedAsyncioTestCase):
@@ -130,10 +104,8 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(send_calls), 1)
 
                     # 证据到达后再次等待可以完成，旧超时没有取消观察任务。
-                    append_main(home, "c1", [
-                        input_row(2, "等待任务"), reply_row(3, "等待完成")])
-                    append_full(home, "c1", [
-                        input_row(2, "等待任务"), reply_row(3, "等待完成")])
+                    append_rows(home, "c1", [
+                        make_user_input(2, "等待任务"), make_reply(3, "等待完成")])
                     await self.inject_stop(app, "c1")
                     waited = await app.dispatch("wait", {
                         "task_id": task_id, "timeout_seconds": 2}, req(6))
@@ -189,10 +161,8 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
                         # 随后另一等待者可以完成。
                         waiter = asyncio.create_task(app.dispatch("wait", {
                             "task_id": task_id, "timeout_seconds": 5}, req(4)))
-                        append_main(home, "c1", [
-                            input_row(2, "断线等待"), reply_row(3, "仍可完成")])
-                        append_full(home, "c1", [
-                            input_row(2, "断线等待"), reply_row(3, "仍可完成")])
+                        append_rows(home, "c1", [
+                            make_user_input(2, "断线等待"), make_reply(3, "仍可完成")])
                         await self.inject_stop(app, "c1")
                         waited = await asyncio.wait_for(waiter, 2)
                         self.assertEqual(waited["state"], "completed")
@@ -213,12 +183,12 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
                 task_id = sent["task_id"]
                 text = "𠮷a" * 4149 + "𠮷"
                 self.assertEqual(len(text), 8299)
-                input_step = input_row(2, "长结果")
-                truncated = reply_row(3, text[:12] + "…" + text[-12:])
+                input_step = make_user_input(2, "长结果")
+                truncated = make_reply(3, text[:12] + "…" + text[-12:])
                 truncated["truncated_fields"] = ["content"]
-                full_reply = reply_row(3, text)
-                append_main(home, "c1", [input_step, truncated])
-                append_full(home, "c1", [input_step, full_reply])
+                full_reply = make_reply(3, text)
+                append_main_rows(home, "c1", [input_step, truncated])
+                append_full_rows(home, "c1", [input_step, full_reply])
                 await self.inject_stop(app, "c1")
                 waited = await app.dispatch("wait", {
                     "task_id": task_id, "timeout_seconds": 2}, req(2))
@@ -283,14 +253,10 @@ class WaitTests(unittest.IsolatedAsyncioTestCase):
                         "conversation_id": "c1", "prompt": "甲"}, req(1))
                     sent2 = await app.dispatch("send", {
                         "conversation_id": "c2", "prompt": "乙"}, req(2))
-                    append_main(home, "c1", [
-                        input_row(2, "甲"), reply_row(3, "结果甲")])
-                    append_full(home, "c1", [
-                        input_row(2, "甲"), reply_row(3, "结果甲")])
-                    append_main(home, "c2", [
-                        input_row(2, "乙"), reply_row(3, "结果乙")])
-                    append_full(home, "c2", [
-                        input_row(2, "乙"), reply_row(3, "结果乙")])
+                    append_rows(home, "c1", [
+                        make_user_input(2, "甲"), make_reply(3, "结果甲")])
+                    append_rows(home, "c2", [
+                        make_user_input(2, "乙"), make_reply(3, "结果乙")])
                     await self.inject_stop(app, "c1")
                     await self.inject_stop(app, "c2")
                     first, second = await asyncio.gather(
