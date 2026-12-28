@@ -58,11 +58,11 @@ F2、F7 及性能测试共用合成截断规则。令 `short = full[:k] + "…" 
 | F9 插话前的旧 Stop | U0 → S+，等到 `result_incomplete` → 一次追加 H1、R2，保持 IDLE，不发新 Stop。基线错误释放并显示 `clear` | 任务为 `uncertain / ambiguous_input`，无正文，仍占位。会话不能显示 `clear`，尝试续发时写入次数不变。再发新 S+ 后才可释放，沿原历史续发成功一次，旧任务永不交付 |
 | F10 非完成快照 | U0 → R1、IDLE，不发 Stop，五次复查后读 `status` 和 `wait --timeout 0`。基线两者均在 `uncertain / missing_stop` 返回 `reply_step=1` | 两者均无 `reply_step` 和 `result` 键，等待结果为 `uncertain`。补 S+ 后等到完成，两者均含步骤 1 和同一正文首页，等待结果为 `finished` |
 
-**R0 验收。** 先运行原套件。在 `tests/regression_cases.py` 直写修正后的断言，下面第二条独立运行，保留每项失败的实际值和预期值。该临时文件名只用于 R0，R1 完成前纳入默认发现。不得用 `skip`、`expectedFailure`、捕获所有异常或断言旧错误行为来取得通过。
+**R0 验收。** 先运行原套件。在 `tests/test_regressions.py` 直写修正后的断言（R0 阶段文件名为 `tests/regression_cases.py`，R1 完成时重命名并纳入默认发现），下面第二条独立运行，保留每项失败的实际值和预期值。不得用 `skip`、`expectedFailure`、捕获所有异常或断言旧错误行为来取得通过。
 
 ```bash
 python3 -B -m unittest discover -s tests -v
-python3 -B -m unittest discover -s tests -p 'regression_cases.py' -v
+python3 -B -m unittest discover -s tests -p 'test_regressions.py' -v
 ```
 
 在基线上原套件全通过，F1～F10 各有可解释的失败证据，F8 应能定位到未定义符号。服务启动失败、测试自身抛错或随机超时不算复现。按 R3 的性能样本记录读次数和字节数。用 `git status --short` 和 `git diff --cached --stat` 确认本阶段只改测试和必要的验收记录。

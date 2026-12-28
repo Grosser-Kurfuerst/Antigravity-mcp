@@ -643,7 +643,7 @@ class ReplayHarness:
                  agentapi_response: str = '{"response":{"sendMessage":{}}}',
                  initial_rows: list[dict] | None = None,
                  initial_full: list[dict] | None = None,
-                 clock: ControlledClock | None = None):
+                 clock: ControlledClock | None = None, limits=None):
         import conversations
         import observation
         import sidecar
@@ -706,6 +706,7 @@ class ReplayHarness:
             create_conversation=self._create,
             transcript_reader=self._reader_factory,
             clock=self.clock,
+            limits=limits,
             observer_factory=self._observer_factory)
         self._wrap_manager()
 
