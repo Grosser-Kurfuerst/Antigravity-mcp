@@ -1,4 +1,5 @@
 import gc
+import hashlib
 import json
 import os
 import tempfile
@@ -916,6 +917,19 @@ class FullIndexPerformanceTests(unittest.TestCase):
             self.assertEqual(parses, 1)
             self.assertLessEqual(bytes_read, full_path.stat().st_size)
             self.assertGreater(bytes_read, 0)
+
+            # restore 同时回滚校验期间新增的前缀证明。
+            stat = full_path.stat()
+            new_witness = transcript.FileWitness(
+                "transcript_full.jsonl", stat.st_dev, stat.st_ino,
+                stat.st_size, stat.st_mtime_ns,
+                hashlib.sha256(full_path.read_bytes()).hexdigest(),
+                witnesses[0].step_digests)
+            self.assertTrue(reader.verify_full_prefixes([new_witness]))
+            new_core = reader._witness_core(new_witness)
+            self.assertIn(new_core, reader._prefix_proofs)
+            reader.restore_full_index(snapshot)
+            self.assertNotIn(new_core, reader._prefix_proofs)
 
     def test_write_precheck_bytes_reported_separately_and_reader_index_released(self):
         with tempfile.TemporaryDirectory() as td:

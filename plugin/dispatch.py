@@ -277,6 +277,8 @@ class Dispatcher:
                             reader.baseline, clear_witness=witness)
                     else:
                         baseline = await asyncio.to_thread(reader.baseline)
+            except TaskError:
+                raise
             except TranscriptError as exc:
                 if use_witness:
                     self._drop_clear_witness(conversation_id)
@@ -313,6 +315,8 @@ class Dispatcher:
                 async with self._read_semaphore:
                     self._ensure_reservation(reservation)
                     await asyncio.to_thread(reader.verify_unchanged, baseline)
+            except TaskError:
+                raise
             except TranscriptError as exc:
                 if use_witness:
                     self._drop_clear_witness(conversation_id)

@@ -357,9 +357,6 @@ class ManagerReceiptOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("c1", manager.slots)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class BaselineRetentionTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _long_baseline(cid="c1", count=128):
@@ -483,3 +480,7 @@ class BaselineRetentionTests(unittest.IsolatedAsyncioTestCase):
                         record.baseline is None
                         or not record.baseline.full_witnesses
                         for record in h.app.manager.tasks.values()))
+
+
+if __name__ == "__main__":
+    unittest.main()
