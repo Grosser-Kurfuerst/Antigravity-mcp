@@ -40,8 +40,14 @@
 ```
 
 - `USER_INPUT / USER_EXPLICIT / DONE` 才可认领。对 `<USER_REQUEST>\n` 与 `\n</USER_REQUEST>` 的单层外框精确取值，只剥离框架换行，外部允许已识别的附加元数据和设置块。保留用户正文中的首尾空格及换行。先检查 `truncated_fields`，必要时读完整记录。格式多义、截断未恢复或额外输入不能靠子串匹配。用长度和同一实例密钥下的摘要比对原始 UTF-8 字节。首个输入不匹配时不能跳过去认领后面的同文输入。匹配后只保留摘要和步骤。
-- 仅对已知的 `GENERIC / RUNNING` 工具记录解析独立的后台启动行。要求完整 ID 与当前会话和步骤一致。仅接受 `SYSTEM_MESSAGE / SYSTEM / DONE` 的系统信封中 `[Message]` 头部给出的发送者，且 `content` 起始为同 ID 的 `Task id "…" finished with result:` 才移除该 ID。不要在命令输出里全局搜索。提醒、其他任务通知和正文里伪造的完成句均无效。历史启动行可一直是 `RUNNING`。无法解释的新后台活动必须阻止正常交付。
+- 仅对已知的 `GENERIC / RUNNING` 工具记录解析独立的后台启动行。要求完整 ID 与当前会话和步骤一致。在 transcript 中仅接受 `SYSTEM_MESSAGE / SYSTEM / DONE` 的系统信封中 `[Message]` 头部给出的发送者，且 `content` 起始为同 ID 的 `Task id "…" finished with result:` 才移除该 ID。不要在命令输出里全局搜索。提醒、其他任务通知和正文里伪造的完成句均无效。历史启动行可一直是 `RUNNING`。无法解释的新后台活动必须阻止正常交付。
 - 依序处理样本至步骤 3，注入 `Activity(False, "NO_TOOL_CALL")` 和 `RUN_STATE_IDLE`，预期仍在执行，集合有 `c1/task-2`。步骤 4 后集合不变。步骤 5 后集合清空，仍不能交付步骤 3。步骤 6 后有对应 `Activity(True, "NO_TOOL_CALL")` 和新鲜空闲证据才可交付 `3 项测试通过`。将最终通知移到步骤 5、6 落盘之前，结果应一致。
+
+### 未进入主记录的后台取消
+
+当 transcript 仍有未结后台命令时，在同一观察周期检查同会话 `.system_generated/messages/<UUID>.json`，即使主记录未变也应检查。重启后建立续发基线时使用同一读取逻辑，写入前复核。最多检查 256 个目录项，单文件上限 64 KiB。沿用用户数据根、属主和链接校验，按文件身份、大小和修改时间缓存解析结果，只保留文件标识和任务 ID。缺失、半写、超限或不匹配的记录不解除占位。
+
+匹配 2.43.1 的隐藏低优先级通知。文件名与消息 ID 一致，收件人、来源会话、根会话和工具会话均为当前会话。来源和 `run_command` 工具的步骤号必须与发送者 `<cid>/task-<step>` 对应，且该 ID 在未结集合。正文前两行须为同 ID 的 `Task id "…" was canceled with result:` 和 `Tool execution was canceled`。不依赖未投递标志、文件时间、命令输出或用户输入判定取消。
 
 ## 3. 把通知和读取结果汇合
 
@@ -55,6 +61,7 @@
 | 输入尚未写出或回执在途 | 保留通知。回执在途为 `dispatching`，已受理为 `accepted`，已确认投递不明保留 `uncertain`。唯一输入能确认投递后再继续 |
 | 可归属于本轮的执行器停止 | `USER_CANCELED` → `canceled`。`ERROR / MAX_INVOCATIONS / MAX_FORCED_INVOCATIONS / MAX_TOKEN_BUDGET_EXCEEDED` → `failed`。会话仍在取消或原因与后续执行冲突时先核实。不以工具级 `ERROR`、非零退出码或审批拒绝判定模型失败 |
 | 无 Stop 的取消 | 仅当本轮有新 `CANCELED` 步骤、当前会话停止、无后续执行及其他输入，复查一致才报 `canceled / canceled_step`。单个工具取消后继续执行不得终结。仅空闲、沉默或没有正文不能推定取消 |
+| 仅后台命令被取消 | 撤销与旧进度对应的普通 Stop，检查最新会话状态。还有后台或模型继续执行时保留观察。无其他活动、无新执行且输入和记录完整时，间隔 0.25 秒再核对通知与空闲，确认后释放占位，返回 `uncertain / background_canceled`，不交付正文。同批看到的回复按可能的进度处理，后续独立的新回复和匹配的正常 Stop 仍可完成。整轮明确取消或失败优先 |
 | 等待或执行中 | 仅有可信的显式人工操作请求时用 `needs_input`。2.43.1 未验证独立待审批状态，默认保留 `running`。`RUN_STATE_RUNNING / RUN_STATE_CANCELLING`、有效后台集合或仅有 `fully_idle=false` 均不能成功 |
 | 终止证据尚未齐备 | `verifying`，按下述预算复查。未知终止原因保留原枚举并报告 `uncertain / unknown_termination`，没有原因的空闲信号同样不能完成 |
 | 正常候选 | 相关 `NO_TOOL_CALL` 且 `fully_idle=true`，新鲜 `RUN_STATE_IDLE`，无后台、输入冲突、半行或更新活动。最后有效步骤必须是本轮输入和最后一条相关完成通知之后的 `PLANNER_RESPONSE / MODEL / DONE`，没有工具调用，正文非空。核实全文后才能 `completed` |

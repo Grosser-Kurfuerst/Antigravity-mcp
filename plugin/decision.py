@@ -63,6 +63,7 @@ class Evidence:
     run_state: str | None = None
     fresh_idle: bool = False
     pending_background: int = 0
+    background_canceled: bool = False
     background_unknown: bool = False
     stops: tuple[Activity, ...] = ()
     reply_step: int | None = None
@@ -398,6 +399,24 @@ def decide(evidence: Evidence, policy: DecisionPolicy | None = None) -> Decision
         if not newer_evidence_after_stop(evidence, latest):
             return _running(evidence)
         latest = None
+
+    # 后台命令被取消不能证明整轮取消，也不能把旧进度当作最终回复。
+    if (evidence.background_canceled and (latest is None or latest_reason == "NO_TOOL_CALL")
+            and (evidence.canceled_step is None or evidence.canceled_continued)):
+        if evidence.background_unknown:
+            return _activity_unknown(evidence)
+        if (evidence.pending_background or evidence.run_state in
+                ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")):
+            return _running(evidence)
+        if (not evidence.fresh_idle or evidence.run_state != "RUN_STATE_IDLE"
+                or evidence.partial_line or evidence.transcript_missing
+                or evidence.result_incomplete):
+            return _missing_decision(evidence, policy, "activity_unknown")
+        if not policy.cancel_confirmed:
+            return _decision(evidence, state="verifying", reason=None,
+                             activity="busy", recheck=RECHECK_CANCEL)
+        return _decision(evidence, state="uncertain", reason="background_canceled",
+                         activity="clear", release=True)
 
     # 10. 有效 S+。
     if latest is not None and latest.fully_idle:

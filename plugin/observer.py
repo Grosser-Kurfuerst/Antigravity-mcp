@@ -156,6 +156,31 @@ class ObservationState:
     transcript_missing: bool = False
     partial_line: bool = False
     full_witnesses: tuple = ()
+    canceled_background: frozenset[str] = frozenset()
+    cancel_boundary: int | None = None
+
+    @property
+    def pending(self) -> set[str]:
+        # 保留 transcript 原始集合，取消消息失效或全文重算时可恢复占位。
+        return self.evidence.pending - self.canceled_background
+
+    @property
+    def canceled_at_tail(self) -> bool:
+        if not self.canceled_background or self.cancel_boundary != self.last_step:
+            return False
+        facts = self.evidence
+        return (facts.reply_step == self.last_step
+                or facts.last_notice_step == self.last_step
+                or f"{facts.cid}/task-{self.last_step}" in self.canceled_background)
+
+    def keep_after_cancel(self, stop: Activity) -> bool:
+        if self.cancel_boundary is None or (
+                stop.step is not None and stop.step > self.cancel_boundary):
+            return True
+        if not stop.fully_idle:
+            return stop.reason not in (None, "NO_TOOL_CALL")
+        # 人工插话已禁止交付，保留末轮 Stop 供 whole_session_clear 校验。
+        return self.evidence.ambiguous_input or stop.reason != "NO_TOOL_CALL"
 
     def copy(self) -> "ObservationState":
         return replace(
@@ -331,6 +356,9 @@ class Observation:
                                                    cursor.size, cursor.mtime_ns))
                 step = cand.last_step
                 if not matches:
+                    # 取消后不能把旧文件上的普通 Stop 移到新回复所在的步骤。
+                    if cand.cancel_boundary is not None and item.reason == "NO_TOOL_CALL":
+                        continue
                     old_step = (base_step if base_step is not None
                                 else (boundary if explicit else cand.last_step))
                     if self._rows_invalidate_stop_after(
@@ -451,6 +479,7 @@ class Observation:
         before, after = self.state.evidence, cand.evidence
         # 已确认运行中的普通工具进展只更新本地事实。
         return (after.latest_input_step != before.latest_input_step
+                or cand.canceled_background != self.state.canceled_background
                 or after.last_notice_step != before.last_notice_step
                 or after.last_canceled_step != before.last_canceled_step
                 or (after.reply_step is not None and after.reply_step != before.reply_step)
@@ -507,6 +536,11 @@ class Observation:
         else:
             cand.partial_line = False
 
+        pending = cand.evidence.pending
+        cand.canceled_background = (
+            await self._reader_call(self.reader.background_cancellations, pending)
+            if pending else frozenset())
+        new_cancel = cand.canceled_background - self.state.canceled_background
         conversation = None
         stale = False
         target_error = None
@@ -557,6 +591,11 @@ class Observation:
             cand, explicit=True, after_rows=True,
             rows=cycle_rows, base_step=base_step,
             row_invalidation=row_invalidation)
+        if new_cancel:
+            # 同批读到的回复也可能是取消前的进度，迟到的普通 Stop 同样受此边界约束。
+            cand.cancel_boundary = cand.last_step
+        if cand.cancel_boundary is not None:
+            cand.stops = [s for s in cand.stops if cand.keep_after_cancel(s)]
         current_witnesses = tuple(self.reader.full_witnesses())
         if current_witnesses:
             merged = list(cand.full_witnesses)
@@ -568,6 +607,12 @@ class Observation:
                 current_witnesses, tuple(cand.full_witnesses)):
             self._discard_full_candidate(cand)
             self.reader.restore_full_index(index_snapshot)
+        if checked and cand.canceled_background:
+            confirmed = await self._reader_call(
+                self.reader.background_cancellations, cand.evidence.pending)
+            if confirmed != cand.canceled_background:
+                self.reader.restore_full_index(index_snapshot)
+                return None
         if result is not None and not cand.transcript_missing:
             try:
                 verified = await self._reader_call(
@@ -636,7 +681,8 @@ class Observation:
             input_unverified=facts.input_unverified,
             run_state=run_state,
             fresh_idle=fresh_idle,
-            pending_background=len(facts.pending),
+            pending_background=len(cand.pending),
+            background_canceled=cand.canceled_at_tail,
             background_unknown=facts.background_unknown,
             stops=tuple(stops),
             reply_step=facts.reply_step,
@@ -677,6 +723,8 @@ class Observation:
             cand.partial_line,
             facts.background_unknown,
             tuple(sorted(facts.pending)),
+            cand.canceled_background,
+            cand.cancel_boundary,
             facts.last_notice_step,
             tuple(sorted(facts.notice_unresolved)),
             tuple(sorted(facts.background_unresolved)),
@@ -845,6 +893,7 @@ class Observation:
                     result_text = facts.reply_text
                     reply_step = decision.candidate_reply_step
             release = bool(decision.release_slot)
+            pending = cand.pending
             published_input_step = (None if (
                 target_blocked or facts.ambiguous_input or history_invalid)
                 else facts.input_step)
@@ -861,9 +910,9 @@ class Observation:
                 or actual_model != self.record.actual_model
                 or observed_models != self.record.observed_models
                 or warnings != self.record.warnings
-                or self.record.pending_background != len(facts.pending)
+                or self.record.pending_background != len(pending)
                 or (verified_target is not None and self.record.project_id is None)
-                or self.slot.background != set(facts.pending)
+                or self.slot.background != pending
                 or self.slot.last_notice_step != facts.last_notice_step
                 or self.slot.activity != decision.activity
                 or self.record.run_state != run_state
@@ -909,10 +958,10 @@ class Observation:
                     observed_models=tuple(observed_models),
                     actual_model=actual_field,
                     warnings=tuple(warnings),
-                    pending_background=len(facts.pending),
+                    pending_background=len(pending),
                     verified_target=(verified_target
                                      if verified_target is not None else KEEP),
-                    background=frozenset(facts.pending),
+                    background=frozenset(pending),
                     last_notice_step=facts.last_notice_step,
                     run_state=(run_state if run_state is not None else KEEP),
                     stale=bool(stale),

@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import stat
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,9 +18,10 @@ from ipc import IpcError, parse_json_object
 
 MAX_BYTES = limits.MAX_TRANSCRIPT_BYTES
 MAX_LINE_BYTES = limits.MAX_TRANSCRIPT_LINE_BYTES
-from evidence import EvidenceState, needs_full_row, trusted_model
+from evidence import EvidenceState, canceled_task_id, needs_full_row, trusted_model
 OMISSION_MARKER = "…"
 PREFIX_VERIFY_CACHE_LIMIT = 16
+MESSAGE_NAME = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json")
 
 
 def retained_fragments(content: str) -> tuple[str, str] | None:
@@ -84,6 +87,7 @@ class Baseline:
     reply_model: str | None
     last_row_digest: str | None = None
     full_witnesses: tuple[FileWitness, ...] = ()
+    canceled_background: frozenset[str] = frozenset()
 
     @classmethod
     def empty(cls, cid: str) -> "Baseline":
@@ -220,6 +224,52 @@ class TranscriptReader:
         self._full_index: _FullIndex | None = None
         self._prefix_cache: OrderedDict[tuple, bool] = OrderedDict()
         self._prefix_proofs: set[tuple] = set()
+        self._messages: dict[str, tuple[tuple, str | None]] = {}
+
+    def background_cancellations(self, pending: set[str]) -> frozenset[str]:
+        """只缓存文件身份和匹配的任务 ID。缺失、半写或超限均不解除占位。"""
+        if not pending:
+            return frozenset()
+        directory = self.logs.parent / "messages"
+        fd = files.open_relative(directory, self.root, directory=True)
+        if fd is None:
+            return frozenset()
+        current = {}
+        canceled = set()
+        try:
+            with os.scandir(fd) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= limits.MAX_MESSAGE_FILES:
+                        return frozenset()
+                    match = MESSAGE_NAME.fullmatch(entry.name)
+                    if not match:
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                    if (not stat.S_ISREG(info.st_mode) or not files.owner_ok(info)
+                            or not 0 < info.st_size <= limits.MAX_MESSAGE_BYTES):
+                        continue
+                    key = (info.st_dev, info.st_ino, info.st_size,
+                           info.st_mtime_ns, info.st_ctime_ns)
+                    previous, task = self._messages.get(entry.name, (None, None))
+                    if key != previous:
+                        raw = files.read_file(directory / entry.name, self.root,
+                                              limits.MAX_MESSAGE_BYTES)
+                        if raw is None or len(raw) != info.st_size:
+                            continue
+                        try:
+                            message = parse_json_object(raw)
+                        except IpcError:
+                            continue
+                        task = canceled_task_id(message, self.cid, match[1])
+                    current[entry.name] = (key, task)
+                    if task in pending:
+                        canceled.add(task)
+        except OSError:
+            return frozenset()
+        finally:
+            os.close(fd)
+        self._messages = current
+        return frozenset(canceled)
 
     def probe_identity(self) -> tuple[int, int, int, int] | None:
         """返回主记录当前文件身份快照；不可访问或异常时返回 None。"""
@@ -1032,18 +1082,19 @@ class TranscriptReader:
                 and evidence.reply_step == evidence.last_step
                 and evidence.input_step is not None)
 
-    @staticmethod
-    def _baseline_from_rows(cid: str, cursor: TranscriptCursor, evidence,
-                            pending: set[str], full_witnesses: tuple[FileWitness, ...]) -> Baseline:
+    def _baseline_from_rows(self, cursor: TranscriptCursor, evidence: EvidenceState,
+                            full_witnesses: tuple[FileWitness, ...]) -> Baseline:
+        canceled = self.background_cancellations(evidence.pending)
         return Baseline(
-            conversation_id=cid,
+            conversation_id=self.cid,
             last_step=evidence.last_step,
             file_name=cursor.file_name,
             dev=cursor.dev,
             ino=cursor.ino,
             consumed=cursor.consumed,
             digest=cursor.digest,
-            pending=frozenset(pending),
+            pending=frozenset(evidence.pending - canceled),
+            canceled_background=canceled,
             input_step=evidence.input_step,
             reply_step=evidence.reply_step,
             reply_model=evidence.reply_model,
@@ -1084,8 +1135,7 @@ class TranscriptReader:
             if current is None:
                 raise TranscriptError("activity_unknown", "完整记录不可用。")
             full_witnesses = (current,)
-        baseline = self._baseline_from_rows(
-            self.cid, cursor, evidence, evidence.pending, full_witnesses)
+        baseline = self._baseline_from_rows(cursor, evidence, full_witnesses)
         if not self.verify_cursor(cursor):
             raise TranscriptError("activity_unknown", "会话记录已发生变化。")
         self._verify_witness_set(baseline.full_witnesses, "完整记录已发生变化。")
@@ -1118,8 +1168,7 @@ class TranscriptReader:
             last_step=evidence.last_step,
             last_row_digest=last_digest,
         )
-        return self._baseline_from_rows(
-            self.cid, cursor, evidence, evidence.pending, full_witnesses)
+        return self._baseline_from_rows(cursor, evidence, full_witnesses)
 
     def verify_unchanged(self, baseline: Baseline) -> None:
         if baseline.file_name is None:
@@ -1130,6 +1179,9 @@ class TranscriptReader:
                 or hashlib.sha256(raw).hexdigest() != baseline.digest):
             raise TranscriptError("activity_unknown", "会话记录已发生变化。")
         self._verify_witness_set(baseline.full_witnesses, "完整记录已发生变化。")
+        canceled = baseline.canceled_background
+        if canceled and self.background_cancellations(set(canceled)) != canceled:
+            raise TranscriptError("activity_unknown", "后台取消通知已发生变化。")
 
 
 def baseline(cid: str, *, root: Path | None = None) -> Baseline:

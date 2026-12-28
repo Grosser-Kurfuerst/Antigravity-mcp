@@ -6,12 +6,12 @@ Sidecar 和 Stop Hook 以全局插件形式安装，由 App 启用和启动。Si
 
 ## 当前状态与验收范围
 
-**CLI 和插件可供测试，首版桌面验收未通过。** 在 Antigravity Server 2.43.1 上已验证不同工作区的新建会话、普通用户气泡、Neon High 和 XHigh 多轮续发，以及 Codex 中断等待后由 Pi 取回同一后台任务的最终结果。228 项隔离测试通过。
+**CLI 和插件可供测试，首版桌面验收未通过。** 在 Antigravity Server 2.43.1 上已验证不同工作区的新建会话、普通用户气泡、Neon High 和 XHigh 多轮续发，以及 Codex 中断等待后由 Pi 取回同一后台任务的最终结果。
 
 **已知问题**
 
 - 长回复可能无法取回。实测完整正文已落盘，CLI 返回 `uncertain / result_incomplete`，同一会话后续续发也被拒绝。
-- 在桌面停止后台任务后，命令进程可能已退出，Bridge 仍显示 `running` 并占用会话。
+- 桌面停止后台命令后，Bridge 现可从本地取消通知核实该命令已结束。只有命令取消证据、没有整轮结论时，复核空闲后返回 `uncertain / background_canceled`，不返回进度正文，允许续发。已用原验收记录离线回放，尚待新版真机复验。通知缺失或无法核实时仍可能保持 `running`。
 
 遇到上述情况，请在桌面核对原会话，勿重复派发。详见[真机验收记录](docs/validation.md#9-cli-真机验收)和[首版验收用例](docs/implementation/P3-release.md#5-a1a9-整体验收)。
 

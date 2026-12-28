@@ -95,6 +95,33 @@ def background_task_id(content: str, cid: str, idx: int) -> str | None:
     return expected
 
 
+def canceled_task_id(message: dict, cid: str, message_id: str) -> str | None:
+    """仅接受宿主发给本会话、可追溯至同一步 run_command 的取消通知。"""
+    source = message.get("sourceMetadata")
+    if not isinstance(source, dict):
+        return None
+    tool = source.get("tool")
+    step = source.get("stepIndex")
+    if not isinstance(tool, dict) or type(step) is not int or step < 0:
+        return None
+    call = tool.get("toolCall")
+    task = f"{cid}/task-{step}"
+    content = message.get("content")
+    header = f'Task id "{task}" was canceled with result:\nTool execution was canceled'
+    if (message.get("id") == message_id and message.get("recipient") == cid
+            and message.get("sender") == task and message.get("hideFromUser") is True
+            and message.get("priority") == "MESSAGE_PRIORITY_LOW"
+            and source.get("contentKind") == "CONTENT_KIND_CONVERSATION"
+            and source.get("conversationId") == source.get("rootConversationId") == cid
+            and tool.get("conversationId") == cid
+            and type(tool.get("stepIndex")) is int and tool["stepIndex"] == step
+            and isinstance(call, dict) and call.get("name") == "run_command"
+            and isinstance(content, str)
+            and (content == header or content.startswith(header + "\n"))):
+        return task
+    return None
+
+
 def needs_full_row(row: dict) -> bool:
     """主行是否需要补齐完整正文；只检查结构，不解释记录语义。"""
     if not isinstance(row, dict):
