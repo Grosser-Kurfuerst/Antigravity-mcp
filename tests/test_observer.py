@@ -2,6 +2,7 @@ import asyncio
 import json
 import secrets
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1133,6 +1134,123 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                             if slot.observe is not None:
                                 slot.observe.cancel()
                         await asyncio.sleep(0.02)
+
+        # 最后一次 await 之后必须依据当前占位与证明生成状态。
+        for mode in ("send", "replace", "remove"):
+            with self.subTest(race=mode), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                write_project_config(home, "p1.json", cfg())
+                write_transcript(home, "c1", simple_history("c1"))
+                entered = threading.Event()
+                release = threading.Event()
+                gate_enabled = threading.Event()
+                thread_errors = []
+                send_calls = []
+
+                class GateReader(transcript.TranscriptReader):
+                    def __init__(self, cid, gate_entered, gate_release,
+                                 gate_enabled):
+                        super().__init__(cid)
+                        self._gate_entered = gate_entered
+                        self._gate_release = gate_release
+                        self._gate_enabled = gate_enabled
+
+                    def verify_cursor(self, cursor):
+                        result = super().verify_cursor(cursor)
+                        if (self._gate_enabled.is_set()
+                                and not self._gate_entered.is_set()):
+                            self._gate_entered.set()
+                            if not self._gate_release.wait(5):
+                                thread_errors.append("gate timeout")
+                        return result
+
+                async def fake_get(cid):
+                    return conversations.Conversation(
+                        cid, "p1", "w1", "RUN_STATE_IDLE", ())
+
+                async def fake_send(cid, prompt, *, model):
+                    send_calls.append((cid, prompt))
+                    return conversations.WriteReceipt(
+                        "accepted", cid, None, True)
+
+                with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+                    with isolated_env(home):
+                        cursor = transcript.TranscriptReader("c1").refresh().cursor
+                        witness = transcript.ClearWitness(
+                            "c1", "p1", "w1", cursor)
+                        app = sidecar.Sidecar(
+                            instance_id="b" * 32, get_conversation=fake_get,
+                            send_message=fake_send,
+                            transcript_reader=lambda cid: GateReader(
+                                cid, entered, release, gate_enabled),
+                            observer_factory=lambda *_: None)
+                        app.manager.session_activity["c1"] = "clear"
+                        app.manager.session_clear_witness["c1"] = witness
+                        status_task = None
+                        try:
+                            # 先确认同一份有效证明正常返回 clear，避免后续反例空转。
+                            positive = await app.dispatch("status", {
+                                "conversation_id": "c1"}, req(1))
+                            self.assertEqual(positive["activity"], "clear")
+                            self.assertIsNone(positive["active_task_id"])
+                            gate_enabled.set()
+                            status_task = asyncio.create_task(app.dispatch(
+                                "status", {"conversation_id": "c1"}, req(6)))
+                            for _ in range(1000):
+                                if entered.is_set():
+                                    break
+                                await asyncio.sleep(0.001)
+                            self.assertTrue(entered.is_set())
+                            if mode == "send":
+                                sent = await app.dispatch("send", {
+                                    "conversation_id": "c1",
+                                    "prompt": "并发派发"}, req(7))
+                                self.assertEqual(sent["delivery"], "accepted")
+                                self.assertIn("c1", app.manager.slots)
+                                self.assertEqual(
+                                    app.manager.slots["c1"].task_id,
+                                    sent["task_id"])
+                                self.assertEqual(
+                                    send_calls, [("c1", "并发派发")])
+                            elif mode == "replace":
+                                replacement = transcript.ClearWitness(
+                                    "c1", "p1", "w1", cursor)
+                                app.manager.session_clear_witness["c1"] = replacement
+                            else:
+                                app.manager.session_clear_witness.pop("c1", None)
+                            release.set()
+                            session = await asyncio.wait_for(
+                                status_task, timeout=2)
+                            self.assertEqual(thread_errors, [])
+                            if mode == "send":
+                                self.assertEqual(
+                                    session["active_task_id"], sent["task_id"])
+                                self.assertEqual(session["activity"], "busy")
+                                self.assertEqual(
+                                    send_calls, [("c1", "并发派发")])
+                            elif mode == "replace":
+                                self.assertEqual(session["activity"], "unknown")
+                                self.assertIs(
+                                    app.manager.session_clear_witness.get("c1"),
+                                    replacement)
+                            else:
+                                self.assertEqual(session["activity"], "unknown")
+                                self.assertNotIn(
+                                    "c1", app.manager.session_clear_witness)
+                        finally:
+                            release.set()
+                            if status_task is not None:
+                                if not status_task.done():
+                                    status_task.cancel()
+                                try:
+                                    await status_task
+                                except asyncio.CancelledError:
+                                    pass
+                            app.shutdown()
+                            for slot in list(app.manager.slots.values()):
+                                if slot.observe is not None:
+                                    slot.observe.cancel()
+                            await asyncio.sleep(0.02)
 
     async def test_result_resource_limit_without_partial_text(self):
         with tempfile.TemporaryDirectory() as td:

@@ -189,60 +189,92 @@ class CursorAndTargetDispatchTests(unittest.IsolatedAsyncioTestCase):
         return self._clock[0]
 
     async def test_projects_cursor_misuse_expiry_instance_and_disappear(self):
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td)
-            for index in range(1, 6):
-                write_project_config(home, f"p{index}.json", config(f"p{index}", f"项目{index}"))
-            with isolated_env(home):
-                app = sidecar.Sidecar(instance_id="a" * 32, clock=self.clock)
-                first = await app.dispatch("projects", {"page_size": 2}, "1" * 32)
-                self.assertEqual([item["project_id"] for item in first["items"]], ["p1", "p2"])
-                token = first["next_cursor"]
-                self.assertIsNotNone(token)
-                self.assertNotIn("p3", json.dumps(first))
+        scenarios = (
+            (
+                "project_disappeared",
+                ("p3",),
+                False,
+                (
+                    (["p4"], "partial", "project_disappeared", True),
+                    (["p5"], "complete", None, False),
+                ),
+            ),
+            (
+                "empty_page",
+                ("p3", "p4"),
+                True,
+                (
+                    ([], "partial", "invalid_config,project_disappeared", True),
+                    (["p5"], "partial", "invalid_config", False),
+                ),
+            ),
+        )
+        for label, removed, add_broken, pages in scenarios:
+            with self.subTest(scenario=label), tempfile.TemporaryDirectory() as td:
+                self._clock[0] = 1000.0
+                home = Path(td)
+                for index in range(1, 6):
+                    write_project_config(home, f"p{index}.json",
+                                         config(f"p{index}", f"项目{index}"))
+                with isolated_env(home):
+                    app = sidecar.Sidecar(instance_id="a" * 32, clock=self.clock)
+                    first = await app.dispatch("projects", {"page_size": 2}, "1" * 32)
+                    self.assertEqual([item["project_id"] for item in first["items"]],
+                                     ["p1", "p2"])
+                    token = first["next_cursor"]
+                    self.assertIsNotNone(token)
+                    self.assertNotIn("p3", json.dumps(first))
 
-                with self.assertRaises(sidecar.SidecarError) as ctx:
-                    await app.dispatch("projects", {"page_size": 3, "cursor": token}, "2" * 32)
-                self.assertEqual(ctx.exception.code, "invalid_cursor")
-                with self.assertRaises(sidecar.SidecarError) as ctx:
-                    await app.dispatch("projects", {"project_id": "p1", "page_size": 2,
-                                                    "cursor": token}, "3" * 32)
-                self.assertEqual(ctx.exception.code, "invalid_cursor")
-                with self.assertRaises(sidecar.SidecarError) as ctx:
-                    await app.dispatch("sessions", {"project_id": "p1", "page_size": 2,
-                                                    "cursor": token}, "4" * 32)
-                self.assertEqual(ctx.exception.code, "invalid_cursor")
+                    with self.assertRaises(sidecar.SidecarError) as ctx:
+                        await app.dispatch("projects", {
+                            "page_size": 3, "cursor": token}, "2" * 32)
+                    self.assertEqual(ctx.exception.code, "invalid_cursor")
+                    with self.assertRaises(sidecar.SidecarError) as ctx:
+                        await app.dispatch("projects", {
+                            "project_id": "p1", "page_size": 2,
+                            "cursor": token}, "3" * 32)
+                    self.assertEqual(ctx.exception.code, "invalid_cursor")
+                    with self.assertRaises(sidecar.SidecarError) as ctx:
+                        await app.dispatch("sessions", {
+                            "project_id": "p1", "page_size": 2,
+                            "cursor": token}, "4" * 32)
+                    self.assertEqual(ctx.exception.code, "invalid_cursor")
 
-                other = sidecar.Sidecar(instance_id="b" * 32, clock=self.clock)
-                with self.assertRaises(sidecar.SidecarError) as ctx:
-                    await other.dispatch("projects", {"page_size": 2, "cursor": token}, "5" * 32)
-                self.assertEqual(ctx.exception.code, "invalid_cursor")
+                    other = sidecar.Sidecar(instance_id="b" * 32, clock=self.clock)
+                    with self.assertRaises(sidecar.SidecarError) as ctx:
+                        await other.dispatch("projects", {
+                            "page_size": 2, "cursor": token}, "5" * 32)
+                    self.assertEqual(ctx.exception.code, "invalid_cursor")
 
-                self._clock[0] += 601
-                with self.assertRaises(sidecar.SidecarError) as ctx:
-                    await app.dispatch("projects", {"page_size": 2, "cursor": token}, "6" * 32)
-                self.assertEqual(ctx.exception.code, "invalid_cursor")
+                    self._clock[0] += 601
+                    with self.assertRaises(sidecar.SidecarError) as ctx:
+                        await app.dispatch("projects", {
+                            "page_size": 2, "cursor": token}, "6" * 32)
+                    self.assertEqual(ctx.exception.code, "invalid_cursor")
 
-                second = await app.dispatch("projects", {"page_size": 2}, "7" * 32)
-                next_token = second["next_cursor"]
-                projects_dir = home / ".gemini" / "config" / "projects"
-                (projects_dir / "p3.json").unlink()
-                (projects_dir / "p4.json").unlink()
-                write_project_config(home, "p6.json", config("p6", "项目6"))
-                write_project_config(home, "broken.json", "{bad")
-                third = await app.dispatch(
-                    "projects", {"page_size": 2, "cursor": next_token}, "8" * 32)
-                self.assertEqual(third["items"], [])
-                self.assertEqual(third["coverage"], "partial")
-                self.assertEqual(third["reason"], "invalid_config,project_disappeared")
-                self.assertIsNotNone(third["next_cursor"])
-                fourth = await app.dispatch(
-                    "projects", {"page_size": 2, "cursor": third["next_cursor"]}, "9" * 32)
-                self.assertEqual([item["project_id"] for item in fourth["items"]], ["p5"])
-                self.assertEqual(fourth["coverage"], "partial")
-                self.assertEqual(fourth["reason"], "invalid_config")
-                self.assertIsNone(fourth["next_cursor"])
-                self.assertNotIn("p6", json.dumps(fourth))
+                    second = await app.dispatch("projects", {"page_size": 2}, "7" * 32)
+                    cursor = second["next_cursor"]
+                    projects_dir = home / ".gemini" / "config" / "projects"
+                    for project_id in removed:
+                        (projects_dir / f"{project_id}.json").unlink()
+                    if add_broken:
+                        write_project_config(home, "p6.json", config("p6", "项目6"))
+                        write_project_config(home, "broken.json", "{bad")
+                    for index, (ids, coverage, reason, has_next) in enumerate(
+                            pages, start=8):
+                        page = await app.dispatch("projects", {
+                            "page_size": 2, "cursor": cursor}, f"{index:032x}")
+                        self.assertEqual(
+                            [item["project_id"] for item in page["items"]], ids)
+                        self.assertEqual(page["coverage"], coverage)
+                        self.assertEqual(page.get("reason"), reason)
+                        if has_next:
+                            self.assertIsNotNone(page.get("next_cursor"))
+                            cursor = page["next_cursor"]
+                        else:
+                            self.assertIsNone(page.get("next_cursor"))
+                    if add_broken:
+                        self.assertNotIn("p6", json.dumps(page))
 
     async def test_sessions_cursor_filtering_empty_page_disappear_and_fallback(self):
         with tempfile.TemporaryDirectory() as td:

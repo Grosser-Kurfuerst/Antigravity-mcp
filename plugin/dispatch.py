@@ -387,8 +387,25 @@ class Dispatcher:
 
     async def status_session(self, args: dict) -> dict:
         conversation = await self._get(args["conversation_id"])
+        cid = args["conversation_id"]
+        witness = None
+        validated_clear = False
+        if (self.manager.slots.get(cid) is None
+                and conversation.activity != "busy"
+                and self.manager.session_activity.get(cid) == "clear"):
+            # 旧 clear 仅在目标、主记录边界及全文指纹未变化时复用；不扫描全量历史。
+            # 文件追加或状态变化只影响本次展示，不丢弃边界证明，交给 send 路径核验旧前缀。
+            witness = self.manager.session_clear_witness.get(cid)
+            if witness is not None and (
+                    not isinstance(witness, ClearWitness)
+                    or not self._clear_witness_matches(witness, conversation)):
+                self._drop_clear_witness(cid)
+            if (isinstance(witness, ClearWitness)
+                    and conversation.run_state == "RUN_STATE_IDLE"):
+                validated_clear = await self._session_clear_witness_valid(conversation)
+        # 最后一次 await 之后按当前占位/证明组装快照，避免校验期间新派发或证明被替换后返回旧状态。
         data = conversation.status_data()
-        slot = self.manager.slots.get(args["conversation_id"])
+        slot = self.manager.slots.get(cid)
         if slot is not None:
             data["active_task_id"] = slot.task_id
             self.manager.request_recheck(slot.task_id)
@@ -398,24 +415,17 @@ class Dispatcher:
                 data["activity"] = (slot.activity
                                     if slot.activity in ("busy", "clear", "unknown")
                                     else "unknown")
+        elif conversation.activity == "busy":
+            data["activity"] = "busy"
         else:
-            remembered = self.manager.session_activity.get(args["conversation_id"])
-            if conversation.activity == "busy":
-                data["activity"] = "busy"
-            elif remembered == "clear":
-                # 旧 clear 仅在目标、主记录边界及全文指纹未变化时复用；不扫描全量历史。
-                # 文件追加或状态变化只影响本次展示，不丢弃边界证明，交给 send 路径核验旧前缀。
-                witness = self.manager.session_clear_witness.get(
-                    args["conversation_id"])
-                if witness is not None and (
-                        not isinstance(witness, ClearWitness)
-                        or not self._clear_witness_matches(witness, conversation)):
-                    self._drop_clear_witness(args["conversation_id"])
-                if conversation.run_state != "RUN_STATE_IDLE":
-                    data["activity"] = "unknown"
-                else:
-                    valid = await self._session_clear_witness_valid(conversation)
-                    data["activity"] = "clear" if valid else "unknown"
+            remembered = self.manager.session_activity.get(cid)
+            if remembered == "clear":
+                data["activity"] = (
+                    "clear" if (
+                        validated_clear
+                        and witness is not None
+                        and self.manager.session_clear_witness.get(cid) is witness)
+                    else "unknown")
             elif remembered in ("busy", "unknown"):
                 data["activity"] = remembered
         return data
