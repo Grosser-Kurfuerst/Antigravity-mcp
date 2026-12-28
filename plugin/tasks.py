@@ -302,6 +302,15 @@ class TaskManager:
     def _release_result(self, task_id: str) -> None:
         self._result_reservations.pop(task_id, None)
 
+    @staticmethod
+    def _drop_baseline(record: TaskRecord | None,
+                       slot: SessionSlot | None = None) -> None:
+        """释放已不再需要的基线（含旧全文见证），避免终态任务长期累积。"""
+        if record is not None:
+            record.baseline = None
+        if slot is not None:
+            slot.baseline = None
+
     def release_result(self, task_id: str) -> None:
         self._release_result(task_id)
 
@@ -420,6 +429,9 @@ class TaskManager:
         return record
 
     def remove_task(self, task_id: str) -> None:
+        record = self.tasks.get(task_id)
+        if record is not None:
+            self._drop_baseline(record)
         self._wake_waiters(task_id)
         self.tasks.pop(task_id, None)
         self._release_result(task_id)
@@ -542,6 +554,7 @@ class TaskManager:
             if receipt_kind == "initial_rejected":
                 record.state = "failed"
                 record.reason = receipt_reason or "initial_rejected"
+                self._drop_baseline(record, slot)
                 self._release_result(record.task_id)
                 self._wake_waiters(record.task_id)
                 return snapshot(record)
@@ -570,6 +583,7 @@ class TaskManager:
             record.state = "failed"
             record.reason = receipt_reason or "initial_rejected"
             slot.activity = "unknown"
+            self._drop_baseline(record, slot)
             self._release_result(record.task_id)
         else:
             record.delivery = "created_only"
@@ -799,6 +813,7 @@ class TaskManager:
         slot = self.slots.get(conversation_id)
         if slot is not None and slot.task_id == task_id:
             self.slots.pop(conversation_id, None)
+            self._drop_baseline(self.tasks.get(task_id), slot)
             self._release_result(task_id)
             if slot.inbox is not None and self.inboxes.get(conversation_id) is slot.inbox:
                 self.inboxes.pop(conversation_id, None)
@@ -927,6 +942,7 @@ class TaskManager:
         if cid is not None:
             self.session_activity[cid] = commit.activity
         if record.state in TERMINAL_TASK_STATES:
+            self._drop_baseline(record, slot)
             self._release_result(record.task_id)
             slot.version = self._new_slot_version()
             self._wake_waiters(record.task_id)
@@ -975,6 +991,8 @@ class TaskManager:
             record.result = None
         record.state = state
         record.reason = reason
+        if state in TERMINAL_TASK_STATES:
+            self._drop_baseline(record, slot)
         if state in TERMINAL_TASK_STATES or (
                 state == "uncertain" and reason in (
                     "resource_limit", "sensitive_result", "target_mismatch",
@@ -1011,6 +1029,7 @@ class TaskManager:
         cid = record.conversation_id
         if cid is None or self.slots.get(cid) is not slot:
             return
+        self._drop_baseline(record, slot)
         self._release_result(record.task_id)
         record.state = "uncertain"
         record.reason = "internal_error"
@@ -1030,6 +1049,8 @@ class TaskManager:
         if self._observer_factory is None:
             return None
         result = self._observer_factory(record, slot, inbox)
+        if result is not None:
+            self._drop_baseline(record, slot)
         if isinstance(result, asyncio.Task):
             slot.observe = result
         return result

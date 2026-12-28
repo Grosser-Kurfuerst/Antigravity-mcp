@@ -6,15 +6,16 @@ import time
 import unittest
 from pathlib import Path
 
-from helpers import (isolated_env, simple_history, write_project_config,
-                     write_transcript)
+from helpers import (ReplayHarness, isolated_env, make_reply, make_user_input,
+                     append_full_rows, append_main_rows, simple_history,
+                     write_long_rounds, write_project_config, write_transcript)
 
 import conversations
 import sidecar
 import tasks
 from hook import Stop
 from observer import StopInbox
-from transcript import Baseline
+from transcript import Baseline, ClearWitness, FileWitness, TranscriptCursor
 
 
 def req(number: int) -> str:
@@ -358,3 +359,127 @@ class ManagerReceiptOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class BaselineRetentionTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _long_baseline(cid="c1", count=128):
+        witnesses = tuple(
+            FileWitness("transcript_full.jsonl", 1, 2, 100 + index, 10,
+                        f"digest-{index}", ((index, f"step-{index}"),))
+            for index in range(count))
+        return Baseline(
+            cid, count - 1, "transcript.jsonl", 1, 2, 1000, "main-digest",
+            frozenset(), 0, count - 1, "gemini-4-neon-high",
+            full_witnesses=witnesses)
+
+    async def test_terminal_and_release_drop_baseline_and_keep_clear_witness(self):
+        manager = tasks.TaskManager("a" * 32, inboxes={})
+        baseline = self._long_baseline()
+        task_id = manager.task_id(req(1))
+        record = manager.create_task(
+            task_id, "send", req(1), "p1", None, None, "x")
+        record.conversation_id = "c1"
+        record.state = "accepted"
+        record.delivery = "accepted"
+        inbox = StopInbox("c1", started_ns=0)
+        slot = manager.bind_slot(
+            "c1", task_id, started_ns=0, baseline=baseline, inbox=inbox,
+            activity="busy")
+        record.baseline = baseline
+        clear = ClearWitness(
+            conversation_id="c1", project_id="p1", environment_id=None,
+            cursor=TranscriptCursor("c1", last_step=255),
+            full_witnesses=baseline.full_witnesses[:2],
+            ending="NO_TOOL_CALL")
+        text = "长文结果" * 3000
+        commit = tasks.ObservationCommit(
+            state="completed", reason="NO_TOOL_CALL", activity="clear",
+            reply_step=255, result_text=text, background=frozenset(),
+            last_notice_step=255, run_state="RUN_STATE_IDLE", stale=False,
+            release=True, clear_witness=clear, slot_version=slot.version)
+        self.assertTrue(manager.commit_observation(record, slot, commit))
+        self.assertIsNone(record.baseline)
+        self.assertIsNone(slot.baseline)
+        self.assertNotIn("c1", manager.slots)
+        preserved = manager.session_clear_witness["c1"]
+        self.assertIsInstance(preserved, ClearWitness)
+        self.assertEqual(preserved.full_witnesses, baseline.full_witnesses[:2])
+        self.assertIn("c1", manager.session_activity)
+        page = tasks.snapshot(record, offset=4096, limit=256)
+        self.assertEqual(page["result"]["text"], text[4096:4096 + 256])
+        self.assertTrue(page["result"]["truncated"])
+
+        # 重复多轮后，终态任务不保留任何历史全文见证。
+        for number in range(2, 6):
+            record_n = self._make_task_with_baseline(manager, number)
+            slot_n = manager.slots["c1"]
+            clear_n = ClearWitness(
+                conversation_id="c1", project_id="p1", environment_id=None,
+                cursor=TranscriptCursor("c1", last_step=256 + number),
+                full_witnesses=(), ending="NO_TOOL_CALL")
+            manager.commit_observation(record_n, slot_n, tasks.ObservationCommit(
+                state="completed", reason="NO_TOOL_CALL", activity="clear",
+                reply_step=257 + number, result_text="完成",
+                background=frozenset(), last_notice_step=257 + number,
+                run_state="RUN_STATE_IDLE", stale=False, release=True,
+                clear_witness=clear_n, slot_version=slot_n.version))
+        held = [record for record in manager.tasks.values() if record.baseline]
+        self.assertEqual(held, [])
+
+    @staticmethod
+    def _make_task_with_baseline(manager, number):
+        baseline = BaselineRetentionTests._long_baseline()
+        task_id = manager.task_id(req(number))
+        record = manager.create_task(
+            task_id, "send", req(number), "p1", None, None, "x")
+        record.conversation_id = "c1"
+        record.state = "accepted"
+        record.delivery = "accepted"
+        slot = manager.bind_slot(
+            "c1", task_id, started_ns=0, baseline=baseline,
+            inbox=StopInbox("c1", started_ns=0), activity="busy")
+        record.baseline = baseline
+        return record
+
+    async def test_long_history_send_releases_baseline_across_multiple_dispatches(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            with isolated_env(home):
+                async with ReplayHarness(home) as h:
+                    _, _, _, _ = write_long_rounds(home, 32)
+                    first = await h.app.dispatch("send", {
+                        "conversation_id": "c1", "prompt": "第一轮续发",
+                    }, h.next_req())
+                    first_id = first["task_id"]
+                    self.assertIsNone(h.app.manager.tasks[first_id].baseline)
+                    rows = [make_user_input(64, "第一轮续发"),
+                            make_reply(65, "第一轮结果")]
+                    append_main_rows(home, "c1", rows)
+                    append_full_rows(home, "c1", rows)
+                    await h.sync(first_id)
+                    await h.stop(fully_idle=True)
+                    await h.sync(first_id)
+                    done = await h.status(first_id)
+                    self.assertEqual((done["state"], done["reply_step"]),
+                                     ("completed", 65))
+                    self.assertIn("c1", h.app.manager.session_clear_witness)
+
+                    second = await h.app.dispatch("send", {
+                        "conversation_id": "c1", "prompt": "第二轮续发",
+                    }, h.next_req())
+                    second_id = second["task_id"]
+                    self.assertIsNone(h.app.manager.tasks[second_id].baseline)
+                    rows = [make_user_input(66, "第二轮续发"),
+                            make_reply(67, "第二轮结果")]
+                    append_main_rows(home, "c1", rows)
+                    append_full_rows(home, "c1", rows)
+                    await h.sync(second_id)
+                    await h.stop(fully_idle=True)
+                    await h.sync(second_id)
+                    done = await h.status(second_id)
+                    self.assertEqual((done["state"], done["reply_step"]),
+                                     ("completed", 67))
+                    self.assertTrue(all(
+                        record.baseline is None
+                        or not record.baseline.full_witnesses
+                        for record in h.app.manager.tasks.values()))
