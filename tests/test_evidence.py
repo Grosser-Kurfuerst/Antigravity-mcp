@@ -1,0 +1,309 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from helpers import (make_background_finish, make_background_start,
+                     make_canceled_tool, make_foreground_done, make_reply,
+                     make_tool_planner, make_truncated_row, make_user_input,
+                     sample_background_rows, transcript_logs,
+                     write_transcript)
+from evidence import EvidenceState, needs_full_row
+from transcript import TranscriptReader
+
+
+def snapshot(ev: EvidenceState) -> dict:
+    return {
+        "pending": tuple(sorted(ev.pending)),
+        "last_notice_step": ev.last_notice_step,
+        "background_unknown": ev.background_unknown,
+        "model_steps": tuple(ev.model_steps),
+        "input_first_seen": ev.input_first_seen,
+        "latest_input_step": ev.latest_input_step,
+        "input_steps": ev.input_steps,
+        "last_canceled_step": ev.last_canceled_step,
+        "after_canceled_activity": ev.after_canceled_activity,
+        "reply_step": ev.reply_step,
+        "reply_model": ev.reply_model,
+        "reply_text": ev.reply_text,
+        "sensitive_result": ev.sensitive_result,
+        "reply_incomplete": ev.reply_incomplete,
+        "result_incomplete": ev.result_incomplete,
+        "resource_limit": ev.resource_limit,
+        "notice_limit": ev.notice_limit,
+    }
+
+
+def ownership_snapshot(ev: EvidenceState) -> dict:
+    data = snapshot(ev)
+    data.update({
+        "input_unverified": ev.input_unverified,
+        "input_step": ev.input_step,
+        "ambiguous_input": ev.ambiguous_input,
+        "last_ambiguous_step": ev.last_ambiguous_step,
+        "first_input_mismatch": ev.first_input_mismatch,
+    })
+    return data
+
+
+def apply_rows(ev: EvidenceState, main_rows: list[dict],
+               full_by_step: dict[int, dict] | None, *, late_full: bool = False) -> None:
+    full_by_step = full_by_step or {}
+    for row in main_rows:
+        step = row.get("step_index")
+        if needs_full_row(row):
+            full = full_by_step.get(step)
+            if late_full or full is None:
+                ev.apply_full_error(row, "result_incomplete")
+            else:
+                ev.apply_row(row, resolved=full)
+        else:
+            ev.apply_row(row)
+    if late_full:
+        for pending in ev.pending_reads():
+            full = full_by_step.get(pending.step)
+            if full is None:
+                ev.apply_pending_error(pending.kind, pending.step,
+                                       "result_incomplete")
+            else:
+                ev.apply_resolved_pending(pending.kind, pending.step, full)
+
+
+def full_map(full_rows: list[dict]) -> dict[int, dict]:
+    return {row["step_index"]: row for row in full_rows}
+
+
+class EvidenceReplayTests(unittest.TestCase):
+    cid = "c1"
+
+    def samples(self) -> list[tuple[str, list[dict], list[dict]]]:
+        cid = self.cid
+        prompt = "测试批处理输入正文，必须足够长以便截断。"
+        long_reply = "这是一段足够长的完整回复正文，用于验证迟到全文回放后的候选事实。"
+        f4_main = [
+            make_truncated_row(make_user_input(0, prompt), k=10),
+            make_user_input(1, "插话输入"),
+            make_reply(2, long_reply),
+        ]
+        f4_full = [
+            make_user_input(0, prompt),
+            make_user_input(1, "插话输入"),
+            make_reply(2, long_reply),
+        ]
+        f5 = [
+            make_user_input(0, prompt),
+            make_canceled_tool(1),
+            make_foreground_done(2),
+            make_reply(3, long_reply),
+        ]
+        f6_main = [
+            make_user_input(0, prompt),
+            make_tool_planner(1),
+            make_truncated_row(make_background_start(cid, 2), k=10),
+            make_reply(3, long_reply),
+        ]
+        f6_full = [
+            make_user_input(0, prompt),
+            make_tool_planner(1),
+            make_background_start(cid, 2),
+            make_reply(3, long_reply),
+        ]
+        f7_main = [
+            make_user_input(0, prompt),
+            make_tool_planner(1),
+            make_truncated_row(make_background_start(cid, 2), k=10),
+            make_truncated_row(make_background_start(cid, 3), k=10),
+            make_truncated_row(make_background_finish(4, cid, 2), k=10),
+            make_truncated_row(make_background_finish(5, cid, 3), k=10),
+            make_truncated_row(make_reply(6, long_reply), k=10),
+        ]
+        f7_full = [
+            make_user_input(0, prompt),
+            make_tool_planner(1),
+            make_background_start(cid, 2),
+            make_background_start(cid, 3),
+            make_background_finish(4, cid, 2),
+            make_background_finish(5, cid, 3),
+            make_reply(6, long_reply),
+        ]
+        p2 = sample_background_rows(cid, prompt)
+        p2 = [dict(row) for row in p2]
+        p2[3]["model"] = "gemini-4-neon-xhigh"
+        p2[6]["model"] = "gemini-4-neon-xhigh"
+        return [
+            ("F4 多输入归属", f4_main, f4_full),
+            ("F5 取消后继续", f5, f5),
+            ("F6 截断后台启动", f6_main, f6_full),
+            ("F7 截断通知与回复", f7_main, f7_full),
+            ("P2 后台样本", p2, p2),
+        ]
+
+    def _matcher(self, prompt: str):
+        return lambda text: text == prompt
+
+    def test_history_and_incremental_replay_share_same_facts(self):
+        for name, main_rows, full_rows in self.samples():
+            with self.subTest(sample=name):
+                prompt = full_rows[0]["content"].split("\n", 1)[1].split(
+                    "\n</USER_REQUEST>", 1)[0]
+                fulls = full_map(full_rows)
+                # 历史入口使用完整行集直接重建基线事实。
+                history = EvidenceState(self.cid)
+                apply_rows(history, main_rows, fulls)
+                # 实时入口采用归属判断；整批与逐行副本推进得到完全相同的归属事实。
+                incremental = EvidenceState(self.cid,
+                                            input_matcher=self._matcher(prompt))
+                apply_rows(incremental, main_rows, fulls)
+                rowwise = EvidenceState(self.cid,
+                                        input_matcher=self._matcher(prompt))
+                for row in main_rows:
+                    clone = rowwise.copy()
+                    apply_rows(clone, [row], fulls)
+                    rowwise = clone
+                self.assertEqual(ownership_snapshot(incremental),
+                                 ownership_snapshot(rowwise))
+                # 迟到全文回放：先按主行记录未决事实，再按原步骤送回同一解析规则。
+                late = EvidenceState(self.cid,
+                                     input_matcher=self._matcher(prompt))
+                apply_rows(late, main_rows, fulls, late_full=True)
+                self.assertEqual(ownership_snapshot(incremental),
+                                 ownership_snapshot(late))
+                # 两种入口对共享事实保持一致；归属字段只在实时入口有语义。
+                self.assertEqual(snapshot(history), snapshot(incremental))
+                self.assertEqual(snapshot(history), snapshot(late))
+                if name.startswith("F4"):
+                    self.assertEqual(history.input_step, 1)
+                    self.assertEqual(incremental.input_step, 0)
+                    self.assertTrue(incremental.ambiguous_input)
+                    self.assertEqual(incremental.latest_input_step, 1)
+                if name.startswith("F5"):
+                    self.assertEqual(history.last_canceled_step, 1)
+                    self.assertTrue(history.after_canceled_activity)
+                if name.startswith("F6"):
+                    self.assertEqual(history.pending, {"c1/task-2"})
+                if name.startswith(("F7", "P2")):
+                    self.assertEqual(history.pending, set())
+                if name.startswith(("F7", "P2")):
+                    self.assertEqual(history.reply_text,
+                                     fulls[main_rows[-1]["step_index"]]["content"])
+                if name.startswith("F7"):
+                    self.assertEqual(history.last_notice_step, 5)
+                    self.assertEqual(history.model_steps,
+                                     [(1, "gemini-4-neon-high")])
+
+    def test_half_written_main_line_resume_matches_batch(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            for name, main_rows, full_rows in self.samples():
+                with self.subTest(sample=name):
+                    cid = self.cid
+                    logs = write_transcript(home, cid, main_rows, full_rows)
+                    raw_main = (logs / "transcript.jsonl").read_bytes()
+                    main_path, _ = transcript_logs(home, cid)
+                    first_line_end = raw_main.find(b"\n")
+                    self.assertGreater(first_line_end, 2)
+                    split = first_line_end // 2
+                    main_path.write_bytes(raw_main[:split])
+                    reader = TranscriptReader(cid, root=home)
+                    first = reader.refresh(None)
+                    self.assertTrue(first.complete is False)
+                    rows: list[dict] = list(first.rows)
+                    cursor = first.cursor
+                    main_path.write_bytes(raw_main)
+                    second = reader.refresh(cursor)
+                    self.assertTrue(second.complete)
+                    rows.extend(second.rows)
+                    self.assertEqual([row["step_index"] for row in rows],
+                                     [row["step_index"] for row in main_rows])
+                    prompt = full_rows[0]["content"].split("\n", 1)[1].split(
+                        "\n</USER_REQUEST>", 1)[0]
+                    incremental = EvidenceState(
+                        cid, input_matcher=self._matcher(prompt))
+                    apply_rows(incremental, main_rows, full_map(full_rows))
+                    resumed = EvidenceState(
+                        cid, input_matcher=self._matcher(prompt))
+                    apply_rows(resumed, rows, full_map(full_rows))
+                    self.assertEqual(ownership_snapshot(incremental),
+                                     ownership_snapshot(resumed))
+
+    def test_late_full_reply_does_not_become_latest_over_later_steps(self):
+        ev = EvidenceState(self.cid, input_matcher=lambda text: True)
+        old_reply = make_reply(1, "旧的回复正文，足够长以便截断测试。")
+        main = [make_user_input(0, "输入"), make_truncated_row(old_reply, k=5),
+                make_reply(2, "新的回复")]
+        full = [make_user_input(0, "输入"), old_reply, make_reply(2, "新的回复")]
+        apply_rows(ev, main, full_map(full), late_full=True)
+        self.assertEqual(ev.reply_step, 2)
+        self.assertEqual(ev.reply_text, "新的回复")
+        self.assertNotIn(1, ev.reply_unresolved)
+        for real_pending in ev.pending_reads():
+            self.assertNotEqual((real_pending.kind, real_pending.step),
+                                ("reply", 1))
+
+    def test_late_full_input_and_background_are_applied_at_original_step(self):
+        cid = self.cid
+        prompt = "原始输入正文，长度足够用于截断测试。"
+        main = [
+            make_truncated_row(make_user_input(0, prompt), k=8),
+            make_truncated_row(make_background_start(cid, 1), k=8),
+            make_truncated_row(make_background_finish(2, cid, 1), k=8),
+            make_reply(3, "完成回复"),
+        ]
+        full = [
+            make_user_input(0, prompt),
+            make_background_start(cid, 1),
+            make_background_finish(2, cid, 1),
+            make_reply(3, "完成回复"),
+        ]
+        ev = EvidenceState(cid, input_matcher=self._matcher(prompt))
+        apply_rows(ev, main, full_map(full), late_full=True)
+        self.assertEqual(ev.input_step, 0)
+        self.assertEqual(ev.input_steps, (0,))
+        self.assertEqual(ev.pending, set())
+        self.assertEqual(ev.last_notice_step, 2)
+        self.assertEqual(ev.reply_step, 3)
+        self.assertFalse(hasattr(ev, "full_undo"))
+
+    def test_full_invalidation_restores_activity_facts_without_old_undo_log(self):
+        cid = self.cid
+        prompt = "原始输入正文，长度足够用于截断测试。"
+        reply = "这是一段足够长的完成回复正文，用于验证全文失效后的回复回滚。"
+        main = [
+            make_truncated_row(make_user_input(0, prompt), k=8),
+            make_truncated_row(make_background_start(cid, 1), k=8),
+            make_truncated_row(make_background_finish(2, cid, 1), k=8),
+            make_truncated_row(make_reply(3, reply), k=8),
+        ]
+        full = [
+            make_user_input(0, prompt),
+            make_background_start(cid, 1),
+            make_background_finish(2, cid, 1),
+            make_reply(3, reply),
+        ]
+        ev = EvidenceState(cid, input_matcher=self._matcher(prompt))
+        apply_rows(ev, main, full_map(full))
+        self.assertEqual(ev.pending, set())
+        transition = ev.invalidate_full_events()
+        self.assertTrue(transition.changed)
+        self.assertEqual(ev.input_step, None)
+        self.assertTrue(ev.input_unverified)
+        self.assertEqual(set(ev.input_unresolved), {0})
+        self.assertEqual(set(ev.background_unresolved), {1})
+        self.assertEqual(set(ev.notice_unresolved), {2})
+        self.assertEqual(ev.pending, set())
+        self.assertIsNone(ev.last_notice_step)
+        self.assertTrue(ev.result_incomplete)
+        # 重新按原步骤解析仍可恢复同样事实。
+        for pending in list(ev.pending_reads()):
+            ev.apply_resolved_pending(pending.kind, pending.step,
+                                      full_map(full)[pending.step])
+        self.assertEqual(ev.input_step, 0)
+        self.assertEqual(ev.pending, set())
+        self.assertEqual(ev.last_notice_step, 2)
+        self.assertEqual(ev.reply_text, reply)
+        self.assertTrue(ev.reply_source_row is not None)
+        self.assertFalse(ev.result_incomplete)
+
+
+if __name__ == "__main__":
+    unittest.main()

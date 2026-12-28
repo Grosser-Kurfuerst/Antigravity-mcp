@@ -1,0 +1,858 @@
+"""会话记录的统一纯解析与事实累积；不访问文件、网络或任务表。"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Callable
+
+import limits
+import privacy
+
+MAX_PENDING_NOTICES = limits.MAX_PENDING_EVENTS
+MAX_PENDING_NOTICE_BYTES = limits.MAX_RESULT_BYTES
+
+START = re.compile(
+    r"(?:^|\n)Tool is running as a background task with task id: ([A-Za-z0-9_-]+/task-[0-9]+)\r?(?=\n|$)"
+)
+ENVELOPE_TOKEN = re.compile(r"(?m)^<SYSTEM_MESSAGE>")
+NOTICE_HEADER = re.compile(
+    r'^\[Message\] timestamp=\S+ sender=([A-Za-z0-9_-]+/task-[0-9]+) '
+    r'priority=\w+ content=Task id "([A-Za-z0-9_-]+/task-[0-9]+)" finished with result:'
+)
+USER_REQUEST_OPEN = "<USER_REQUEST>\n"
+USER_REQUEST_CLOSE = "\n</USER_REQUEST>"
+EXTERNAL_BLOCKS = ("ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE")
+
+
+def finished_task_id(text: str) -> str | None:
+    """只解析行首完整系统信封内的首个完成通知。"""
+    opening = ENVELOPE_TOKEN.search(text)
+    if opening is None:
+        return None
+    line_end = text.find("\n", opening.end())
+    if line_end < 0:
+        return None
+    if text[opening.start():line_end].rstrip("\r") != "<SYSTEM_MESSAGE>":
+        return None
+    header = text[line_end + 1:].split("\n", 1)[0]
+    if header.endswith("\r"):
+        header = header[:-1]
+    notice = NOTICE_HEADER.match(header)
+    if notice is None or notice.group(1) != notice.group(2):
+        return None
+    return notice.group(1)
+
+
+def _valid_user_tail(tail: str) -> bool:
+    pos = 0
+    size = len(tail)
+    while True:
+        while pos < size and tail[pos] in " \t\r\n":
+            pos += 1
+        if pos == size:
+            return True
+        matched = False
+        for tag in EXTERNAL_BLOCKS:
+            open_tag = f"<{tag}>"
+            if not tail.startswith(open_tag, pos):
+                continue
+            end = tail.find(f"</{tag}>", pos + len(open_tag))
+            if end < 0:
+                return False
+            pos = end + len(f"</{tag}>")
+            matched = True
+            break
+        if not matched:
+            return False
+
+
+def extract_user_request(content: str) -> str | None:
+    """精确取出 <USER_REQUEST> 单层外框内的原始正文；尾随允许已识别元数据块。"""
+    if not isinstance(content, str) or not content.startswith(USER_REQUEST_OPEN):
+        return None
+    start = len(USER_REQUEST_OPEN)
+    index = content.find(USER_REQUEST_CLOSE, start)
+    if index < 0:
+        return None
+    tail = content[index + len(USER_REQUEST_CLOSE):]
+    if not _valid_user_tail(tail):
+        return None
+    return content[start:index]
+
+
+def trusted_model(value) -> str | None:
+    if isinstance(value, str) and value and not privacy.contains_secret(value):
+        return value
+    return None
+
+
+def background_task_id(content: str, cid: str, idx: int) -> str | None:
+    starts = list(START.finditer(content))
+    expected = f"{cid}/task-{idx}"
+    if len(starts) != 1 or starts[0].group(1) != expected:
+        return None
+    return expected
+
+
+def needs_full_row(row: dict) -> bool:
+    """主行是否需要补齐完整正文；只检查结构，不解释记录语义。"""
+    if not isinstance(row, dict):
+        return False
+    truncated = row.get("truncated_fields", [])
+    if (not isinstance(truncated, list)
+            or not all(isinstance(item, str) for item in truncated)):
+        return False
+    if any(item != "content" for item in truncated):
+        return False
+    return "content" in truncated
+
+
+@dataclass(frozen=True)
+class RowEvent:
+    step: int
+    kind: str
+    model_values: tuple[str, ...] = ()
+    input_status: str | None = None
+    task_id: str | None = None
+    reply_text: str | None = None
+    reply_model: str | None = None
+    sensitive: bool = False
+    from_full: bool = False
+    main_row: dict | None = None
+    activity_kind: bool = False
+
+
+@dataclass(frozen=True)
+class StepTransition:
+    event: RowEvent | None = None
+    stop_invalidation_step: int | None = None
+    changed: bool = True
+
+
+@dataclass(frozen=True)
+class PendingRead:
+    kind: str
+    step: int
+    row: dict
+
+
+@dataclass
+class EvidenceState:
+    """按步骤累积的会话事实，历史基线与实时观察共用同一套解析。"""
+
+    cid: str
+    input_matcher: Callable[[str], bool] | None = None
+    initial_pending: frozenset[str] = frozenset()
+    last_step: int = -1
+    events: dict[int, RowEvent] = field(default_factory=dict)
+    model_by_step: dict[int, list[str]] = field(default_factory=dict)
+    input_unresolved: dict[int, dict] = field(default_factory=dict)
+    reply_unresolved: dict[int, dict] = field(default_factory=dict)
+    notice_unresolved: dict[int, dict] = field(default_factory=dict)
+    background_unresolved: dict[int, dict] = field(default_factory=dict)
+    history_changed: bool = False
+    notice_limit: bool = False
+    sticky_resource_limit: bool = False
+
+    # 派生事实
+    pending: set[str] = field(default_factory=set)
+    last_notice_step: int | None = None
+    background_unknown: bool = False
+    model_steps: list[tuple[int, str]] = field(default_factory=list)
+    input_first_seen: bool = False
+    input_unverified: bool = False
+    input_step: int | None = None
+    latest_input_step: int | None = None
+    input_steps: tuple[int, ...] = ()
+    ambiguous_input: bool = False
+    last_ambiguous_step: int | None = None
+    first_input_mismatch: bool = False
+    last_canceled_step: int | None = None
+    after_canceled_activity: bool = False
+    reply_step: int | None = None
+    reply_model: str | None = None
+    reply_text: str | None = None
+    sensitive_result: bool = False
+    reply_incomplete: bool = False
+    reply_source_row: dict | None = None
+    resource_limit: bool = False
+
+    def __post_init__(self) -> None:
+        self._recompute()
+
+    @property
+    def ownership(self) -> bool:
+        return self.input_matcher is not None
+
+    @property
+    def result_incomplete(self) -> bool:
+        return (self.reply_incomplete
+                or bool(self.notice_unresolved)
+                or bool(self.background_unresolved))
+
+    @property
+    def input_main_row(self) -> dict | None:
+        if not self.input_unresolved:
+            return None
+        step = min(self.input_unresolved)
+        row = self.input_unresolved[step]
+        return dict(row) if isinstance(row, dict) else None
+
+    def copy(self) -> "EvidenceState":
+        clone = EvidenceState.__new__(EvidenceState)
+        for name, value in self.__dict__.items():
+            if name == "events":
+                setattr(clone, name, {
+                    key: RowEvent(**{
+                        k: (dict(v) if k == "main_row" and isinstance(v, dict) else v)
+                        for k, v in event.__dict__.items()
+                    })
+                    for key, event in value.items()
+                })
+            elif name == "model_by_step":
+                setattr(clone, name, {k: list(v) for k, v in value.items()})
+            elif name in ("input_unresolved", "reply_unresolved",
+                          "notice_unresolved", "background_unresolved"):
+                setattr(clone, name, {
+                    k: (dict(v) if isinstance(v, dict) else v)
+                    for k, v in value.items()
+                })
+            elif name == "pending":
+                setattr(clone, name, set(value))
+            elif name in ("model_steps",):
+                setattr(clone, name, list(value))
+            elif name == "input_steps":
+                setattr(clone, name, tuple(value))
+            elif name == "reply_source_row" and isinstance(value, dict):
+                setattr(clone, name, dict(value))
+            else:
+                setattr(clone, name, value)
+        return clone
+
+    # ---------- 派生事实重算 ----------
+
+    def _recompute(self) -> None:
+        pending = set(self.initial_pending)
+        last_notice: int | None = None
+        background_unknown = False
+        for step in sorted(self.events):
+            event = self.events[step]
+            if event.kind == "background_start" and event.task_id is not None:
+                pending.add(event.task_id)
+            elif event.kind == "background_unknown":
+                background_unknown = True
+            elif event.kind == "notice":
+                task_id = event.task_id
+                if task_id is not None and task_id in pending:
+                    pending.discard(task_id)
+                    if last_notice is None or step > last_notice:
+                        last_notice = step
+        self.pending = pending
+        self.last_notice_step = last_notice
+        self.background_unknown = background_unknown
+
+        models: list[tuple[int, str]] = []
+        for step in sorted(self.model_by_step):
+            for model in self.model_by_step[step]:
+                if not any(existing == model for _, existing in models):
+                    models.append((step, model))
+        self.model_steps = models
+
+        canceled: int | None = None
+        continued = False
+        for step in sorted(self.events):
+            event = self.events[step]
+            if event.kind == "canceled":
+                canceled = step
+                continued = False
+            elif canceled is not None and step > canceled and event.activity_kind:
+                continued = True
+        self.last_canceled_step = canceled
+        self.after_canceled_activity = continued
+
+        self.input_first_seen = False
+        self.input_unverified = False
+        self.input_step = None
+        self.latest_input_step = None
+        self.input_steps = ()
+        self.ambiguous_input = False
+        self.last_ambiguous_step = None
+        self.first_input_mismatch = False
+        input_steps: list[int] = []
+        if self.ownership:
+            seen = False
+            for step in sorted(self.events):
+                event = self.events[step]
+                if event.kind != "input":
+                    continue
+                status = event.input_status
+                input_steps.append(step)
+                self.latest_input_step = step
+                if status == "shape_invalid":
+                    self.ambiguous_input = True
+                    self.last_ambiguous_step = step
+                    continue
+                if seen:
+                    self.ambiguous_input = True
+                    self.last_ambiguous_step = step
+                    continue
+                seen = True
+                self.input_first_seen = True
+                if status == "pending":
+                    self.input_unverified = True
+                elif status == "matched":
+                    self.input_step = step
+                elif status == "mismatch":
+                    self.first_input_mismatch = True
+                    self.ambiguous_input = True
+                    self.last_ambiguous_step = step
+                elif status == "content_invalid":
+                    self.ambiguous_input = True
+                    self.last_ambiguous_step = step
+            self.input_steps = tuple(input_steps)
+        else:
+            for step in sorted(self.events):
+                event = self.events[step]
+                if event.kind != "input":
+                    continue
+                if event.input_status != "valid":
+                    self.history_changed = True
+                    continue
+                input_steps.append(step)
+                self.latest_input_step = step
+            self.input_steps = tuple(input_steps)
+            self.input_first_seen = bool(input_steps)
+
+        self.reply_step = None
+        self.reply_model = None
+        self.reply_text = None
+        self.sensitive_result = False
+        self.reply_incomplete = False
+        self.reply_source_row = None
+        last_event = self.events.get(self.last_step)
+        if last_event is not None and last_event.kind == "reply":
+            self.reply_step = self.last_step
+            self.reply_model = last_event.reply_model
+            self.reply_text = last_event.reply_text
+            self.sensitive_result = last_event.sensitive
+            if last_event.from_full and isinstance(last_event.main_row, dict):
+                self.reply_source_row = dict(last_event.main_row)
+        elif last_event is not None and last_event.kind == "reply_invalid":
+            self.reply_incomplete = True
+        if self.last_step in self.reply_unresolved:
+            self.reply_incomplete = True
+            self.reply_step = None
+            self.reply_model = None
+            self.reply_text = None
+            self.sensitive_result = False
+            self.reply_source_row = None
+        if self.last_step in self.notice_unresolved or self.last_step in self.background_unresolved:
+            pass
+        self.resource_limit = bool(self.sticky_resource_limit or self.notice_limit)
+        if last_event is not None and last_event.kind == "reply_resource":
+            self.resource_limit = True
+        if not self.ownership and self.reply_step is not None:
+            if self.latest_input_step is not None and self.latest_input_step < self.reply_step:
+                self.input_step = self.latest_input_step
+            else:
+                self.input_step = None
+
+    # ---------- 结构校验与事件写入 ----------
+
+    @staticmethod
+    def _shape(row: dict) -> tuple[str, str, str, str, list | None, str | None] | None:
+        if not isinstance(row, dict):
+            return None
+        kind = row.get("type")
+        source = row.get("source")
+        status = row.get("status")
+        if not all(isinstance(value, str) for value in (kind, source, status)):
+            return None
+        truncated = row.get("truncated_fields", [])
+        if (not isinstance(truncated, list)
+                or not all(isinstance(item, str) for item in truncated)):
+            return None
+        content = row.get("content", "")
+        if not isinstance(content, str):
+            return None
+        tool_calls = row.get("tool_calls")
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            return None
+        model = trusted_model(row.get("model"))
+        return kind, source, status, content, tool_calls, model
+
+    def advance_boundary(self, step: int) -> None:
+        if type(step) is int and step > self.last_step:
+            self.last_step = step
+            self._recompute()
+
+    def _add_model(self, step: int, model: str | None) -> None:
+        if model is None:
+            return
+        values = self.model_by_step.setdefault(step, [])
+        if model not in values:
+            values.append(model)
+
+    def _prune_before_new_step(self, step: int) -> None:
+        previous = self.events.get(self.last_step)
+        if (self.last_step >= 0 and previous is not None
+                and previous.kind == "reply"):
+            self.events[self.last_step] = RowEvent(
+                step=previous.step, kind="reply_old",
+                model_values=previous.model_values,
+                reply_model=previous.reply_model,
+                activity_kind=previous.activity_kind)
+        # 旧步骤的未决回复在后续步骤到达后不再作为候选，保留其他待补项。
+        for key in [key for key in self.reply_unresolved if key < step]:
+            self.reply_unresolved.pop(key, None)
+        self.events.pop(step, None)
+
+    def _store_notice_unresolved(self, row: dict, idx: int) -> bool:
+        if idx in self.notice_unresolved:
+            return True
+        content = row.get("content", "")
+        cost = len(content.encode("utf-8", "replace")) if isinstance(content, str) else 0
+        used = sum(
+            len(item.get("content", "").encode("utf-8", "replace"))
+            if isinstance(item.get("content", ""), str) else 0
+            for item in self.notice_unresolved.values()
+        )
+        if (len(self.notice_unresolved) >= MAX_PENDING_NOTICES
+                or used + cost > MAX_PENDING_NOTICE_BYTES):
+            self.notice_limit = True
+            return False
+        self.notice_unresolved[idx] = dict(row)
+        return True
+
+    @staticmethod
+    def _resolved_shape(resolved: dict) -> tuple[str, list | None, str | None] | None:
+        if not isinstance(resolved, dict):
+            return None
+        content = resolved.get("content")
+        truncated = resolved.get("truncated_fields", [])
+        tools = resolved.get("tool_calls")
+        if (not isinstance(content, str)
+                or not isinstance(truncated, list)
+                or not all(isinstance(item, str) for item in truncated)
+                or truncated
+                or (tools is not None and not isinstance(tools, list))):
+            return None
+        return content, tools, trusted_model(resolved.get("model"))
+
+    def _input_event(self, idx: int, content: str, *, seen_before: bool,
+                     from_full: bool = False,
+                     main_row: dict | None = None) -> tuple[StepTransition, int | None]:
+        raw = extract_user_request(content)
+        if raw is None:
+            if self.ownership:
+                event = RowEvent(idx, "input", input_status="content_invalid",
+                                 activity_kind=True)
+                self.events[idx] = event
+                self._recompute()
+                return StepTransition(event=event, stop_invalidation_step=idx), idx
+            self.history_changed = True
+            self._recompute()
+            return StepTransition(), None
+        if not self.ownership:
+            event = RowEvent(
+                idx, "input", input_status="valid",
+                model_values=tuple(self.model_by_step.get(idx, ())),
+                activity_kind=True)
+            self.events[idx] = event
+            self._recompute()
+            return StepTransition(event=event), None
+        try:
+            matched = bool(self.input_matcher(raw))
+        except Exception:
+            matched = False
+        status = "matched" if matched else "mismatch"
+        event = RowEvent(
+            idx, "input", input_status=status,
+            model_values=tuple(self.model_by_step.get(idx, ())),
+            from_full=from_full and matched,
+            main_row=dict(main_row) if matched and from_full and main_row is not None else None,
+            activity_kind=True)
+        self.events[idx] = event
+        self._recompute()
+        stop_invalidation = idx if (not matched or seen_before) else None
+        return StepTransition(event=event, stop_invalidation_step=stop_invalidation), stop_invalidation
+
+    def _background_event(self, idx: int, content: str | None, *,
+                          from_full: bool = False,
+                          main_row: dict | None = None) -> tuple[StepTransition, int | None]:
+        task_id = background_task_id(content, self.cid, idx) if content is not None else None
+        if task_id is None:
+            event = RowEvent(
+                idx, "background_unknown",
+                model_values=tuple(self.model_by_step.get(idx, ())),
+                from_full=from_full, main_row=main_row,
+                activity_kind=True)
+            self.events[idx] = event
+            self._recompute()
+            return StepTransition(event=event), None
+        event = RowEvent(
+            idx, "background_start", task_id=task_id,
+            model_values=tuple(self.model_by_step.get(idx, ())),
+            from_full=from_full, main_row=main_row,
+            activity_kind=True)
+        self.events[idx] = event
+        self._recompute()
+        return StepTransition(event=event, stop_invalidation_step=idx), idx
+
+    def _notice_event(self, idx: int, content: str | None, *,
+                      from_full: bool = False,
+                      main_row: dict | None = None) -> StepTransition:
+        task_id = finished_task_id(content) if content is not None else None
+        event = RowEvent(
+            idx, "notice" if content is not None else "other", task_id=task_id,
+            model_values=tuple(self.model_by_step.get(idx, ())),
+            from_full=from_full, main_row=main_row)
+        self.events[idx] = event
+        self._recompute()
+        return StepTransition(event=event)
+
+    def _reply_event(self, idx: int, content: str | None, tool_calls,
+                     *, main_model: str | None, resolved_model: str | None = None,
+                     from_full: bool = False,
+                     main_row: dict | None = None) -> StepTransition:
+        if content is None:
+            event = RowEvent(idx, "other",
+                             model_values=tuple(self.model_by_step.get(idx, ())),
+                             activity_kind=True)
+            self.events[idx] = event
+            self._recompute()
+            return StepTransition(changed=True)
+        reply_model = resolved_model or main_model
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            event = RowEvent(
+                idx, "reply_invalid",
+                model_values=tuple(self.model_by_step.get(idx, ())),
+                activity_kind=True)
+        elif tool_calls:
+            event = RowEvent(
+                idx, "reply_tool",
+                model_values=tuple(self.model_by_step.get(idx, ())),
+                reply_model=reply_model, activity_kind=True)
+        elif content.strip():
+            sensitive = privacy.contains_secret(content)
+            event = RowEvent(
+                idx, "reply",
+                model_values=tuple(self.model_by_step.get(idx, ())),
+                reply_text=None if sensitive else content,
+                reply_model=reply_model, sensitive=sensitive,
+                from_full=from_full, main_row=main_row,
+                activity_kind=True)
+        else:
+            event = RowEvent(
+                idx, "reply_empty",
+                model_values=tuple(self.model_by_step.get(idx, ())),
+                activity_kind=True)
+        self.events[idx] = event
+        self._recompute()
+        return StepTransition(event=event)
+
+    def _store_pending(self, idx: int, row: dict, code: str) -> StepTransition:
+        kind = row.get("type")
+        source = row.get("source")
+        status = row.get("status")
+        self._prune_before_new_step(idx)
+        self.last_step = idx
+        if kind == "USER_INPUT":
+            if source != "USER_EXPLICIT" or status != "DONE":
+                if self.ownership:
+                    event = RowEvent(idx, "input", input_status="shape_invalid",
+                                     activity_kind=True)
+                    self.events[idx] = event
+                    self._recompute()
+                    return StepTransition(event=event, stop_invalidation_step=idx)
+                self.history_changed = True
+                self._recompute()
+                return StepTransition()
+            seen_before = any(
+                event.kind == "input" and event.input_status != "shape_invalid"
+                for step, event in self.events.items() if step < idx
+            )
+            if seen_before:
+                if code == "resource_limit":
+                    self.sticky_resource_limit = True
+                event = RowEvent(idx, "input", input_status="content_invalid",
+                                 activity_kind=True)
+                self.events[idx] = event
+                self._recompute()
+                return StepTransition(event=event, stop_invalidation_step=idx)
+            self.input_unresolved[idx] = dict(row)
+            if code == "resource_limit":
+                self.sticky_resource_limit = True
+            event = RowEvent(idx, "input", input_status="pending",
+                             activity_kind=True)
+            self.events[idx] = event
+            self._recompute()
+            return StepTransition(event=event)
+        if kind == "GENERIC" and status == "RUNNING":
+            if code == "resource_limit":
+                self.sticky_resource_limit = True
+            self.background_unresolved[idx] = dict(row)
+            transition, _ = self._background_event(
+                idx, None, from_full=True, main_row=dict(row))
+            return transition
+        if kind == "SYSTEM_MESSAGE" and source == "SYSTEM" and status == "DONE":
+            if code == "resource_limit":
+                self.sticky_resource_limit = True
+            if not self._store_notice_unresolved(row, idx):
+                self.events[idx] = RowEvent(idx, "other")
+                self._recompute()
+                return StepTransition()
+            self.events[idx] = RowEvent(idx, "other")
+            self._recompute()
+            return StepTransition()
+        if kind == "PLANNER_RESPONSE" and source == "MODEL" and status == "DONE":
+            if code == "resource_limit":
+                self.sticky_resource_limit = True
+                event = RowEvent(idx, "reply_resource")
+                self.events[idx] = event
+                self._recompute()
+                return StepTransition(event=event)
+            self.reply_unresolved[idx] = dict(row)
+            self.events[idx] = RowEvent(idx, "other")
+            self._recompute()
+            return StepTransition(changed=True)
+        # 其他行不依赖正文，但截断内容无法核实正文时保守视为历史异常。
+        self.history_changed = True
+        self._recompute()
+        return StepTransition(changed=True)
+
+    def apply_full_error(self, row: dict, code: str) -> StepTransition:
+        if not isinstance(row, dict):
+            self.history_changed = True
+            return StepTransition()
+        idx = row.get("step_index")
+        if type(idx) is not int or idx != self.last_step + 1:
+            self.history_changed = True
+            return StepTransition()
+        shape = self._shape(row)
+        if shape is None:
+            self.last_step = idx
+            self.history_changed = True
+            self._recompute()
+            return StepTransition()
+        self._add_model(idx, shape[5])
+        return self._store_pending(idx, row, code)
+
+    def apply_row(self, row: dict, *, resolved: dict | None = None) -> StepTransition:
+        if not isinstance(row, dict):
+            self.history_changed = True
+            return StepTransition()
+        idx = row.get("step_index")
+        if type(idx) is not int or idx != self.last_step + 1:
+            self.history_changed = True
+            return StepTransition()
+        main_shape = self._shape(row)
+        if main_shape is None:
+            self.last_step = idx
+            self.history_changed = True
+            self._recompute()
+            return StepTransition()
+        kind, source, status, main_content, tool_calls, main_model = main_shape
+        truncated = row.get("truncated_fields", [])
+        if any(field != "content" for field in truncated):
+            self.last_step = idx
+            self.history_changed = True
+            self._recompute()
+            return StepTransition()
+        from_full = False
+        main_row: dict | None = None
+        resolved_model: str | None = None
+        content = main_content
+        if "content" in truncated:
+            full = self._resolved_shape(resolved) if resolved is not None else None
+            if full is None:
+                return self.apply_full_error(row, "result_incomplete")
+            content, tool_calls, resolved_model = full
+            model = resolved_model or main_model
+            from_full = True
+            main_row = dict(row)
+        else:
+            if resolved is not None:
+                full = self._resolved_shape(resolved)
+                if full is None:
+                    return self.apply_full_error(row, "result_incomplete")
+            model = main_model
+        self._prune_before_new_step(idx)
+        self.last_step = idx
+        self._add_model(idx, main_model)
+        if kind == "PLANNER_RESPONSE" and source == "MODEL" and status == "DONE":
+            self._add_model(idx, resolved_model)
+
+        activity_kind = kind in ("USER_INPUT", "GENERIC", "PLANNER_RESPONSE")
+        if kind == "USER_INPUT":
+            if source != "USER_EXPLICIT" or status != "DONE":
+                if self.ownership:
+                    event = RowEvent(idx, "input", input_status="shape_invalid",
+                                     activity_kind=True)
+                    self.events[idx] = event
+                    self._recompute()
+                    return StepTransition(event=event, stop_invalidation_step=idx)
+                self.history_changed = True
+                self._recompute()
+                return StepTransition()
+            seen_before = any(
+                event.kind == "input"
+                and event.input_status != "shape_invalid"
+                for step, event in self.events.items() if step < idx
+            )
+            transition, _ = self._input_event(
+                idx, content, seen_before=seen_before, from_full=from_full,
+                main_row=main_row)
+            return transition
+        if kind == "GENERIC" and status == "RUNNING":
+            transition, _ = self._background_event(
+                idx, content, from_full=from_full, main_row=main_row)
+            return transition
+        if kind == "SYSTEM_MESSAGE" and source == "SYSTEM" and status == "DONE":
+            return self._notice_event(idx, content, from_full=from_full,
+                                      main_row=main_row)
+        if kind == "PLANNER_RESPONSE" and source == "MODEL" and status == "DONE":
+            return self._reply_event(
+                idx, content, tool_calls, main_model=main_model,
+                resolved_model=resolved_model, from_full=from_full,
+                main_row=main_row)
+        if status == "CANCELED":
+            event = RowEvent(
+                idx, "canceled",
+                model_values=tuple(self.model_by_step.get(idx, ())),
+                activity_kind=activity_kind)
+        else:
+            event = RowEvent(
+                idx, "other",
+                model_values=tuple(self.model_by_step.get(idx, ())),
+                activity_kind=activity_kind)
+        self.events[idx] = event
+        self._recompute()
+        return StepTransition(event=event)
+
+    def pending_reads(self) -> list[PendingRead]:
+        reads: list[PendingRead] = []
+        for idx in sorted(self.input_unresolved):
+            reads.append(PendingRead("input", idx, dict(self.input_unresolved[idx])))
+        for idx in sorted(self.reply_unresolved):
+            reads.append(PendingRead("reply", idx, dict(self.reply_unresolved[idx])))
+        for idx in sorted(self.background_unresolved):
+            reads.append(PendingRead("background", idx,
+                                     dict(self.background_unresolved[idx])))
+        for idx in sorted(self.notice_unresolved):
+            reads.append(PendingRead("notice", idx, dict(self.notice_unresolved[idx])))
+        return reads
+
+    def apply_pending_error(self, kind: str, step: int, code: str) -> StepTransition:
+        changed = False
+        if kind == "input":
+            if code == "resource_limit":
+                self.sticky_resource_limit = True
+                changed = True
+            self._recompute()
+            return StepTransition(changed=changed)
+        if kind == "reply":
+            if code == "resource_limit":
+                self.reply_unresolved.pop(step, None)
+                self.sticky_resource_limit = True
+                self.events[step] = RowEvent(step, "reply_resource",
+                                             activity_kind=True)
+                changed = True
+            else:
+                self.reply_unresolved[step] = dict(self.reply_unresolved[step])
+                changed = True
+            self._recompute()
+            return StepTransition(changed=changed)
+        if kind == "background":
+            if code == "resource_limit":
+                self.sticky_resource_limit = True
+                changed = True
+            self._recompute()
+            return StepTransition(changed=changed)
+        if kind == "notice":
+            if code == "resource_limit":
+                self.sticky_resource_limit = True
+                changed = True
+            self._recompute()
+            return StepTransition(changed=changed)
+        return StepTransition(changed=False)
+
+    def apply_resolved_pending(self, kind: str, step: int,
+                               resolved: dict) -> StepTransition:
+        full = self._resolved_shape(resolved)
+        if full is None:
+            return self.apply_pending_error(kind, step, "result_incomplete")
+        content, tools, resolved_model = full
+        if kind == "input":
+            main = self.input_unresolved.pop(step, None)
+            if not isinstance(main, dict):
+                return StepTransition(changed=True)
+            seen_before = any(
+                event.kind == "input" and event.input_status != "shape_invalid"
+                and event_step < step
+                for event_step, event in self.events.items()
+            )
+            transition, _ = self._input_event(
+                step, content, seen_before=seen_before, from_full=True,
+                main_row=main)
+            return transition
+        if kind == "reply":
+            main = self.reply_unresolved.pop(step, None)
+            if not isinstance(main, dict):
+                return StepTransition(changed=True)
+            main_model = trusted_model(main.get("model"))
+            if resolved_model is not None:
+                self._add_model(step, resolved_model)
+            return self._reply_event(
+                step, content, tools, main_model=main_model,
+                resolved_model=resolved_model, from_full=True, main_row=main)
+        if kind == "background":
+            main = self.background_unresolved.pop(step, None)
+            if not isinstance(main, dict):
+                return StepTransition(changed=True)
+            transition, _ = self._background_event(
+                step, content, from_full=True, main_row=main)
+            return transition
+        if kind == "notice":
+            main = self.notice_unresolved.pop(step, None)
+            if not isinstance(main, dict):
+                return StepTransition(changed=True)
+            return self._notice_event(step, content, from_full=True,
+                                      main_row=main)
+        return StepTransition(changed=False)
+
+    def invalidate_full_events(self) -> StepTransition:
+        """全文指纹失效时撤销全文推导事实并恢复原步骤待补项。"""
+        changed = False
+        for step in sorted(list(self.events)):
+            event = self.events.get(step)
+            if event is None or not event.from_full:
+                continue
+            main = event.main_row if isinstance(event.main_row, dict) else None
+            if event.kind == "input" and event.input_status == "matched":
+                if main is not None:
+                    self.input_unresolved[step] = dict(main)
+                self.events[step] = RowEvent(
+                    step, "input", input_status="pending",
+                    model_values=event.model_values, activity_kind=True)
+                changed = True
+            elif event.kind in ("background_start", "background_unknown"):
+                self.events.pop(step, None)
+                if main is not None:
+                    self.background_unresolved[step] = dict(main)
+                changed = True
+            elif event.kind == "notice":
+                self.events.pop(step, None)
+                if main is not None:
+                    self.notice_unresolved[step] = dict(main)
+                changed = True
+            elif event.kind == "reply":
+                self.events.pop(step, None)
+                if main is not None:
+                    self.reply_unresolved[step] = dict(main)
+                self.sticky_resource_limit = False
+                changed = True
+        if changed:
+            self._recompute()
+        return StepTransition(changed=changed)
