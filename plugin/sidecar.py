@@ -37,7 +37,7 @@ from tasks import (
     TaskManager,
     snapshot,
 )
-from transcript import Baseline, TranscriptError
+from transcript import Baseline, ClearWitness, TranscriptCursor, TranscriptError
 
 PROTOCOL_VERSION = 1
 MAX_PROMPT_BYTES = limits_cfg.MAX_PROMPT_BYTES
@@ -601,6 +601,41 @@ class Sidecar:
         if self.manager.stale_active():
             raise SidecarError("upstream_unavailable")
 
+    @staticmethod
+    def _normalize_clear_witness(witness, conversation: Conversation):
+        if isinstance(witness, ClearWitness):
+            return witness
+        if isinstance(witness, TranscriptCursor):
+            return ClearWitness(
+                conversation_id=conversation.conversation_id,
+                project_id=conversation.project_id,
+                environment_id=conversation.environment_id,
+                cursor=witness,
+            )
+        return None
+
+    @staticmethod
+    def _clear_witness_matches(witness: ClearWitness,
+                               conversation: Conversation) -> bool:
+        return (witness.conversation_id == conversation.conversation_id
+                and witness.project_id == conversation.project_id
+                and witness.environment_id == conversation.environment_id)
+
+    def _drop_clear_witness(self, conversation_id: str) -> None:
+        self.manager.session_clear_witness.pop(conversation_id, None)
+        if self.manager.session_activity.get(conversation_id) == "clear":
+            self.manager.session_activity[conversation_id] = "unknown"
+
+    @staticmethod
+    def _supports_clear_baseline(reader) -> bool:
+        method = getattr(reader, "baseline", None)
+        if not callable(method):
+            return False
+        try:
+            return "clear_witness" in inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            return False
+
     def shutdown(self) -> None:
         self.manager.shutdown()
         for slot in list(self.manager.slots.values()):
@@ -808,13 +843,32 @@ class Sidecar:
                 raise SidecarError("busy")
             if conversation.run_state != "RUN_STATE_IDLE":
                 raise SidecarError("activity_unknown")
+            raw_witness = self.manager.session_clear_witness.get(conversation_id)
+            witness = self._normalize_clear_witness(raw_witness, conversation)
+            if raw_witness is not None and witness is None:
+                self._drop_clear_witness(conversation_id)
+                raise SidecarError("activity_unknown")
+            if witness is not None and not self._clear_witness_matches(
+                    witness, conversation):
+                self._drop_clear_witness(conversation_id)
+                raise SidecarError("target_mismatch", extra={
+                    "conversation_id": conversation_id})
             reader = self._reader_factory(conversation_id)
+            use_witness = witness is not None and self._supports_clear_baseline(reader)
             try:
                 async with self._read_semaphore:
-                    baseline = await asyncio.to_thread(reader.baseline)
+                    if use_witness:
+                        baseline = await asyncio.to_thread(
+                            reader.baseline, clear_witness=witness)
+                    else:
+                        baseline = await asyncio.to_thread(reader.baseline)
             except TranscriptError as exc:
+                if use_witness:
+                    self._drop_clear_witness(conversation_id)
                 raise SidecarError("activity_unknown", exc.message) from None
             except Exception:
+                if use_witness:
+                    self._drop_clear_witness(conversation_id)
                 raise SidecarError("activity_unknown") from None
             self._ensure_reservation(reservation)
             if baseline.pending:
@@ -829,6 +883,10 @@ class Sidecar:
                 conversation_id, latest, expected_project_id,
                 expected_env_present, expected_environment_id)
             self._conversation_exists_allowed(latest.project_id, latest.environment_id)
+            if use_witness and not self._clear_witness_matches(witness, latest):
+                self._drop_clear_witness(conversation_id)
+                raise SidecarError("target_mismatch", extra={
+                    "conversation_id": conversation_id})
             if latest.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
                 raise SidecarError("busy")
             if latest.run_state != "RUN_STATE_IDLE":
@@ -837,8 +895,12 @@ class Sidecar:
                 async with self._read_semaphore:
                     await asyncio.to_thread(reader.verify_unchanged, baseline)
             except TranscriptError as exc:
+                if use_witness:
+                    self._drop_clear_witness(conversation_id)
                 raise SidecarError("activity_unknown", exc.message) from None
             except Exception:
+                if use_witness:
+                    self._drop_clear_witness(conversation_id)
                 raise SidecarError("activity_unknown") from None
             self._ensure_reservation(reservation)
             # 以下为无 await 的最终提交段：再次复核全局 stale 后才登记任务/占位。
@@ -988,9 +1050,11 @@ class Sidecar:
         except TaskError as exc:
             raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
 
-    async def _session_clear_witness_valid(self, conversation_id: str) -> bool:
-        witness = self.manager.session_clear_witness.get(conversation_id)
-        if witness is None:
+    async def _session_clear_witness_valid(self, conversation: Conversation) -> bool:
+        conversation_id = conversation.conversation_id
+        raw_witness = self.manager.session_clear_witness.get(conversation_id)
+        witness = self._normalize_clear_witness(raw_witness, conversation)
+        if witness is None or not self._clear_witness_matches(witness, conversation):
             return False
         try:
             reader = self._reader_factory(conversation_id)
@@ -1000,10 +1064,22 @@ class Sidecar:
         if not callable(verify):
             return False
         try:
-            result = verify(witness)
+            result = verify(witness.cursor)
             if inspect.isawaitable(result):
                 result = await result
-            return result is True
+            if result is not True:
+                return False
+            if witness.full_witnesses:
+                verify_full = getattr(reader, "verify_full_witness", None)
+                if not callable(verify_full):
+                    return False
+                for item in witness.full_witnesses:
+                    value = verify_full(item)
+                    if inspect.isawaitable(value):
+                        value = await value
+                    if value is not True:
+                        return False
+            return True
         except Exception:
             return False
 
@@ -1025,9 +1101,20 @@ class Sidecar:
             if conversation.activity == "busy":
                 data["activity"] = "busy"
             elif remembered == "clear":
-                # 旧 clear 仅在历史末端指纹未变化时复用；不扫描全量历史。
-                data["activity"] = ("clear" if await self._session_clear_witness_valid(
-                    args["conversation_id"]) else "unknown")
+                # 旧 clear 仅在目标、主记录边界及全文指纹未变化时复用；不扫描全量历史。
+                # 文件追加或状态变化只影响本次展示，不丢弃边界证明，交给 send 路径核验旧前缀。
+                raw_witness = self.manager.session_clear_witness.get(
+                    args["conversation_id"])
+                witness = self._normalize_clear_witness(raw_witness, conversation)
+                if raw_witness is not None and (
+                        witness is None
+                        or not self._clear_witness_matches(witness, conversation)):
+                    self._drop_clear_witness(args["conversation_id"])
+                if conversation.run_state != "RUN_STATE_IDLE":
+                    data["activity"] = "unknown"
+                else:
+                    valid = await self._session_clear_witness_valid(conversation)
+                    data["activity"] = "clear" if valid else "unknown"
             elif remembered in ("busy", "unknown"):
                 data["activity"] = remembered
         return data

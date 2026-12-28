@@ -383,6 +383,20 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                             append_rows(home, cid, [
                                 input_row(2, "流程"), input_row(3, "人工插话")])
                             await self.stop(app, cid)
+                            version = app.manager.slots[cid].version
+                            pending_release = await self.wait_for(
+                                app, sent["task_id"],
+                                lambda d, cid=cid: (
+                                    (d["state"], d.get("reason")) ==
+                                    ("uncertain", "ambiguous_input")
+                                    and d.get("pending_background") == 0
+                                    and app.manager.slots.get(cid) is not None
+                                    and app.manager.slots[cid].version != version))
+                            self.assertNotIn("result", pending_release)
+                            # 仅有 H 收尾的旧 Stop 不得提前释放占位；补收尾回复与新 Stop 才释放。
+                            self.assertIn(cid, app.manager.slots)
+                            append_rows(home, cid, [reply_row(4, "收尾回复")])
+                            await self.stop(app, cid)
                             frozen = await self.wait_for(
                                 app, sent["task_id"],
                                 lambda d, cid=cid: (

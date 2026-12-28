@@ -411,8 +411,19 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     lambda d: d["state"] == "uncertain"
                     and d["reason"] == "ambiguous_input")
                 self.assertNotIn("result", state)
-                self.assertNotIn("c1", app.manager.slots)
+                self.assertIn("c1", app.manager.slots)
                 self.assertGreaterEqual(calls[0], 2)
+                # 旧 Stop 在输入边界无法证明结束，不提前放行；补收尾回复与新 Stop 才释放。
+                append_rows(home, "c1", [reply_row(3, "收尾回复")])
+                await self.stop(app)
+                await self.wait_for(
+                    app, started["task_id"],
+                    lambda d: "c1" not in app.manager.slots)
+                final = await app.dispatch("status", {
+                    "task_id": started["task_id"]}, req(2))
+                self.assertEqual((final["state"], final["reason"]),
+                                 ("uncertain", "ambiguous_input"))
+                self.assertNotIn("result", final)
 
     async def test_send_collects_evidence_while_receipt_pending_then_delivers_after_normal_receipt(self):
         with tempfile.TemporaryDirectory() as td:
@@ -806,17 +817,12 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((final["state"], final["reason"]),
                                      ("uncertain", "ambiguous_input"))
                     self.assertNotIn("result", final)
-                    # 冻结后允许新的独立派发。
-                    write_transcript(home, "c1", [
-                        input_row(0, "运行测试"), reply_row(1, "旧轮"),
-                        input_row(2, "人工插话"), reply_row(3, "人工回复"),
-                        reply_row(4, "最终结果"),
-                    ])
+                    # 冻结后允许新的独立派发；沿原历史从已确认边界续发，不改写前缀。
                     sent = await app.dispatch("send", {
                         "conversation_id": "c1", "prompt": "下一轮"}, req(3))
                     self.assertEqual(sent["delivery"], "accepted")
-                    append_rows(home, "c1", [input_row(5, "下一轮")])
-                    append_rows(home, "c1", [reply_row(6, "新轮结果")])
+                    append_rows(home, "c1", [input_row(8, "下一轮")])
+                    append_rows(home, "c1", [reply_row(9, "新轮结果")])
                     await self.stop(app)
                     waited = await app.dispatch("wait", {
                         "task_id": sent["task_id"], "timeout_seconds": 2}, req(4))
@@ -1060,7 +1066,8 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     session = await app2.dispatch("status", {
                         "conversation_id": "c2"}, req(5))
                     self.assertEqual(session["activity"], "clear")
-                    append_rows(home, "c2", [reply_row(4, "取消后的收尾回复")])
+                    append_rows(home, "c2", [
+                        input_row(4, "取消后的收尾轮"), reply_row(5, "取消后的收尾回复")])
                     sent = await app2.dispatch("send", {
                         "conversation_id": "c2", "prompt": "取消后下一轮"}, req(6))
                     self.assertEqual(sent["delivery"], "accepted")

@@ -16,7 +16,7 @@ import limits
 import privacy
 from hook import Stop
 from observer import StopInbox
-from transcript import Baseline
+from transcript import Baseline, ClearWitness, TranscriptCursor
 
 LOGGER = logging.getLogger(__name__)
 
@@ -513,6 +513,7 @@ class TaskManager:
             baseline=baseline,
         )
         self.slots[conversation_id] = slot
+        self.session_clear_witness.pop(conversation_id, None)
         if inbox is not None:
             self.inboxes[conversation_id] = inbox
         return slot
@@ -528,7 +529,17 @@ class TaskManager:
                 self.inboxes.pop(conversation_id, None)
             if activity is not None:
                 self.session_activity[conversation_id] = activity
-                if activity == "clear" and clear_witness is not None:
+                if activity == "clear" and isinstance(clear_witness, ClearWitness):
+                    self.session_clear_witness[conversation_id] = clear_witness
+                elif activity == "clear" and isinstance(clear_witness, TranscriptCursor):
+                    record = self.tasks.get(task_id)
+                    self.session_clear_witness[conversation_id] = ClearWitness(
+                        conversation_id=conversation_id,
+                        project_id=record.project_id if record is not None else None,
+                        environment_id=record.environment_id if record is not None else None,
+                        cursor=clear_witness,
+                    )
+                elif activity == "clear" and clear_witness is not None:
                     self.session_clear_witness[conversation_id] = clear_witness
                 else:
                     self.session_clear_witness.pop(conversation_id, None)

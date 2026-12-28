@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from hook import Stop
@@ -44,6 +44,10 @@ MISSING_REASONS = frozenset({
 class Activity:
     fully_idle: bool
     reason: str | None = None
+    step: int | None = None
+    generation: int | None = None
+    # 收到 Stop 时主记录的文件身份快照，用于区分“记录先于 Stop”与“新记录晚于 Stop”。
+    file_state: tuple | None = field(default=None, compare=False, repr=False)
 
 
 class ActivitySource(Protocol):
@@ -67,6 +71,7 @@ class StopInbox:
         self._last_ns: int | None = None
         self._gap = False
         self._ready = asyncio.Event()
+        self.probe = None
 
     def _mark_gap(self) -> None:
         self._gap = True
@@ -103,7 +108,18 @@ class StopInbox:
             self._mark_gap()
             return False
         self._last_ns = stop.started_ns
-        self._pending.append(Activity(stop.fully_idle, stop.reason))
+        snapshot = None
+        probe = self.probe
+        if callable(probe):
+            try:
+                snapshot = probe()
+            except Exception:
+                snapshot = None
+        if not (isinstance(snapshot, tuple) and len(snapshot) == 4
+                and all(type(part) is int for part in snapshot)):
+            snapshot = None
+        self._pending.append(Activity(stop.fully_idle, stop.reason,
+                                      file_state=snapshot))
         self._ready.set()
         return True
 
@@ -160,6 +176,7 @@ class Evidence:
     reason: str | None = None
     target_mismatch: bool = False
     ambiguous_input: bool = False
+    ambiguous_closed: bool = True
     history_changed: bool = False
     event_gap: bool = False
     input_step: int | None = None
@@ -204,6 +221,18 @@ def _latest_stop(evidence) -> Activity | None:
     return items[-1] if items else None
 
 
+def newer_evidence_after_stop(evidence, stop) -> bool:
+    """S− 之后是否出现可重新判断的完成通知、最终回复或取消证据。"""
+    step = getattr(stop, "step", None)
+    if type(step) is not int:
+        return False
+    for name in ("last_notice_step", "reply_step", "canceled_step"):
+        value = _value(evidence, name)
+        if type(value) is int and value > step:
+            return True
+    return False
+
+
 def whole_session_clear(evidence) -> bool:
     """整个会话已核实无活动且存在可信的完整结束证据。"""
     if (_value(evidence, "pending_background", 0) or 0) > 0:
@@ -217,6 +246,15 @@ def whole_session_clear(evidence) -> bool:
     if not _value(evidence, "fresh_idle", False):
         return False
     latest = _latest_stop(evidence)
+    if _value(evidence, "ambiguous_input", False):
+        if not _value(evidence, "ambiguous_closed", True):
+            return False
+        if latest is None:
+            return False
+        last_step = _value(evidence, "last_step")
+        if (isinstance(latest.step, int) and isinstance(last_step, int)
+                and latest.step < last_step):
+            return False
     if latest is not None:
         if not latest.fully_idle:
             return False
@@ -244,6 +282,24 @@ def _reply_ready(evidence, last_step: int | None) -> bool:
     if _value(evidence, "reply_has_tools", False):
         return False
     return True
+
+
+def unresolved_notice_with_closed_tail(evidence) -> bool:
+    """S+、IDLE、末尾回复均出现，但有通知补读未决时按缺失记录复查。"""
+    if not _value(evidence, "result_incomplete", False):
+        return False
+    if (_value(evidence, "pending_background", 0) or 0) <= 0:
+        return False
+    if _value(evidence, "partial_line", False) or _value(evidence, "transcript_missing", False):
+        return False
+    if _value(evidence, "run_state") != "RUN_STATE_IDLE":
+        return False
+    if not _value(evidence, "fresh_idle", False):
+        return False
+    last_step = _value(evidence, "last_step")
+    if last_step is None:
+        last_step = _value(evidence, "reply_step")
+    return _reply_ready(evidence, last_step)
 
 
 def _activity_for_waiting(evidence) -> str:
@@ -324,9 +380,12 @@ def decide(evidence) -> Decision:
     if _value(evidence, "needs_input", False) or (
             latest_reason is not None and latest_reason in NEEDS_INPUT_REASONS):
         return Decision("needs_input", None, "busy", None)
-
     if latest is not None and not latest.fully_idle:
-        return Decision("running", None, "busy", None)
+        if not newer_evidence_after_stop(evidence, latest):
+            return Decision("running", None, "busy", None)
+        # S− 只说明发出当时尚未完全空闲；有后续证据时按无有效 S+ 重新判断。
+        stops = ()
+        latest = None
 
     if latest is not None and latest.fully_idle:
         reason = latest.reason
@@ -356,7 +415,7 @@ def decide(evidence) -> Decision:
 
         if background_unknown:
             return Decision("uncertain", "activity_unknown", "unknown", None)
-        if pending > 0:
+        if pending > 0 and not unresolved_notice_with_closed_tail(evidence):
             return Decision("running", None, "busy", None)
         if partial or missing:
             if exhausted:

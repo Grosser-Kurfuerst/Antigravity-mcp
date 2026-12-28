@@ -343,6 +343,22 @@ class TranscriptReader:
         self._last_full_witness: FileWitness | None = None
         self._full_witnesses: list[FileWitness] = []
 
+    def probe_identity(self) -> tuple[int, int, int, int] | None:
+        """返回主记录当前文件身份快照；不可访问或异常时返回 None。"""
+        fd = files.open_relative(self.main_path, self.root, directory=False)
+        if fd is None:
+            return None
+        try:
+            info = os.fstat(fd)
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        except OSError:
+            return None
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
     def _read_fd(self, fd: int, code: str, *, overflow_code: str | None = None) -> bytes:
         try:
             data = bytearray()
