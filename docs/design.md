@@ -32,12 +32,12 @@
 | Sidecar 路由与生命周期 | `sidecar.py` 只处理本机连接、单实例锁、握手与信封、依赖组装和停止清理；不承载完整派发流程或目标枚举 |
 | Sidecar 会话适配器 | 通过随附文档列出的 `ListConversations`、`GetConversation`、`CreateConversation` 管理目标。续发只运行随附 `agentapi send-message --as-user` |
 | 目标查找 | `targets.py` 的 `TargetService` 负责项目配置读取（在线程中执行，不阻塞事件循环）、列表查询与跨页回退、精确环境校验和会话归属；`CursorStore` 按 Sidecar 实例管理不透明游标，不设模块级默认仓库 |
-| 派发层 | `dispatch.py` 组合目标核实、资源预留、创建窗口、单次上游写入、状态查询与回执收口；任务登记、回执提交、回滚和占位变更仍调用 `TaskManager` 的同步方法 |
+| 派发层 | `dispatch.py` 组合目标核实、资源预留、创建窗口、单次上游写入、状态查询与回执收口；异步目标核实返回后和阻塞读取前立即复核预占；任务登记、回执提交、回滚和占位变更仍调用 `TaskManager` 的同步方法 |
 | 任务管理器 | `tasks.py` 是任务事实和结果快照的唯一发布权威，提供同步登记、回执、回滚、类型化观察提交和等待者管理。每个活动会话最多一个占位和观察循环 |
-| 记录读取器 | `transcript.py` 按会话增量读取主记录和完整记录，匹配输入、后台活动及回复，检测截断和记录重写。每次读取器维护全文步骤偏移、长度与摘要索引；追加时校验旧前缀并只解析新增行，不保留整文件内容。只向任务管理器返回必要字段 |
+| 记录读取器 | `transcript.py` 按会话增量读取主记录和完整记录，匹配输入、后台活动及回复，检测截断和记录重写。每次读取器维护全文步骤偏移、长度与摘要索引；追加时校验旧前缀并只解析新增行，相同文件身份与证明/可信摘要集合的前缀结果有界复用，超限拒绝且候选未确认时随索引回滚；不保留整文件内容，只向任务管理器返回必要字段 |
 | Stop Hook | 在执行循环结束时向 Sidecar 通知会话 ID、根会话 ID、`fullyIdle` 和 `terminationReason`。丢弃其余内容，始终放行 |
 
-P2 的 `observation.py` 已在 R2 拆分为 `evidence.py`、`decision.py`、`observer.py` 和 `tasks.py`；R3 再拆出 `protocol.py` 与 `dispatch.py`。观察版本复核通过后才提交候选证据；版本冲突时丢弃候选、回滚本次候选全文索引并重放，不推进已发布状态。
+P2 的 `observation.py` 已在 R2 拆分为 `evidence.py`、`decision.py`、`observer.py` 和 `tasks.py`；R3 再拆出 `protocol.py` 与 `dispatch.py`。观察版本复核通过后才提交候选证据；版本冲突时丢弃候选、回滚本次候选全文索引、前缀缓存与证明并重放，不推进已发布状态。任务终态或释放后不再保留历史基线全文见证。
 
 **接口边界。** 插件不读取 Antigravity 数据库，不直接调用未公开的 `LanguageServerService`，也不把它们作为故障备用通道。只预留 `ActivitySource` 接口，首版唯一的通知来源是 Stop Hook。模型执行、工具授权和桌面交互由原版 Antigravity 负责。程序化取消、自动重派和自动决定开发任务是否合格均不在首版范围内。
 
