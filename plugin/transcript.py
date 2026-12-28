@@ -276,24 +276,9 @@ class TranscriptReader:
                 pass
 
     @staticmethod
-    def _parse_line(line: bytes, code: str) -> dict:
-        if not line or len(line) > MAX_LINE_BYTES:
-            raise TranscriptError(code, "会话记录行无效。")
-        try:
-            row = parse_json_object(line)
-        except IpcError:
-            raise TranscriptError(code, "会话记录无法解析。") from None
-        return row
-
-    def _lines(self, raw: bytes, code: str) -> list[dict]:
-        if not raw or not raw.endswith(b"\n"):
-            raise TranscriptError(code, "会话记录末尾不完整。")
-        rows = []
-        for line in raw[:-1].split(b"\n"):
-            rows.append(self._parse_line(line, code))
-        return rows
-
-    def _parse_complete_rows(self, lines: list[bytes], code: str) -> list[dict]:
+    def _parse_rows(lines: list[bytes], last_seen: int,
+                    last_digest: str | None,
+                    code: str) -> tuple[list[dict], int, str | None]:
         rows: list[dict] = []
         for line in lines:
             if not line or len(line) > MAX_LINE_BYTES:
@@ -304,8 +289,23 @@ class TranscriptReader:
                 raise TranscriptError(code, "会话记录无法解析。") from None
             if not isinstance(row, dict):
                 raise TranscriptError(code, "会话记录格式无效。")
+            idx = row.get("step_index")
+            if type(idx) is not int or idx < 0:
+                raise TranscriptError(code, "会话记录步骤号无效。")
+            try:
+                digest = _canonical_row_digest(row)
+            except (TypeError, ValueError, RecursionError):
+                raise TranscriptError(code, "会话记录无法规范化。") from None
+            if idx == last_seen and last_seen >= 0:
+                if last_digest is not None and digest == last_digest:
+                    continue
+                raise TranscriptError(code, "会话记录同号冲突。")
+            if idx != last_seen + 1:
+                raise TranscriptError(code, "会话记录步骤不连续。")
             rows.append(row)
-        return rows
+            last_seen = idx
+            last_digest = digest
+        return rows, last_seen, last_digest
 
     def refresh(self, cursor: TranscriptCursor | Baseline | None = None) -> RefreshResult:
         if cursor is None:
@@ -362,25 +362,9 @@ class TranscriptReader:
         last_seen = current.last_step
         last_digest = current.last_row_digest
         if complete_bytes:
-            for line in complete_bytes[:-1].split(b"\n"):
-                parsed = self._parse_complete_rows([line], "history_changed")
-                row = parsed[0]
-                idx = row.get("step_index")
-                if type(idx) is not int or idx < 0:
-                    raise TranscriptError("history_changed", "会话记录步骤号无效。")
-                try:
-                    digest = _canonical_row_digest(row)
-                except (TypeError, ValueError, RecursionError):
-                    raise TranscriptError("history_changed", "会话记录无法规范化。") from None
-                if idx == last_seen and last_seen >= 0:
-                    if last_digest is not None and digest == last_digest:
-                        continue
-                    raise TranscriptError("history_changed", "会话记录同号冲突。")
-                if idx != last_seen + 1:
-                    raise TranscriptError("history_changed", "会话记录步骤不连续。")
-                rows.append(row)
-                last_seen = idx
-                last_digest = digest
+            rows, last_seen, last_digest = self._parse_rows(
+                complete_bytes[:-1].split(b"\n"), last_seen, last_digest,
+                "history_changed")
 
         new_consumed = current.consumed + len(complete_bytes)
         new_digest = hashlib.sha256(data[:new_consumed]).hexdigest()
@@ -1039,6 +1023,16 @@ class TranscriptReader:
                 raise TranscriptError("activity_unknown", message)
 
     @staticmethod
+    def _complete_reply(rows: list[dict], evidence: EvidenceState) -> bool:
+        last_row = rows[-1]
+        return (last_row.get("type") == "PLANNER_RESPONSE"
+                and last_row.get("source") == "MODEL"
+                and last_row.get("status") == "DONE"
+                and not last_row.get("tool_calls")
+                and evidence.reply_step == evidence.last_step
+                and evidence.input_step is not None)
+
+    @staticmethod
     def _baseline_from_rows(cid: str, cursor: TranscriptCursor, evidence,
                             pending: set[str], full_witnesses: tuple[FileWitness, ...]) -> Baseline:
         return Baseline(
@@ -1076,38 +1070,22 @@ class TranscriptReader:
         if not isinstance(cursor, TranscriptCursor) or cursor.file_name is None:
             raise TranscriptError("activity_unknown", "会话记录边界无效。")
         rows = list(result.rows)
+        evidence = EvidenceState(
+            self.cid, last_step=witness.cursor.last_step)
+        full_witnesses: tuple[FileWitness, ...] = ()
         if rows:
-            evidence = EvidenceState(
-                self.cid, last_step=witness.cursor.last_step)
             self._apply_baseline_rows(evidence, rows)
-            last_row = rows[-1]
-            if not (last_row.get("type") == "PLANNER_RESPONSE"
-                    and last_row.get("source") == "MODEL"
-                    and last_row.get("status") == "DONE"
-                    and not last_row.get("tool_calls")
-                    and evidence.reply_step == evidence.last_step
-                    and evidence.input_step is not None
-                    and evidence.input_step > witness.cursor.last_step):
+            if (not self._complete_reply(rows, evidence)
+                    or evidence.input_step <= witness.cursor.last_step):
                 raise TranscriptError("activity_unknown", "边界后末轮不是完整的普通回复。")
             full_witnesses = self.full_witnesses()
-            if witness.full_witnesses and not full_witnesses:
-                current = self._snapshot_full_witness()
-                if current is None:
-                    raise TranscriptError("activity_unknown", "完整记录不可用。")
-                full_witnesses = (current,)
-            baseline = self._baseline_from_rows(
-                self.cid, cursor, evidence, evidence.pending, full_witnesses)
-        else:
-            evidence = EvidenceState(
-                self.cid, last_step=witness.cursor.last_step)
-            full_witnesses = ()
-            if witness.full_witnesses:
-                current = self._snapshot_full_witness()
-                if current is None:
-                    raise TranscriptError("activity_unknown", "完整记录不可用。")
-                full_witnesses = (current,)
-            baseline = self._baseline_from_rows(
-                self.cid, cursor, evidence, set(), full_witnesses)
+        if witness.full_witnesses and not full_witnesses:
+            current = self._snapshot_full_witness()
+            if current is None:
+                raise TranscriptError("activity_unknown", "完整记录不可用。")
+            full_witnesses = (current,)
+        baseline = self._baseline_from_rows(
+            self.cid, cursor, evidence, evidence.pending, full_witnesses)
         if not self.verify_cursor(cursor):
             raise TranscriptError("activity_unknown", "会话记录已发生变化。")
         self._verify_witness_set(baseline.full_witnesses, "完整记录已发生变化。")
@@ -1118,61 +1096,30 @@ class TranscriptReader:
             return self._baseline_from_clear(clear_witness)
         self.reset_full_witnesses()
         raw, info = self._read_bounded(self.main_path, "activity_unknown")
-        try:
-            parsed = self._lines(raw, "activity_unknown")
-        except TranscriptError as exc:
-            raise TranscriptError("activity_unknown", exc.message) from None
-        rows: list[dict] = []
-        last_seen = -1
-        last_digest: str | None = None
-        for row in parsed:
-            if not isinstance(row, dict):
-                raise TranscriptError("activity_unknown", "会话记录格式无效。")
-            idx = row.get("step_index")
-            if type(idx) is not int or idx < 0:
-                raise TranscriptError("activity_unknown", "会话记录步骤号无效。")
-            try:
-                digest = _canonical_row_digest(row)
-            except (TypeError, ValueError, RecursionError):
-                raise TranscriptError("activity_unknown", "会话记录无法规范化。") from None
-            if idx == last_seen and last_seen >= 0:
-                if last_digest is not None and digest == last_digest:
-                    continue
-                raise TranscriptError("activity_unknown", "会话记录同号冲突。")
-            if idx != last_seen + 1:
-                raise TranscriptError("activity_unknown", "会话记录步骤不连续。")
-            rows.append(row)
-            last_seen = idx
-            last_digest = digest
+        if not raw or not raw.endswith(b"\n"):
+            raise TranscriptError("activity_unknown", "会话记录末尾不完整。")
+        rows, _last_seen, last_digest = self._parse_rows(
+            raw[:-1].split(b"\n"), -1, None, "activity_unknown")
         evidence = EvidenceState(self.cid)
         self._apply_baseline_rows(evidence, rows)
         full_witnesses = self.full_witnesses()
         self._verify_witness_set(full_witnesses, "完整记录在读取期间发生变化。")
         if evidence.last_step < 0:
             raise TranscriptError("activity_unknown", "会话记录为空。")
-        last_row = rows[-1]
-        if not (last_row.get("type") == "PLANNER_RESPONSE"
-                and last_row.get("source") == "MODEL"
-                and last_row.get("status") == "DONE"
-                and not last_row.get("tool_calls")
-                and evidence.reply_step == evidence.last_step
-                and evidence.input_step is not None):
+        if not self._complete_reply(rows, evidence):
             raise TranscriptError("activity_unknown", "末轮不是完整的普通回复。")
-        return Baseline(
+        cursor = TranscriptCursor(
             conversation_id=self.cid,
-            last_step=evidence.last_step,
-            file_name="transcript.jsonl",
+            file_name=self.main_path.name,
             dev=info.st_dev,
             ino=info.st_ino,
             consumed=len(raw),
             digest=hashlib.sha256(raw).hexdigest(),
-            pending=frozenset(evidence.pending),
-            input_step=evidence.input_step,
-            reply_step=evidence.reply_step,
-            reply_model=evidence.reply_model,
+            last_step=evidence.last_step,
             last_row_digest=last_digest,
-            full_witnesses=full_witnesses,
         )
+        return self._baseline_from_rows(
+            self.cid, cursor, evidence, evidence.pending, full_witnesses)
 
     def verify_unchanged(self, baseline: Baseline) -> None:
         if baseline.file_name is None:

@@ -931,74 +931,68 @@ class TaskManager:
         if record.state in TERMINAL_TASK_STATES:
             self._drop_baseline(record, slot)
             self._release_result(record.task_id)
-            slot.version = self._new_slot_version()
-            self._wake_waiters(record.task_id)
-            if commit.release and cid is not None:
-                witness = None if commit.clear_witness is KEEP else commit.clear_witness
-                self.release_slot(cid, record.task_id, activity=commit.activity,
-                                  clear_witness=witness)
-            return True
-        if (commit.verified_target is not KEEP
-                and commit.verified_target is not None
-                and record.project_id is None):
-            record.project_id, record.environment_id = commit.verified_target
-        if commit.delivery is not KEEP:
-            record.delivery = commit.delivery
-        state = commit.state
-        reason = commit.reason
-        if state == "completed":
-            self._release_result(record.task_id)
-            result_text = None if commit.result_text is KEEP else commit.result_text
-            reply_step = None if commit.reply_step is KEEP else commit.reply_step
-            if result_text is None or reply_step is None:
-                state = "uncertain"
-                reason = "result_incomplete"
-                result_text = None
-                reply_step = None
-            else:
-                size = len(result_text.encode("utf-8"))
-                if privacy.contains_secret(result_text):
+        else:
+            if (commit.verified_target is not KEEP
+                    and commit.verified_target is not None
+                    and record.project_id is None):
+                record.project_id, record.environment_id = commit.verified_target
+            if commit.delivery is not KEEP:
+                record.delivery = commit.delivery
+            state = commit.state
+            reason = commit.reason
+            if state == "completed":
+                self._release_result(record.task_id)
+                result_text = None if commit.result_text is KEEP else commit.result_text
+                reply_step = None if commit.reply_step is KEEP else commit.reply_step
+                if result_text is None or reply_step is None:
                     state = "uncertain"
-                    reason = "sensitive_result"
-                    result_text = None
-                    reply_step = None
-                elif not self.result_budget_ok(record.task_id, size):
-                    state = "uncertain"
-                    reason = "resource_limit"
+                    reason = "result_incomplete"
                     result_text = None
                     reply_step = None
                 else:
-                    self.result_bytes_used += size
-                    record.result_text = result_text
-                    record.reply_step = reply_step
-        if state != "completed":
-            record.reply_step = None
-            record.result_text = None
-        record.state = state
-        record.reason = reason
-        if state in TERMINAL_TASK_STATES:
-            self._drop_baseline(record, slot)
-        if state in TERMINAL_TASK_STATES or (
-                state == "uncertain" and reason in (
-                    "resource_limit", "sensitive_result", "target_mismatch",
-                    "target_unavailable", "target_unverified",
-                    "ambiguous_input", "history_changed", "event_gap")):
-            self._release_result(record.task_id)
-        if commit.input_step is not KEEP:
-            record.input_step = commit.input_step
-        if commit.observed_models is not KEEP:
-            record.observed_models = list(commit.observed_models)
-        if commit.warnings is not KEEP:
-            record.warnings = list(commit.warnings)
-        if commit.actual_model is not KEEP:
-            record.actual_model = commit.actual_model
-        if commit.run_state is not KEEP and commit.run_state is not None:
-            record.run_state = commit.run_state
-        if commit.stale is not KEEP:
-            record.stale = bool(commit.stale)
-        record.last_observed_at = self.timestamp()
-        if commit.pending_background is not KEEP:
-            record.pending_background = commit.pending_background
+                    size = len(result_text.encode("utf-8"))
+                    if privacy.contains_secret(result_text):
+                        state = "uncertain"
+                        reason = "sensitive_result"
+                        result_text = None
+                        reply_step = None
+                    elif not self.result_budget_ok(record.task_id, size):
+                        state = "uncertain"
+                        reason = "resource_limit"
+                        result_text = None
+                        reply_step = None
+                    else:
+                        self.result_bytes_used += size
+                        record.result_text = result_text
+                        record.reply_step = reply_step
+            if state != "completed":
+                record.reply_step = None
+                record.result_text = None
+            record.state = state
+            record.reason = reason
+            if state in TERMINAL_TASK_STATES:
+                self._drop_baseline(record, slot)
+            if state in TERMINAL_TASK_STATES or (
+                    state == "uncertain" and reason in (
+                        "resource_limit", "sensitive_result", "target_mismatch",
+                        "target_unavailable", "target_unverified",
+                        "ambiguous_input", "history_changed", "event_gap")):
+                self._release_result(record.task_id)
+            if commit.input_step is not KEEP:
+                record.input_step = commit.input_step
+            if commit.observed_models is not KEEP:
+                record.observed_models = list(commit.observed_models)
+            if commit.warnings is not KEEP:
+                record.warnings = list(commit.warnings)
+            if commit.actual_model is not KEEP:
+                record.actual_model = commit.actual_model
+            if commit.run_state is not KEEP and commit.run_state is not None:
+                record.run_state = commit.run_state
+            if commit.stale is not KEEP:
+                record.stale = bool(commit.stale)
+            record.last_observed_at = self.timestamp()
+            if commit.pending_background is not KEEP:
+                record.pending_background = commit.pending_background
         slot.version = self._new_slot_version()
         self._wake_waiters(record.task_id)
         if commit.release and cid is not None:

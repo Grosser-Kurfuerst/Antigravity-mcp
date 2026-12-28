@@ -304,6 +304,10 @@ class EvidenceReplayTests(unittest.TestCase):
         self.assertEqual(ev.reply_text, reply)
         self.assertTrue(ev.reply_source_row is not None)
         self.assertFalse(ev.result_incomplete)
+        carried = EvidenceState(cid, initial_pending=frozenset({"c1/task-init"}))
+        carried.apply_row(make_truncated_row(make_background_start(cid, 0), k=4))
+        carried.invalidate_full_events()
+        self.assertEqual(carried.pending, {"c1/task-init"})
 
 
 class EvidenceIncrementalPerformanceTests(unittest.TestCase):

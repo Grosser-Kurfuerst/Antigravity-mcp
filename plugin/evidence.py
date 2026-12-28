@@ -302,17 +302,8 @@ class EvidenceState:
         kind = event.kind
         if kind == "input":
             self._append_input_event(step, event)
-        elif kind == "background_start":
-            if event.task_id is not None:
-                self.pending.add(event.task_id)
-        elif kind == "background_unknown":
-            self.background_unknown = True
-        elif kind == "notice":
-            task_id = event.task_id
-            if task_id is not None and task_id in self.pending:
-                self.pending.discard(task_id)
-                if self.last_notice_step is None or step > self.last_notice_step:
-                    self.last_notice_step = step
+        elif self._is_background_event(event):
+            self._apply_background_event(step, event)
         if kind == "canceled":
             self.last_canceled_step = step
             self.after_canceled_activity = False
@@ -354,6 +345,19 @@ class EvidenceState:
             self.ambiguous_input = True
             self.last_ambiguous_step = step
 
+    def _apply_background_event(self, step: int, event: RowEvent) -> None:
+        if event.kind == "background_start":
+            if event.task_id is not None:
+                self.pending.add(event.task_id)
+        elif event.kind == "background_unknown":
+            self.background_unknown = True
+        elif event.kind == "notice":
+            task_id = event.task_id
+            if task_id is not None and task_id in self.pending:
+                self.pending.discard(task_id)
+                if self.last_notice_step is None or step > self.last_notice_step:
+                    self.last_notice_step = step
+
     def _refresh_event_sections(self, old: RowEvent | None, new: RowEvent) -> None:
         if ((old is not None and old.kind == "input")
                 or new.kind == "input"):
@@ -373,73 +377,20 @@ class EvidenceState:
         self.ambiguous_input = False
         self.last_ambiguous_step = None
         self.first_input_mismatch = False
-        input_steps: list[int] = []
-        steps = sorted(self._input_steps)
-        if self.ownership:
-            seen = False
-            for step in steps:
-                event = self.events.get(step)
-                if event is None or event.kind != "input":
-                    continue
-                status = event.input_status
-                input_steps.append(step)
-                self.latest_input_step = step
-                if status == "shape_invalid":
-                    self.ambiguous_input = True
-                    self.last_ambiguous_step = step
-                    continue
-                if seen:
-                    self.ambiguous_input = True
-                    self.last_ambiguous_step = step
-                    continue
-                seen = True
-                self.input_first_seen = True
-                if status == "pending":
-                    self.input_unverified = True
-                elif status == "matched":
-                    self.input_step = step
-                elif status == "mismatch":
-                    self.first_input_mismatch = True
-                    self.ambiguous_input = True
-                    self.last_ambiguous_step = step
-                elif status == "content_invalid":
-                    self.ambiguous_input = True
-                    self.last_ambiguous_step = step
-            self._input_steps_list = input_steps
-        else:
-            for step in steps:
-                event = self.events.get(step)
-                if event is None or event.kind != "input":
-                    continue
-                if event.input_status != "valid":
-                    self.history_changed = True
-                    continue
-                input_steps.append(step)
-                self.latest_input_step = step
-            self._input_steps_list = input_steps
-            self.input_first_seen = bool(input_steps)
+        for step in sorted(self._input_steps):
+            event = self.events.get(step)
+            if event is None or event.kind != "input":
+                continue
+            self._append_input_event(step, event)
 
     def _recompute_background(self) -> None:
-        pending = set(self.initial_pending)
-        last_notice: int | None = None
-        background_unknown = False
+        self.pending = set(self.initial_pending)
+        self.last_notice_step = None
+        self.background_unknown = False
         for step in sorted(self._background_steps):
             event = self.events.get(step)
-            if event is None:
-                continue
-            if event.kind == "background_start" and event.task_id is not None:
-                pending.add(event.task_id)
-            elif event.kind == "background_unknown":
-                background_unknown = True
-            elif event.kind == "notice":
-                task_id = event.task_id
-                if task_id is not None and task_id in pending:
-                    pending.discard(task_id)
-                    if last_notice is None or step > last_notice:
-                        last_notice = step
-        self.pending = pending
-        self.last_notice_step = last_notice
-        self.background_unknown = background_unknown
+            if event is not None:
+                self._apply_background_event(step, event)
 
     def _refresh_canceled(self) -> None:
         last_canceled = max(self._canceled_steps) if self._canceled_steps else None

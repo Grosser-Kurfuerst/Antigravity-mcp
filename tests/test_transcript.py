@@ -139,6 +139,10 @@ class TranscriptTests(unittest.TestCase):
             cases.append(wrong_id)
             gap = [dict(base[0]), dict(base[1]) | {"step_index": 2}]
             cases.append(gap)
+            bool_step = [dict(base[0]), dict(base[1]) | {"step_index": True}]
+            cases.append(bool_step)
+            backward = [dict(base[0]), dict(base[1]), dict(base[0])]
+            cases.append(backward)
             no_reply = [dict(row) for row in base]
             no_reply.append({"step_index": 2, "source": "USER_EXPLICIT",
                              "type": "USER_INPUT", "status": "DONE",
