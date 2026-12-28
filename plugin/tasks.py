@@ -271,6 +271,7 @@ class ObservationCommit:
     stale: object = KEEP
     release: bool = False
     clear_witness: object = KEEP
+    slot_version: int | None = None
 
 
 class TaskManager:
@@ -477,6 +478,296 @@ class TaskManager:
         self.tasks.pop(task_id, None)
         self._release_result(task_id)
 
+    def _task_record_current(self, record: TaskRecord) -> bool:
+        return (isinstance(record, TaskRecord)
+                and self.tasks.get(record.task_id) is record)
+
+    def _task_slot_current(self, record: TaskRecord, slot: SessionSlot,
+                           conversation_id: str | None = None) -> bool:
+        if not self._task_record_current(record):
+            return False
+        cid = record.conversation_id if conversation_id is None else conversation_id
+        if cid is None or record.conversation_id != cid:
+            return False
+        return self.slots.get(cid) is slot and slot.task_id == record.task_id
+
+    @staticmethod
+    def _receipt_locked(record: TaskRecord) -> bool:
+        return (record.state in TERMINAL_TASK_STATES
+                or (record.state == "uncertain"
+                    and record.reason in ("internal_error", "target_mismatch")))
+
+    def settle_unbound_start(self, record: TaskRecord, *, receipt_kind: str,
+                             reason: str | None) -> dict:
+        """创建尚未绑定会话时的回执/传输失败结算；迟到或非当前任务不改写。"""
+        if not self._task_record_current(record):
+            return snapshot(record)
+        if self._receipt_locked(record):
+            return snapshot(record)
+        if receipt_kind == "rejected":
+            record.delivery = "rejected"
+            record.state = "failed"
+            record.reason = reason or "rejected"
+        else:
+            record.delivery = "unknown"
+            record.state = "uncertain"
+            record.reason = reason or "missing_id"
+        record.last_observed_at = self.timestamp()
+        self._release_result(record.task_id)
+        self._wake_waiters(record.task_id)
+        return snapshot(record)
+
+    def discard_unbound_start(self, record: TaskRecord) -> bool:
+        """未发出创建请求时撤销尚未发布的任务与结果预留。"""
+        if not self._task_record_current(record) or self._receipt_locked(record):
+            return False
+        self.remove_task(record.task_id)
+        return True
+
+    def bind_start_conversation(self, record: TaskRecord, conversation_id: str, *,
+                                baseline: Baseline, inbox: StopInbox,
+                                started_ns: int) -> SessionSlot:
+        """为已收到会话 ID 的创建任务建立占位与首轮基线。"""
+        if not self._task_record_current(record):
+            raise TaskError("task_unavailable", "任务不存在或已不在当前实例。")
+        if self._receipt_locked(record):
+            raise TaskError("task_unavailable", "任务不存在或已不在当前实例。")
+        if record.conversation_id not in (None, conversation_id):
+            raise TaskError("binding_conflict", "目标会话已被其他任务占用。",
+                            extra={"task_id": record.task_id,
+                                   "conversation_id": conversation_id})
+        record.conversation_id = conversation_id
+        try:
+            slot = self.bind_slot(
+                conversation_id, record.task_id, started_ns=started_ns,
+                baseline=baseline, inbox=inbox, activity="busy")
+        except TaskError:
+            record.delivery = "created_only"
+            record.state = "uncertain"
+            record.reason = "binding_conflict"
+            record.last_observed_at = self.timestamp()
+            self._release_result(record.task_id)
+            self._wake_waiters(record.task_id)
+            raise TaskError("binding_conflict", "目标会话已被其他任务占用。",
+                            extra={"task_id": record.task_id,
+                                   "conversation_id": conversation_id}) from None
+        record.baseline = baseline
+        record.pending_background = len(baseline.pending)
+        record.last_observed_at = self.timestamp()
+        slot.baseline = baseline
+        return slot
+
+    def verify_start_target(self, record: TaskRecord, slot: SessionSlot, *,
+                            project_id: str | None,
+                            environment_id: str | None,
+                            run_state: str | None) -> bool:
+        """记录创建结果的真实目标；目标冲突时冻结任务并返回是否匹配。"""
+        if not self._task_slot_current(record, slot) or self._receipt_locked(record):
+            return False
+        record.project_id = project_id
+        record.environment_id = environment_id
+        record.run_state = run_state
+        record.last_observed_at = self.timestamp()
+        if (project_id != record.requested_project_id
+                or environment_id != record.requested_environment_id):
+            record.delivery = "created_only"
+            record.state = "uncertain"
+            record.reason = "target_mismatch"
+            slot.activity = "unknown"
+            self._release_result(record.task_id)
+            self._wake_waiters(record.task_id)
+            return False
+        return True
+
+    def settle_start_receipt(self, record: TaskRecord, slot: SessionSlot, *,
+                             target_verified: bool, receipt_kind: str,
+                             receipt_reason: str | None,
+                             verification_error: str | None = None) -> dict:
+        """按创建回执与目标核实结果完成初始状态、占位保留与观察启动。"""
+        if not self._task_slot_current(record, slot):
+            return snapshot(record)
+        if self._receipt_locked(record):
+            return snapshot(record)
+        cid = record.conversation_id
+        if not target_verified:
+            record.delivery = "created_only"
+            record.last_observed_at = self.timestamp()
+            slot.activity = "unknown"
+            if receipt_kind == "initial_rejected":
+                record.state = "failed"
+                record.reason = receipt_reason or "initial_rejected"
+                self._release_result(record.task_id)
+                self._wake_waiters(record.task_id)
+                return snapshot(record)
+            record.state = "uncertain"
+            record.reason = (verification_error or receipt_reason
+                             or "target_unverified")
+            if verification_error in ("upstream_unavailable", "transport_error"):
+                # 已返回会话 ID 但目标核实暂不可用：保留占位与 Hook，只读重试原 ID。
+                record.stale = True
+                if slot.inbox is not None:
+                    self.begin_observation(record, slot, slot.inbox)
+            elif verification_error in ("target_unavailable", "target_unverified"):
+                # 单一目标已失效/不可核实：冻结为保守未知并释放占位，不影响其它会话。
+                self.release_slot(cid, record.task_id, activity="unknown")
+            else:
+                self._release_result(record.task_id)
+            self._wake_waiters(record.task_id)
+            return snapshot(record)
+        if receipt_kind == "accepted":
+            record.delivery = "accepted"
+            record.state = "accepted"
+            record.reason = None
+            slot.activity = "busy"
+        elif receipt_kind in ("initial_rejected", "rejected"):
+            record.delivery = "created_only"
+            record.state = "failed"
+            record.reason = receipt_reason or "initial_rejected"
+            slot.activity = "unknown"
+            self._release_result(record.task_id)
+        else:
+            record.delivery = "created_only"
+            record.state = "uncertain"
+            if receipt_reason in (None, "", "target_unverified", "target_unavailable"):
+                record.reason = None
+            else:
+                record.reason = receipt_reason
+            slot.activity = "unknown"
+        record.last_observed_at = self.timestamp()
+        if slot.inbox is not None:
+            self.begin_observation(record, slot, slot.inbox)
+        self._wake_waiters(record.task_id)
+        return snapshot(record)
+
+    def register_send_task(self, task_id: str, request_id: str, *,
+                           conversation_id: str, project_id: str,
+                           environment_id: str | None, run_state: str | None,
+                           model: str | None, prompt: str,
+                           baseline: Baseline, inbox: StopInbox,
+                           started_ns: int,
+                           reservation: Reservation) -> tuple[TaskRecord, SessionSlot]:
+        """无 await 同步登记续发任务、写实已发布事实并绑定会话占位。"""
+        if (not isinstance(reservation, Reservation)
+                or not self.reservation_valid(reservation)
+                or reservation.conversation_id != conversation_id
+                or reservation.request_id != request_id):
+            raise TaskError("busy", "会话仍在执行。")
+        record = self.create_task(
+            task_id, "send", request_id, project_id, environment_id, model, prompt)
+        record.conversation_id = conversation_id
+        record.project_id = project_id
+        record.environment_id = environment_id
+        record.run_state = run_state
+        record.last_observed_at = self.timestamp()
+        record.pending_background = len(baseline.pending)
+        record.stale = False
+        record.baseline = baseline
+        try:
+            slot = self.bind_slot(
+                conversation_id, task_id, started_ns=started_ns,
+                baseline=baseline, inbox=inbox, activity="busy")
+        except TaskError:
+            self.remove_task(task_id)
+            raise TaskError("busy", "会话仍在执行。") from None
+        if slot.inbox is not None:
+            self.begin_observation(record, slot, slot.inbox)
+        return record, slot
+
+    def rollback_send_not_sent(self, record: TaskRecord, slot: SessionSlot, *,
+                               conversation_id: str) -> bool:
+        """仅对仍是当前占位的活跃任务回滚 not_sent；迟到回执不改写旧状态。"""
+        if not self._task_slot_current(record, slot, conversation_id):
+            return False
+        if self._receipt_locked(record):
+            return False
+        self.release_slot(conversation_id, record.task_id)
+        self.remove_task(record.task_id)
+        return True
+
+    def apply_send_receipt(self, record: TaskRecord, slot: SessionSlot, *,
+                           conversation_id: str, receipt_kind: str,
+                           receipt_conversation_id: str | None,
+                           receipt_reason: str | None,
+                           target_verified: bool) -> dict:
+        """按续发回执事实更新已发布任务；校验身份并保护迟到回执。"""
+        if not self._task_record_current(record):
+            return snapshot(record)
+        if self._receipt_locked(record):
+            return snapshot(record)
+        if not self._task_slot_current(record, slot, conversation_id):
+            return snapshot(record)
+        conflict = (
+            receipt_kind != "not_sent" and (
+                (receipt_conversation_id is not None
+                 and receipt_conversation_id != conversation_id)
+                or receipt_reason == "target_mismatch"
+                or target_verified is not True))
+        if conflict:
+            record.delivery = "unknown"
+            record.state = "uncertain"
+            record.reason = "target_mismatch"
+            self._release_result(record.task_id)
+            record.actual_model = None
+            record.observed_models = []
+            record.input_step = None
+            record.reply_step = None
+            record.result_text = None
+            record.result = None
+            record.last_observed_at = self.timestamp()
+            slot.activity = "unknown"
+            self.bump_slot(slot)
+            self._wake_waiters(record.task_id)
+            return snapshot(record)
+        record.last_observed_at = self.timestamp()
+        if receipt_kind == "rejected":
+            record.delivery = "rejected"
+            record.state = "failed"
+            record.reason = receipt_reason or "rejected"
+            record.actual_model = None
+            record.observed_models = []
+            record.input_step = None
+            record.reply_step = None
+            record.result_text = None
+            record.result = None
+            slot.activity = "unknown"
+            self._wake_waiters(record.task_id)
+            self.release_slot(conversation_id, record.task_id)
+            return snapshot(record)
+        if receipt_kind == "accepted" and target_verified:
+            if record.state == "dispatching" or record.delivery is None:
+                record.delivery = "accepted"
+                record.state = "accepted"
+                record.reason = None
+                slot.activity = "busy"
+            elif record.delivery in ("created_only", "unknown"):
+                record.delivery = "accepted"
+            self.bump_slot(slot)
+            return snapshot(record)
+        if record.delivery == "accepted":
+            self.bump_slot(slot)
+            return snapshot(record)
+        if record.input_step is not None and record.state == "dispatching":
+            # 普通未知且无目标冲突：已有唯一匹配输入时据此恢复投递确认。
+            record.delivery = "accepted"
+            record.state = "accepted"
+            record.reason = None
+            slot.activity = "busy"
+            self.bump_slot(slot)
+            self._wake_waiters(record.task_id)
+            return snapshot(record)
+        record.delivery = "unknown"
+        record.state = "uncertain"
+        record.reason = receipt_reason or "unknown"
+        slot.activity = "unknown"
+        self.bump_slot(slot)
+        self._wake_waiters(record.task_id)
+        return snapshot(record)
+
+    def drop_clear_witness(self, conversation_id: str) -> None:
+        self.session_clear_witness.pop(conversation_id, None)
+        if self.session_activity.get(conversation_id) == "clear":
+            self.session_activity[conversation_id] = "unknown"
+
     def reserve(self, conversation_id: str, request_id: str) -> Reservation:
         slot = self.slots.get(conversation_id)
         if slot is not None:
@@ -672,13 +963,15 @@ class TaskManager:
         for event in events:
             event.set()
 
-    def wake_task_waiters(self, task_id: str) -> None:
-        self._wake_waiters(task_id)
-
     def commit_observation(self, record: TaskRecord, slot: SessionSlot,
-                           commit: ObservationCommit) -> None:
+                           commit: ObservationCommit) -> bool:
         if not isinstance(commit, ObservationCommit):
             raise TypeError("commit must be ObservationCommit")
+        if not self._task_slot_current(record, slot):
+            return False
+        if (commit.slot_version is not None
+                and slot.version != commit.slot_version):
+            return False
         cid = record.conversation_id
         if commit.background is not KEEP:
             slot.background = set(commit.background or ())
@@ -695,7 +988,7 @@ class TaskManager:
                 witness = None if commit.clear_witness is KEEP else commit.clear_witness
                 self.release_slot(cid, record.task_id, activity=commit.activity,
                                   clear_witness=witness)
-            return
+            return True
         if (commit.verified_target is not KEEP
                 and commit.verified_target is not None
                 and record.project_id is None):
@@ -763,6 +1056,7 @@ class TaskManager:
             witness = None if commit.clear_witness is KEEP else commit.clear_witness
             self.release_slot(cid, record.task_id, activity=commit.activity,
                               clear_witness=witness)
+        return True
 
     def fail_observation(self, record: TaskRecord, slot: SessionSlot) -> None:
         """观察器意外退出时保留占位，暴露脱敏错误码并唤醒等待者。"""

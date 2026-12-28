@@ -209,6 +209,8 @@ class Observation:
             last_step=last_step,
         )
         self.state = ObservationState(evidence=evidence, cursor=cursor)
+        # 与任务记录/占位身份绑定的不可逆目标冲突证据，不随候选游标或版本变化丢弃。
+        self._target_conflict = False
         self._staged_stops: list[tuple[Activity, int | None]] = []
         # 仅 StopInbox 暴露该可选具名扩展点；只实现 next_activity 的来源不依赖它。
         if hasattr(source, "probe"):
@@ -573,6 +575,7 @@ class Observation:
                                  or conv_env != expected_env)))
             if mismatch:
                 cand.target_mismatch = True
+                self._target_conflict = True
             elif unverified_start:
                 verified_target = (conv_project, conv_env)
         if run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
@@ -651,7 +654,7 @@ class Observation:
             current_state=record.state,
             delivery=record.delivery,
             reason=record.reason,
-            target_mismatch=bool(cand.target_mismatch
+            target_mismatch=bool(cand.target_mismatch or self._target_conflict
                                  or record.reason == "target_mismatch"),
             target_error=target_error,
             stale=stale,
@@ -702,7 +705,7 @@ class Observation:
             facts.ambiguous_input,
             facts.last_ambiguous_step,
             facts.first_input_mismatch,
-            cand.target_mismatch,
+            bool(cand.target_mismatch or self._target_conflict),
             cand.history_changed or facts.history_changed,
             cand.transcript_missing,
             cand.partial_line,
@@ -863,6 +866,9 @@ class Observation:
                 or decision.delivery != self.record.delivery
                 or (published_input_step is not None
                     and self.record.input_step != published_input_step)
+                or (conflict_target
+                    and self.record.state not in TERMINAL_TASK_STATES
+                    and self.record.input_step is not None)
                 or actual_model != self.record.actual_model
                 or observed_models != self.record.observed_models
                 or warnings != self.record.warnings
@@ -897,14 +903,18 @@ class Observation:
                         or decision.state in ("completed", "canceled", "failed",
                                               "uncertain"))
                     else KEEP)
+                if conflict_target:
+                    commit_input_step = None
+                elif published_input_step is not None:
+                    commit_input_step = published_input_step
+                else:
+                    commit_input_step = KEEP
                 commit = ObservationCommit(
                     state=decision.state,
                     reason=decision.reason,
                     activity=decision.activity,
                     delivery=decision.delivery,
-                    input_step=(published_input_step
-                                if published_input_step is not None
-                                else KEEP),
+                    input_step=commit_input_step,
                     reply_step=reply_step if reply_step is not None else KEEP,
                     result_text=result_text if result_text is not None else KEEP,
                     observed_models=tuple(observed_models),
@@ -920,6 +930,7 @@ class Observation:
                     release=release,
                     clear_witness=(clear_boundary
                                    if clear_boundary is not None else KEEP),
+                    slot_version=version,
                 )
                 self.manager.commit_observation(self.record, self.slot, commit)
             if release:

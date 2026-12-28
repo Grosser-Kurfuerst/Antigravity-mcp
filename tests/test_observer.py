@@ -668,6 +668,135 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn("input_step", again)
                         self.assertNotIn("reply_step", again)
 
+    async def _run_target_conflict_barrier(self, *, change_main_record: bool):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", cfg())
+            write_transcript(home, "c1", simple_history("c1"))
+            send_gate = asyncio.Event()
+            send_entered = asyncio.Event()
+            get_entered = asyncio.Event()
+            get_gate = asyncio.Event()
+            get_calls = 0
+
+            async def fake_get(conversation_id):
+                nonlocal get_calls
+                get_calls += 1
+                if get_calls == 3:
+                    get_entered.set()
+                    await get_gate.wait()
+                    return conversations.Conversation(
+                        "c1", "p2", "w1", "RUN_STATE_IDLE", ())
+                return conversations.Conversation(
+                    conversation_id, "p1", "w1", "RUN_STATE_IDLE", ())
+
+            async def fake_send(conversation_id, prompt, *, model=None):
+                send_entered.set()
+                await send_gate.wait()
+                return conversations.WriteReceipt(
+                    "accepted", conversation_id, None, True)
+
+            prompt = "冲突屏障任务"
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+                with isolated_env(home):
+                    app = self.make_app(
+                        home, get_conversation=fake_get, send_receipt=fake_send)
+                    task_id = "a" * 32 + "." + req(1)
+                    send_task = asyncio.create_task(app.dispatch("send", {
+                        "conversation_id": "c1", "prompt": prompt}, req(1)))
+                    await asyncio.wait_for(send_entered.wait(), 2)
+                    # 第 3 次 Get 属于观察器首轮；前两次已核实的续发目标均为 p1。
+                    await asyncio.wait_for(get_entered.wait(), 2)
+                    send_gate.set()
+                    accepted = await asyncio.wait_for(send_task, 2)
+                    self.assertEqual(accepted["delivery"], "accepted")
+                    if change_main_record:
+                        append_rows(home, "c1", [
+                            input_row(2, prompt),
+                            reply_row(3, "不应交付的正文"),
+                        ])
+                    await self.stop(app)
+                    get_gate.set()
+                    state = await self.wait_for(
+                        app, task_id,
+                        lambda d: (d["state"] == "uncertain"
+                                   and d["reason"] == "target_mismatch"))
+                    self.assertEqual(state["delivery"], "accepted")
+                    self.assertNotIn("result", state)
+                    self.assertNotIn("input_step", state)
+                    self.assertNotIn("reply_step", state)
+                    self.assertIsNone(state["actual_model"])
+                    self.assertEqual(state["observed_models"], [])
+                    # 后续 Get 全部恢复 p1，不可逆目标冲突也不得升级或交付正文。
+                    deadline = time.monotonic() + 2
+                    while get_calls < 5 and time.monotonic() < deadline:
+                        await asyncio.sleep(0.005)
+                    self.assertGreaterEqual(get_calls, 5)
+                    later = await app.dispatch(
+                        "status", {"task_id": task_id}, req(2))
+                    self.assertEqual(
+                        (later["state"], later["reason"]),
+                        ("uncertain", "target_mismatch"))
+                    self.assertNotIn("result", later)
+                    self.assertNotIn("input_step", later)
+                    self.assertNotIn("reply_step", later)
+                    self.assertEqual(later["observed_models"], [])
+                    self.assertIn("c1", app.manager.slots)
+
+    async def test_target_mismatch_survives_main_record_and_version_change(self):
+        await self._run_target_conflict_barrier(change_main_record=True)
+
+    async def test_target_mismatch_survives_version_change_without_record_change(self):
+        await self._run_target_conflict_barrier(change_main_record=False)
+
+    async def test_target_mismatch_clears_previously_claimed_input_step(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_project_config(home, "p1.json", cfg())
+            write_transcript(home, "c1", simple_history("c1"))
+            mismatch = False
+            send_gate = asyncio.Event()
+            send_entered = asyncio.Event()
+
+            async def fake_get(conversation_id):
+                if mismatch:
+                    return conversations.Conversation(
+                        "c1", "p2", "w1", "RUN_STATE_IDLE", ())
+                return conversations.Conversation(
+                    conversation_id, "p1", "w1", "RUN_STATE_IDLE", ())
+
+            async def fake_send(conversation_id, prompt, *, model=None):
+                send_entered.set()
+                await send_gate.wait()
+                return conversations.WriteReceipt(
+                    "accepted", conversation_id, None, True)
+
+            prompt = "先认领再冲突"
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
+                with isolated_env(home):
+                    app = self.make_app(
+                        home, get_conversation=fake_get, send_receipt=fake_send)
+                    task_id = "a" * 32 + "." + req(1)
+                    send_task = asyncio.create_task(app.dispatch("send", {
+                        "conversation_id": "c1", "prompt": prompt}, req(1)))
+                    await asyncio.wait_for(send_entered.wait(), 2)
+                    send_gate.set()
+                    accepted = await asyncio.wait_for(send_task, 2)
+                    self.assertEqual(accepted["delivery"], "accepted")
+                    append_rows(home, "c1", [input_row(2, prompt)])
+                    claimed = await self.wait_for(
+                        app, task_id, lambda d: d.get("input_step") == 2)
+                    self.assertEqual(claimed["state"], "verifying")
+                    mismatch = True
+                    conflicted = await self.wait_for(
+                        app, task_id,
+                        lambda d: (d["state"] == "uncertain"
+                                   and d["reason"] == "target_mismatch"))
+                    self.assertNotIn("input_step", conflicted)
+                    self.assertNotIn("result", conflicted)
+                    self.assertNotIn("reply_step", conflicted)
+                    self.assertEqual(conflicted["delivery"], "accepted")
+
     async def test_start_early_stop_before_create_receipt_replayed_into_observation(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

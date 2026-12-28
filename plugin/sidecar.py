@@ -626,9 +626,7 @@ class Sidecar:
                 and witness.environment_id == conversation.environment_id)
 
     def _drop_clear_witness(self, conversation_id: str) -> None:
-        self.manager.session_clear_witness.pop(conversation_id, None)
-        if self.manager.session_activity.get(conversation_id) == "clear":
-            self.manager.session_activity[conversation_id] = "unknown"
+        self.manager.drop_clear_witness(conversation_id)
 
     @staticmethod
     def _supports_clear_baseline(reader) -> bool:
@@ -642,8 +640,6 @@ class Sidecar:
 
     def shutdown(self) -> None:
         self.manager.shutdown()
-        for slot in list(self.manager.slots.values()):
-            slot.wake.set()
 
     async def _execute_start(self, args: dict, request_id: str, task_id: str) -> dict:
         project_id = args["project_id"]
@@ -686,53 +682,29 @@ class Sidecar:
             if record is None:
                 self.manager.release_result(task_id)
                 raise SidecarError("resource_limit") from None
-            record.delivery = "unknown"
-            record.state = "uncertain"
-            record.reason = "transport_error"
-            record.last_observed_at = self.manager.timestamp()
-            self.manager.release_result(task_id)
-            self.manager.wake_task_waiters(task_id)
-            return snapshot(record)
+            return self.manager.settle_unbound_start(
+                record, receipt_kind="unknown", reason="transport_error")
         if receipt.kind == "not_sent":
             self.manager.close_create_window(task_id)
-            self.manager.wake_task_waiters(task_id)
-            self.manager.remove_task(task_id)
+            self.manager.discard_unbound_start(record)
             error = self._receipt_error(receipt.reason)
             self.manager.cache_request_error(request_id, error)
             raise error
         cid = receipt.conversation_id
         if not isinstance(cid, str) or not ID_RE.fullmatch(cid):
             self.manager.close_create_window(task_id)
-            if receipt.kind == "rejected":
-                record.delivery = "rejected"
-                record.state = "failed"
-                record.reason = receipt.reason or "rejected"
-            else:
-                record.delivery = "unknown"
-                record.state = "uncertain"
-                record.reason = receipt.reason or "missing_id"
-            record.last_observed_at = self.manager.timestamp()
-            self.manager.release_result(task_id)
-            self.manager.wake_task_waiters(task_id)
-            return snapshot(record)
+            return self.manager.settle_unbound_start(
+                record, receipt_kind=receipt.kind, reason=receipt.reason)
         window = self.manager.close_create_window(task_id)
-        record.conversation_id = cid
         baseline = Baseline.empty(cid)
         started_ns = window.opened_ns if window is not None else self.manager.now_ns()
         inbox = StopInbox(cid, started_ns=started_ns)
         try:
-            slot = self.manager.bind_slot(
-                cid, task_id, started_ns=started_ns, baseline=baseline,
-                inbox=inbox, activity="busy")
+            slot = self.manager.bind_start_conversation(
+                record, cid, baseline=baseline, inbox=inbox,
+                started_ns=started_ns)
         except TaskError as exc:
-            record.delivery = "created_only"
-            record.state = "uncertain"
-            record.reason = "binding_conflict"
-            record.last_observed_at = self.manager.timestamp()
-            self.manager.release_result(task_id)
-            self.manager.wake_task_waiters(task_id)
-            raise SidecarError("binding_conflict", extra={
-                "task_id": task_id, "conversation_id": cid}) from None
+            raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
         if window is not None:
             if window.overflow:
                 inbox.report_gap()
@@ -740,16 +712,12 @@ class Sidecar:
                 for stop in window.stops:
                     if stop.conversation == cid and stop.started_ns > window.opened_ns:
                         inbox.receive(stop)
-        record.baseline = baseline
-        record.pending_background = 0
-        record.last_observed_at = self.manager.timestamp()
-        slot.baseline = baseline
         # 先保护目标并保留窗口内通知，再核实归属。
         target_verified = False
         conversation: Conversation | None = receipt.conversation
         verification_error: str | None = None
         if conversation is None and receipt.target_verified:
-            conversation = Conversation(cid, project_id, environment_id, None, (), "")
+            conversation = Conversation(cid, project_id, environment_id, None)
         if conversation is None:
             try:
                 conversation = await self._get(cid)
@@ -758,66 +726,22 @@ class Sidecar:
             except Exception:
                 verification_error = "upstream_unavailable"
         if conversation is not None:
-            record.project_id = conversation.project_id
-            record.environment_id = conversation.environment_id
-            record.run_state = conversation.run_state
-            record.last_observed_at = self.manager.timestamp()
-            if (conversation.project_id != project_id
-                    or conversation.environment_id != environment_id):
-                target_verified = False
-                record.delivery = "created_only"
-                record.state = "uncertain"
-                record.reason = "target_mismatch"
-                slot.activity = "unknown"
-                self.manager.release_result(task_id)
-                self.manager.wake_task_waiters(task_id)
+            if not self.manager.verify_start_target(
+                    record, slot,
+                    project_id=conversation.project_id,
+                    environment_id=conversation.environment_id,
+                    run_state=conversation.run_state):
                 return snapshot(record)
             target_verified = True
         if not target_verified:
-            record.delivery = "created_only"
-            record.last_observed_at = self.manager.timestamp()
-            slot.activity = "unknown"
-            if receipt.kind == "initial_rejected":
-                record.state = "failed"
-                record.reason = receipt.reason or "initial_rejected"
-                self.manager.release_result(task_id)
-                self.manager.wake_task_waiters(task_id)
-                return snapshot(record)
-            record.state = "uncertain"
-            record.reason = verification_error or receipt.reason or "target_unverified"
-            if verification_error in ("upstream_unavailable", "transport_error"):
-                # 已返回会话 ID 但目标核实暂不可用：保留占位与 Hook，只读重试原 ID。
-                record.stale = True
-                self.manager.begin_observation(record, slot, inbox)
-            elif verification_error in ("target_unavailable", "target_unverified"):
-                # 单一目标已失效/不可核实：冻结为保守未知并释放占位，不影响其它会话。
-                self.manager.release_slot(cid, task_id, activity="unknown")
-            else:
-                self.manager.release_result(task_id)
-            self.manager.wake_task_waiters(task_id)
-            return snapshot(record)
-        if receipt.kind == "accepted":
-            record.delivery = "accepted"
-            record.state = "accepted"
-            record.reason = None
-            slot.activity = "busy"
-        elif receipt.kind in ("initial_rejected", "rejected"):
-            record.delivery = "created_only"
-            record.state = "failed"
-            record.reason = receipt.reason or "initial_rejected"
-            slot.activity = "unknown"
-            self.manager.release_result(task_id)
-        else:
-            record.delivery = "created_only"
-            record.state = "uncertain"
-            if receipt.reason in (None, "", "target_unverified", "target_unavailable"):
-                record.reason = None
-            else:
-                record.reason = receipt.reason
-            slot.activity = "unknown"
-        self.manager.begin_observation(record, slot, inbox)
-        self.manager.wake_task_waiters(task_id)
-        return snapshot(record)
+            return self.manager.settle_start_receipt(
+                record, slot, target_verified=False,
+                receipt_kind=receipt.kind, receipt_reason=receipt.reason,
+                verification_error=verification_error)
+        return self.manager.settle_start_receipt(
+            record, slot, target_verified=True,
+            receipt_kind=receipt.kind, receipt_reason=receipt.reason,
+            verification_error=None)
 
     async def _execute_send(self, args: dict, request_id: str, task_id: str) -> dict:
         conversation_id = args["conversation_id"]
@@ -919,125 +843,40 @@ class Sidecar:
                                        latest.project_id)
             if self.manager.active_task_count() >= self.manager.limits.max_active_tasks:
                 raise SidecarError("resource_limit")
-            try:
-                self.manager.create_task(
-                    task_id, "send", request_id, latest.project_id,
-                    latest.environment_id, model, prompt)
-            except TaskError as exc:
-                raise SidecarError(exc.code, exc.message) from None
-            record = self.manager.tasks[task_id]
-            record.conversation_id = conversation_id
-            record.project_id = latest.project_id
-            record.environment_id = latest.environment_id
-            record.run_state = latest.run_state
-            record.last_observed_at = self.manager.timestamp()
-            record.pending_background = len(baseline.pending)
-            record.stale = False
-            record.baseline = baseline
             started_ns = self.manager.now_ns()
             inbox = StopInbox(conversation_id, started_ns=started_ns)
             try:
-                slot = self.manager.bind_slot(
-                    conversation_id, task_id, started_ns=started_ns,
-                    baseline=baseline, inbox=inbox, activity="busy")
-            except TaskError:
-                self.manager.remove_task(task_id)
-                raise SidecarError("busy") from None
-            self.manager.begin_observation(record, slot, inbox)
+                record, slot = self.manager.register_send_task(
+                    task_id, request_id,
+                    conversation_id=conversation_id,
+                    project_id=latest.project_id,
+                    environment_id=latest.environment_id,
+                    run_state=latest.run_state,
+                    model=model, prompt=prompt, baseline=baseline,
+                    inbox=inbox, started_ns=started_ns,
+                    reservation=reservation)
+            except TaskError as exc:
+                raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
             upgraded = True
             reservation = None
         finally:
             if reservation is not None and not upgraded:
                 self.manager.release_reservation(reservation)
         receipt = await self._send(conversation_id, prompt, model=model)
-        return self._apply_send_receipt(record, slot, inbox, receipt,
-                                        conversation_id, request_id, task_id)
-
-    def _freeze_send_target_mismatch(self, record, slot) -> dict:
-        record.delivery = "unknown"
-        record.state = "uncertain"
-        record.reason = "target_mismatch"
-        self.manager.release_result(record.task_id)
-        record.actual_model = None
-        record.observed_models = []
-        record.input_step = None
-        record.reply_step = None
-        record.result_text = None
-        record.result = None
-        record.last_observed_at = self.manager.timestamp()
-        slot.activity = "unknown"
-        self.manager.bump_slot(slot)
-        self.manager.wake_task_waiters(record.task_id)
-        return snapshot(record)
-
-    def _apply_send_receipt(self, record, slot, inbox, receipt,
-                            conversation_id: str, request_id: str,
-                            task_id: str) -> dict:
-        # 迟到回执不得改写观察器已提交的终态快照或内部错误定格。
-        if (record.state in ("completed", "canceled", "failed")
-                or (record.state == "uncertain"
-                    and record.reason == "internal_error")):
-            return snapshot(record)
-        # 明确目标冲突或未核实目标的回执优先冻结，禁止自动确认、恢复或交付正文。
-        if receipt.kind != "not_sent":
-            conflict = (
-                (receipt.conversation_id is not None
-                 and receipt.conversation_id != conversation_id)
-                or receipt.reason == "target_mismatch"
-                or receipt.target_verified is not True
-            )
-            if conflict:
-                return self._freeze_send_target_mismatch(record, slot)
-        record.last_observed_at = self.manager.timestamp()
         if receipt.kind == "not_sent":
-            self.manager.release_slot(conversation_id, task_id)
-            self.manager.remove_task(task_id)
-            error = self._receipt_error(receipt.reason)
-            self.manager.cache_request_error(request_id, error)
-            raise error
-        if receipt.kind == "rejected":
-            record.delivery = "rejected"
-            record.state = "failed"
-            record.reason = receipt.reason or "rejected"
-            record.actual_model = None
-            record.observed_models = []
-            record.input_step = None
-            record.reply_step = None
-            record.result_text = None
-            record.result = None
-            slot.activity = "unknown"
-            self.manager.wake_task_waiters(task_id)
-            self.manager.release_slot(conversation_id, task_id)
+            if self.manager.rollback_send_not_sent(
+                    record, slot, conversation_id=conversation_id):
+                error = self._receipt_error(receipt.reason)
+                self.manager.cache_request_error(request_id, error)
+                raise error
             return snapshot(record)
-        if receipt.kind == "accepted" and receipt.target_verified:
-            if record.state == "dispatching" or record.delivery is None:
-                record.delivery = "accepted"
-                record.state = "accepted"
-                record.reason = None
-                slot.activity = "busy"
-            elif record.delivery in ("created_only", "unknown"):
-                record.delivery = "accepted"
-            self.manager.bump_slot(slot)
-            return snapshot(record)
-        if record.delivery == "accepted":
-            self.manager.bump_slot(slot)
-            return snapshot(record)
-        if record.input_step is not None and record.state == "dispatching":
-            # 普通未知且无目标冲突：已有唯一匹配输入时据此恢复投递确认，继续汇合其余证据。
-            record.delivery = "accepted"
-            record.state = "accepted"
-            record.reason = None
-            slot.activity = "busy"
-            self.manager.bump_slot(slot)
-            self.manager.wake_task_waiters(task_id)
-            return snapshot(record)
-        record.delivery = "unknown"
-        record.state = "uncertain"
-        record.reason = receipt.reason or "unknown"
-        slot.activity = "unknown"
-        self.manager.bump_slot(slot)
-        self.manager.wake_task_waiters(task_id)
-        return snapshot(record)
+        return self.manager.apply_send_receipt(
+            record, slot,
+            conversation_id=conversation_id,
+            receipt_kind=receipt.kind,
+            receipt_conversation_id=receipt.conversation_id,
+            receipt_reason=receipt.reason,
+            target_verified=receipt.target_verified is True)
 
     async def _execute_wait(self, args: dict) -> dict:
         timeout_seconds = args.get("timeout_seconds", 30)

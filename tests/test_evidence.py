@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from helpers import (make_background_finish, make_background_start,
                      make_canceled_tool, make_foreground_done, make_reply,
@@ -303,6 +304,118 @@ class EvidenceReplayTests(unittest.TestCase):
         self.assertEqual(ev.reply_text, reply)
         self.assertTrue(ev.reply_source_row is not None)
         self.assertFalse(ev.result_incomplete)
+
+
+class EvidenceIncrementalPerformanceTests(unittest.TestCase):
+    cid = "c1"
+
+    def test_sequential_append_updates_incrementally_without_full_replay(self):
+        rounds = 400
+        rows = []
+        for index in range(rounds):
+            rows.append(make_user_input(2 * index, "增量输入"))
+            rows.append(make_reply(
+                2 * index + 1, f"增量回复 {index}",
+                model="model-a" if index % 2 == 0 else "model-b"))
+        ev = EvidenceState(self.cid, input_matcher=lambda text: text == "增量输入")
+        with mock.patch.object(EvidenceState, "_recompute",
+                               side_effect=AssertionError("不应全量回放历史")), \
+                mock.patch.object(EvidenceState, "_recompute_inputs",
+                                  side_effect=AssertionError("不应重算全部输入")), \
+                mock.patch.object(EvidenceState, "_recompute_background",
+                                  side_effect=AssertionError("不应重算后台集合")):
+            for row in rows:
+                ev.apply_row(row)
+        self.assertEqual(ev.last_step, 2 * rounds - 1)
+        self.assertEqual(ev.input_first_seen, True)
+        self.assertEqual(ev.input_step, 0)
+        self.assertEqual(ev.latest_input_step, 2 * rounds - 2)
+        self.assertEqual(ev.input_steps,
+                         tuple(2 * index for index in range(rounds)))
+        self.assertTrue(ev.ambiguous_input)
+        self.assertEqual(ev.last_ambiguous_step, 2 * rounds - 2)
+        self.assertEqual(ev.reply_step, 2 * rounds - 1)
+        self.assertEqual(ev.reply_text, f"增量回复 {rounds - 1}")
+        self.assertEqual(ev.model_steps,
+                         [(1, "model-a"), (3, "model-b")])
+        self.assertEqual(ev.pending, set())
+        self.assertFalse(ev.history_changed)
+        self.assertFalse(ev.resource_limit)
+
+    def test_late_and_revoked_steps_refresh_only_affected_facts(self):
+        main = [
+            make_truncated_row(make_user_input(0, "迟到输入"), k=4),
+            make_truncated_row(make_reply(1, "这是一段迟到的完整回复正文"), k=5),
+        ]
+        full = [make_user_input(0, "迟到输入"), make_reply(1, "这是一段迟到的完整回复正文")]
+        full_by_step = full_map(full)
+        ev = EvidenceState(self.cid,
+                           input_matcher=lambda text: text == "迟到输入")
+        with mock.patch.object(EvidenceState, "_recompute",
+                               side_effect=AssertionError("不应全量回放历史")), \
+                mock.patch.object(EvidenceState, "_recompute_background",
+                                  side_effect=AssertionError("不应重算后台集合")):
+            apply_rows(ev, main, full_by_step, late_full=True)
+            self.assertEqual(ev.input_step, 0)
+            self.assertEqual(ev.reply_step, 1)
+            self.assertEqual(ev.reply_text, "这是一段迟到的完整回复正文")
+            self.assertTrue(ev.invalidate_full_events().changed)
+            self.assertIsNone(ev.input_step)
+            self.assertTrue(ev.input_unverified)
+            self.assertEqual(set(ev.input_unresolved), {0})
+            self.assertIn(1, ev.reply_unresolved)
+            self.assertIsNone(ev.reply_text)
+            self.assertTrue(ev.reply_incomplete)
+            for pending in list(ev.pending_reads()):
+                ev.apply_resolved_pending(
+                    pending.kind, pending.step, full_by_step[pending.step])
+        self.assertEqual(ev.input_step, 0)
+        self.assertEqual(ev.reply_step, 1)
+        self.assertEqual(ev.reply_text, "这是一段迟到的完整回复正文")
+        self.assertFalse(ev.reply_incomplete)
+
+    def test_copy_shares_immutable_history_without_deep_cloning(self):
+        ev = EvidenceState(self.cid, input_matcher=lambda text: text == "输入")
+        ev.apply_row(make_user_input(0, "输入"))
+        ev.apply_row(make_reply(1, "回复"))
+        clone = ev.copy()
+        self.assertIs(clone.events[0], ev.events[0])
+        self.assertIs(clone.events[1], ev.events[1])
+        self.assertIsNot(clone.events, ev.events)
+        self.assertIsNot(clone.model_by_step, ev.model_by_step)
+        self.assertIsNot(clone.pending, ev.pending)
+        clone.apply_row(make_user_input(2, "后来输入"))
+        self.assertEqual(ev.last_step, 1)
+        self.assertEqual(ev.reply_step, 1)
+        self.assertEqual(ev.reply_text, "回复")
+        self.assertEqual(ev.input_steps, (0,))
+        self.assertEqual(clone.last_step, 2)
+        self.assertEqual(clone.input_steps, (0, 2))
+        self.assertIsNone(clone.reply_text)
+
+        # clone 迟到补读模型与待补项时，内层列表和未决字典不得污染原状态。
+        main = [
+            make_user_input(0, "待补回复输入"),
+            make_truncated_row(
+                make_reply(1, "这是一段足够长的待补完整回复正文", model="model-main"), k=5),
+        ]
+        full = [make_user_input(0, "待补回复输入"),
+                make_reply(1, "这是一段足够长的待补完整回复正文", model="model-full")]
+        pending = EvidenceState(self.cid,
+                                input_matcher=lambda text: text == "待补回复输入")
+        apply_rows(pending, main, {}, late_full=False)
+        self.assertIn(1, pending.reply_unresolved)
+        self.assertEqual(pending.model_by_step[1], ["model-main"])
+        candidate = pending.copy()
+        candidate.apply_resolved_pending("reply", 1, full[1])
+        self.assertEqual(pending.model_by_step[1], ["model-main"])
+        self.assertEqual(pending.model_steps, [(1, "model-main")])
+        self.assertIn(1, pending.reply_unresolved)
+        self.assertEqual(candidate.model_by_step[1],
+                         ["model-main", "model-full"])
+        self.assertEqual(candidate.model_steps,
+                         [(1, "model-main"), (1, "model-full")])
+        self.assertEqual(candidate.reply_unresolved, {})
 
 
 if __name__ == "__main__":

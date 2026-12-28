@@ -165,5 +165,196 @@ class ReleaseWakeTests(unittest.IsolatedAsyncioTestCase):
         manager.detach_waiter(handle, event)
 
 
+class ManagerReceiptOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    def _send_record(self, manager, number=1, cid="c1"):
+        task_id = manager.task_id(req(number))
+        record = manager.create_task(
+            task_id, "send", req(number), "p1", "w1", None, "x")
+        record.conversation_id = cid
+        record.delivery = "accepted"
+        record.state = "accepted"
+        baseline = Baseline.empty(cid)
+        record.baseline = baseline
+        inbox = StopInbox(cid, started_ns=0)
+        slot = manager.bind_slot(
+            cid, task_id, started_ns=0, baseline=baseline, inbox=inbox)
+        return record, slot
+
+    async def test_send_receipt_late_after_terminal_or_internal_error_is_ignored(self):
+        manager = tasks.TaskManager("a" * 32, inboxes={})
+        record, slot = self._send_record(manager)
+        record.reply_step = 3
+        record.result_text = "已完成快照"
+        record.state = "completed"
+        record.reason = "NO_TOOL_CALL"
+        before = tasks.snapshot(record, offset=0, limit=4096)
+        version = slot.version
+        ignored = manager.apply_send_receipt(
+            record, slot, conversation_id="c1", receipt_kind="rejected",
+            receipt_conversation_id="c1", receipt_reason="model_rejected",
+            target_verified=True)
+        self.assertEqual(ignored, before)
+        self.assertEqual(slot.version, version)
+        self.assertFalse(manager.rollback_send_not_sent(
+            record, slot, conversation_id="c1"))
+        self.assertIn(record.task_id, manager.tasks)
+        self.assertEqual(slot.version, version)
+
+        record.state = "uncertain"
+        record.reason = "internal_error"
+        record.reply_step = None
+        record.result_text = None
+        frozen = tasks.snapshot(record)
+        conflict = manager.apply_send_receipt(
+            record, slot, conversation_id="c1", receipt_kind="unknown",
+            receipt_conversation_id="other", receipt_reason="target_mismatch",
+            target_verified=False)
+        self.assertEqual(conflict, frozen)
+        self.assertEqual(slot.version, version)
+
+    async def test_receipt_and_commit_do_not_touch_replaced_slot_or_old_terminal(self):
+        manager = tasks.TaskManager("a" * 32, inboxes={})
+        old_record, old_slot = self._send_record(manager, 1, "c1")
+        manager.release_slot("c1", old_record.task_id, activity="clear")
+        new_record, new_slot = self._send_record(manager, 2, "c1")
+        old_before = tasks.snapshot(old_record)
+        new_before = tasks.snapshot(new_record)
+        new_version = new_slot.version
+        # 旧任务回执与旧观察提交都不得写入已替换的新占位或新任务。
+        ignored = manager.apply_send_receipt(
+            old_record, old_slot, conversation_id="c1",
+            receipt_kind="unknown", receipt_conversation_id="c1",
+            receipt_reason="timeout", target_verified=True)
+        self.assertEqual(ignored, old_before)
+        commit = tasks.ObservationCommit(
+            state="uncertain", reason="target_mismatch", activity="unknown",
+            delivery=tasks.KEEP, input_step=None, observed_models=(),
+            actual_model=None)
+        self.assertFalse(manager.commit_observation(old_record, old_slot, commit))
+        self.assertIs(manager.slots["c1"], new_slot)
+        self.assertEqual(new_slot.activity, "busy")
+        self.assertEqual(new_slot.version, new_version)
+        self.assertEqual(tasks.snapshot(new_record), new_before)
+        self.assertEqual(tasks.snapshot(old_record), old_before)
+        stale_commit = tasks.ObservationCommit(
+            state="uncertain", reason="target_mismatch", activity="unknown",
+            delivery=tasks.KEEP, input_step=None, observed_models=(),
+            actual_model=None, slot_version=new_version - 1)
+        self.assertFalse(manager.commit_observation(
+            new_record, new_slot, stale_commit))
+        self.assertEqual(tasks.snapshot(new_record), new_before)
+        self.assertEqual(new_slot.version, new_version)
+        self.assertEqual(new_slot.activity, "busy")
+
+        # 旧终态任务的观察提交保留原快照，不被迟到目标冲突改写。
+        terminal_record, terminal_slot = self._send_record(manager, 3, "c3")
+        terminal_record.state = "completed"
+        terminal_record.reason = "NO_TOOL_CALL"
+        terminal_record.input_step = 0
+        terminal_record.reply_step = 1
+        terminal_record.result_text = "旧终态正文"
+        terminal_before = tasks.snapshot(
+            terminal_record, offset=0, limit=4096)
+        self.assertTrue(manager.commit_observation(
+            terminal_record, terminal_slot, commit))
+        self.assertEqual(
+            tasks.snapshot(terminal_record, offset=0, limit=4096),
+            terminal_before)
+
+    async def test_active_send_receipt_conflict_clears_claim_and_raises_version(self):
+        manager = tasks.TaskManager("a" * 32, inboxes={})
+        record, slot = self._send_record(manager)
+        record.input_step = 0
+        record.actual_model = "m"
+        record.observed_models = ["m"]
+        waiter = asyncio.Event()
+        manager.attach_waiter(record, waiter)
+        version = slot.version
+        result = manager.apply_send_receipt(
+            record, slot, conversation_id="c1", receipt_kind="unknown",
+            receipt_conversation_id="c1", receipt_reason="target_mismatch",
+            target_verified=False)
+        self.assertEqual((result["state"], result["reason"]),
+                         ("uncertain", "target_mismatch"))
+        self.assertEqual(result["delivery"], "unknown")
+        self.assertNotIn("input_step", result)
+        self.assertNotIn("reply_step", result)
+        self.assertIsNone(result["actual_model"])
+        self.assertEqual(result["observed_models"], [])
+        self.assertTrue(waiter.is_set())
+        self.assertGreater(slot.version, version)
+        self.assertIn("c1", manager.slots)
+
+    async def test_binding_and_unbound_start_methods_reject_stale_identity(self):
+        manager = tasks.TaskManager("a" * 32, inboxes={})
+        record = manager.create_task(
+            manager.task_id(req(1)), "start", req(1), "p1", "w1", None, "x")
+        manager.remove_task(record.task_id)
+        ignored = manager.settle_unbound_start(
+            record, receipt_kind="unknown", reason="timeout")
+        self.assertEqual((ignored["state"], ignored.get("delivery")),
+                         ("dispatching", None))
+        inbox = StopInbox("c1", started_ns=0)
+        with self.assertRaises(tasks.TaskError) as ctx:
+            manager.bind_start_conversation(
+                record, "c1", baseline=Baseline.empty("c1"), inbox=inbox,
+                started_ns=0)
+        self.assertEqual(ctx.exception.code, "task_unavailable")
+        self.assertNotIn("c1", manager.slots)
+        # 有效任务可正常绑定，目标冲突冻结；迟到回执不再改写。
+        started = manager.create_task(
+            manager.task_id(req(2)), "start", req(2), "p1", "w1", None, "x")
+        slot = manager.bind_start_conversation(
+            started, "c2", baseline=Baseline.empty("c2"),
+            inbox=StopInbox("c2", started_ns=0), started_ns=0)
+        self.assertFalse(manager.verify_start_target(
+            started, slot, project_id="p2", environment_id="w1",
+            run_state="RUN_STATE_IDLE"))
+        self.assertEqual((started.state, started.reason),
+                         ("uncertain", "target_mismatch"))
+        self.assertEqual(started.project_id, "p2")
+        stale_snapshot = tasks.snapshot(started)
+        late = manager.settle_start_receipt(
+            started, slot, target_verified=True, receipt_kind="accepted",
+            receipt_reason=None)
+        self.assertEqual(late, stale_snapshot)
+
+    async def test_start_discard_register_invalid_reservation_and_not_sent_rollback(self):
+        manager = tasks.TaskManager("a" * 32, inboxes={})
+        record = manager.create_task(
+            manager.task_id(req(1)), "start", req(1), "p1", "w1", None, "x")
+        self.assertTrue(manager.discard_unbound_start(record))
+        self.assertNotIn(record.task_id, manager.tasks)
+        self.assertFalse(manager.discard_unbound_start(record))
+
+        inbox = StopInbox("c1", started_ns=0)
+        invalid = tasks.Reservation("c1", req(2), 99)
+        with self.assertRaises(tasks.TaskError) as ctx:
+            manager.register_send_task(
+                manager.task_id(req(2)), req(2), conversation_id="c1",
+                project_id="p1", environment_id="w1",
+                run_state="RUN_STATE_IDLE", model=None, prompt="x",
+                baseline=Baseline.empty("c1"), inbox=inbox, started_ns=0,
+                reservation=invalid)
+        self.assertEqual(ctx.exception.code, "busy")
+        self.assertEqual(manager.tasks, {})
+        self.assertEqual(manager.slots, {})
+
+        reservation = manager.reserve("c1", req(3))
+        sent, slot = manager.register_send_task(
+            manager.task_id(req(3)), req(3), conversation_id="c1",
+            project_id="p1", environment_id="w1",
+            run_state="RUN_STATE_IDLE", model=None, prompt="x",
+            baseline=Baseline.empty("c1"), inbox=inbox, started_ns=0,
+            reservation=reservation)
+        self.assertEqual((sent.conversation_id, sent.state), ("c1", "dispatching"))
+        self.assertIs(manager.slots["c1"], slot)
+        self.assertEqual(manager.reservations, {})
+        self.assertTrue(manager.rollback_send_not_sent(
+            sent, slot, conversation_id="c1"))
+        self.assertNotIn(sent.task_id, manager.tasks)
+        self.assertNotIn("c1", manager.slots)
+
+
 if __name__ == "__main__":
     unittest.main()

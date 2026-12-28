@@ -155,6 +155,17 @@ class EvidenceState:
     notice_limit: bool = False
     sticky_resource_limit: bool = False
 
+    # 事件索引与增量维护状态；copy 时浅拷贝容器并共享不可变事件对象。
+    _input_steps: set[int] = field(default_factory=set, init=False, repr=False)
+    _input_steps_list: list[int] = field(default_factory=list, init=False, repr=False)
+    _background_steps: set[int] = field(default_factory=set, init=False, repr=False)
+    _canceled_steps: set[int] = field(default_factory=set, init=False, repr=False)
+    _activity_steps: set[int] = field(default_factory=set, init=False, repr=False)
+    _full_steps: set[int] = field(default_factory=set, init=False, repr=False)
+    _model_first: dict[str, tuple[int, int]] = field(default_factory=dict, init=False, repr=False)
+    _max_event_step: int | None = field(default=None, init=False, repr=False)
+    _max_activity_step: int | None = field(default=None, init=False, repr=False)
+
     # 派生事实
     pending: set[str] = field(default_factory=set)
     last_notice_step: int | None = None
@@ -164,7 +175,6 @@ class EvidenceState:
     input_unverified: bool = False
     input_step: int | None = None
     latest_input_step: int | None = None
-    input_steps: tuple[int, ...] = ()
     ambiguous_input: bool = False
     last_ambiguous_step: int | None = None
     first_input_mismatch: bool = False
@@ -192,6 +202,10 @@ class EvidenceState:
                 or bool(self.background_unresolved))
 
     @property
+    def input_steps(self) -> tuple[int, ...]:
+        return tuple(self._input_steps_list)
+
+    @property
     def input_main_row(self) -> dict | None:
         if not self.input_unresolved:
             return None
@@ -203,88 +217,177 @@ class EvidenceState:
         clone = EvidenceState.__new__(EvidenceState)
         for name, value in self.__dict__.items():
             if name == "events":
-                setattr(clone, name, {
-                    key: RowEvent(**{
-                        k: (dict(v) if k == "main_row" and isinstance(v, dict) else v)
-                        for k, v in event.__dict__.items()
-                    })
-                    for key, event in value.items()
-                })
+                clone.events = dict(value)
             elif name == "model_by_step":
-                setattr(clone, name, {k: list(v) for k, v in value.items()})
+                clone.model_by_step = dict(value)
             elif name in ("input_unresolved", "reply_unresolved",
                           "notice_unresolved", "background_unresolved"):
-                setattr(clone, name, {
-                    k: (dict(v) if isinstance(v, dict) else v)
-                    for k, v in value.items()
-                })
-            elif name == "pending":
-                setattr(clone, name, set(value))
-            elif name in ("model_steps",):
-                setattr(clone, name, list(value))
-            elif name == "input_steps":
-                setattr(clone, name, tuple(value))
+                clone.__dict__[name] = dict(value)
+            elif name in ("pending", "_input_steps", "_background_steps",
+                          "_canceled_steps", "_activity_steps", "_full_steps"):
+                clone.__dict__[name] = set(value)
+            elif name == "model_steps":
+                clone.model_steps = list(value)
+            elif name == "_input_steps_list":
+                clone._input_steps_list = list(value)
+            elif name == "_model_first":
+                clone._model_first = dict(value)
             elif name == "reply_source_row" and isinstance(value, dict):
-                setattr(clone, name, dict(value))
+                clone.reply_source_row = dict(value)
             else:
-                setattr(clone, name, value)
+                clone.__dict__[name] = value
         return clone
 
-    # ---------- 派生事实重算 ----------
+    # ---------- 事件索引与派生事实增量更新 ----------
 
-    def _recompute(self) -> None:
-        pending = set(self.initial_pending)
-        last_notice: int | None = None
-        background_unknown = False
-        for step in sorted(self.events):
-            event = self.events[step]
-            if event.kind == "background_start" and event.task_id is not None:
-                pending.add(event.task_id)
-            elif event.kind == "background_unknown":
-                background_unknown = True
-            elif event.kind == "notice":
-                task_id = event.task_id
-                if task_id is not None and task_id in pending:
-                    pending.discard(task_id)
-                    if last_notice is None or step > last_notice:
-                        last_notice = step
-        self.pending = pending
-        self.last_notice_step = last_notice
-        self.background_unknown = background_unknown
+    @staticmethod
+    def _is_background_event(event: RowEvent) -> bool:
+        return event.kind in ("background_start", "background_unknown", "notice")
 
-        models: list[tuple[int, str]] = []
-        for step in sorted(self.model_by_step):
-            for model in self.model_by_step[step]:
-                if not any(existing == model for _, existing in models):
-                    models.append((step, model))
-        self.model_steps = models
+    def _index_event(self, step: int, event: RowEvent) -> None:
+        if event.kind == "input":
+            self._input_steps.add(step)
+        if self._is_background_event(event):
+            self._background_steps.add(step)
+        if event.kind == "canceled":
+            self._canceled_steps.add(step)
+        if event.activity_kind:
+            self._activity_steps.add(step)
+            if self._max_activity_step is None or step > self._max_activity_step:
+                self._max_activity_step = step
+        if event.from_full:
+            self._full_steps.add(step)
+        if self._max_event_step is None or step > self._max_event_step:
+            self._max_event_step = step
 
-        canceled: int | None = None
-        continued = False
-        for step in sorted(self.events):
-            event = self.events[step]
-            if event.kind == "canceled":
-                canceled = step
-                continued = False
-            elif canceled is not None and step > canceled and event.activity_kind:
-                continued = True
-        self.last_canceled_step = canceled
-        self.after_canceled_activity = continued
+    def _unindex_event(self, step: int, event: RowEvent) -> None:
+        if event.kind == "input":
+            self._input_steps.discard(step)
+        if self._is_background_event(event):
+            self._background_steps.discard(step)
+        if event.kind == "canceled":
+            self._canceled_steps.discard(step)
+        if event.activity_kind:
+            self._activity_steps.discard(step)
+            if step == self._max_activity_step:
+                self._max_activity_step = None
+        self._full_steps.discard(step)
 
+    def _rebuild_indexes(self) -> None:
+        self._input_steps.clear()
+        self._background_steps.clear()
+        self._canceled_steps.clear()
+        self._activity_steps.clear()
+        self._full_steps.clear()
+        self._max_event_step = None
+        self._max_activity_step = None
+        for step, event in self.events.items():
+            self._index_event(step, event)
+
+    def _set_event(self, step: int, event: RowEvent, *, refresh: bool = True) -> None:
+        old = self.events.get(step)
+        if old is not None:
+            self._unindex_event(step, old)
+        append = (old is None and step == self.last_step
+                  and (self._max_event_step is None
+                       or step > self._max_event_step))
+        self.events[step] = event
+        self._index_event(step, event)
+        if not refresh:
+            return
+        if append:
+            self._apply_appended_event(step, event)
+        else:
+            self._refresh_event_sections(old, event)
+
+    def _pop_event(self, step: int) -> RowEvent | None:
+        old = self.events.pop(step, None)
+        if old is not None:
+            self._unindex_event(step, old)
+        return old
+
+    def _apply_appended_event(self, step: int, event: RowEvent) -> None:
+        kind = event.kind
+        if kind == "input":
+            self._append_input_event(step, event)
+        elif kind == "background_start":
+            if event.task_id is not None:
+                self.pending.add(event.task_id)
+        elif kind == "background_unknown":
+            self.background_unknown = True
+        elif kind == "notice":
+            task_id = event.task_id
+            if task_id is not None and task_id in self.pending:
+                self.pending.discard(task_id)
+                if self.last_notice_step is None or step > self.last_notice_step:
+                    self.last_notice_step = step
+        if kind == "canceled":
+            self.last_canceled_step = step
+            self.after_canceled_activity = False
+        elif (self.last_canceled_step is not None
+              and step > self.last_canceled_step and event.activity_kind):
+            self.after_canceled_activity = True
+        self._refresh_reply()
+
+    def _append_input_event(self, step: int, event: RowEvent) -> None:
+        status = event.input_status
+        if not self.ownership:
+            if status != "valid":
+                self.history_changed = True
+                return
+            self._input_steps_list.append(step)
+            self.latest_input_step = step
+            self.input_first_seen = True
+            return
+        self._input_steps_list.append(step)
+        self.latest_input_step = step
+        if status == "shape_invalid":
+            self.ambiguous_input = True
+            self.last_ambiguous_step = step
+            return
+        if self.input_first_seen:
+            self.ambiguous_input = True
+            self.last_ambiguous_step = step
+            return
+        self.input_first_seen = True
+        if status == "pending":
+            self.input_unverified = True
+        elif status == "matched":
+            self.input_step = step
+        elif status == "mismatch":
+            self.first_input_mismatch = True
+            self.ambiguous_input = True
+            self.last_ambiguous_step = step
+        elif status == "content_invalid":
+            self.ambiguous_input = True
+            self.last_ambiguous_step = step
+
+    def _refresh_event_sections(self, old: RowEvent | None, new: RowEvent) -> None:
+        if ((old is not None and old.kind == "input")
+                or new.kind == "input"):
+            self._recompute_inputs()
+        if ((old is not None and self._is_background_event(old))
+                or self._is_background_event(new)):
+            self._recompute_background()
+        self._refresh_canceled()
+        self._refresh_reply()
+
+    def _recompute_inputs(self) -> None:
         self.input_first_seen = False
         self.input_unverified = False
         self.input_step = None
         self.latest_input_step = None
-        self.input_steps = ()
+        self._input_steps_list = []
         self.ambiguous_input = False
         self.last_ambiguous_step = None
         self.first_input_mismatch = False
         input_steps: list[int] = []
+        steps = sorted(self._input_steps)
         if self.ownership:
             seen = False
-            for step in sorted(self.events):
-                event = self.events[step]
-                if event.kind != "input":
+            for step in steps:
+                event = self.events.get(step)
+                if event is None or event.kind != "input":
                     continue
                 status = event.input_status
                 input_steps.append(step)
@@ -310,20 +413,53 @@ class EvidenceState:
                 elif status == "content_invalid":
                     self.ambiguous_input = True
                     self.last_ambiguous_step = step
-            self.input_steps = tuple(input_steps)
+            self._input_steps_list = input_steps
         else:
-            for step in sorted(self.events):
-                event = self.events[step]
-                if event.kind != "input":
+            for step in steps:
+                event = self.events.get(step)
+                if event is None or event.kind != "input":
                     continue
                 if event.input_status != "valid":
                     self.history_changed = True
                     continue
                 input_steps.append(step)
                 self.latest_input_step = step
-            self.input_steps = tuple(input_steps)
+            self._input_steps_list = input_steps
             self.input_first_seen = bool(input_steps)
 
+    def _recompute_background(self) -> None:
+        pending = set(self.initial_pending)
+        last_notice: int | None = None
+        background_unknown = False
+        for step in sorted(self._background_steps):
+            event = self.events.get(step)
+            if event is None:
+                continue
+            if event.kind == "background_start" and event.task_id is not None:
+                pending.add(event.task_id)
+            elif event.kind == "background_unknown":
+                background_unknown = True
+            elif event.kind == "notice":
+                task_id = event.task_id
+                if task_id is not None and task_id in pending:
+                    pending.discard(task_id)
+                    if last_notice is None or step > last_notice:
+                        last_notice = step
+        self.pending = pending
+        self.last_notice_step = last_notice
+        self.background_unknown = background_unknown
+
+    def _refresh_canceled(self) -> None:
+        last_canceled = max(self._canceled_steps) if self._canceled_steps else None
+        self.last_canceled_step = last_canceled
+        if self._max_activity_step is None and self._activity_steps:
+            self._max_activity_step = max(self._activity_steps)
+        self.after_canceled_activity = bool(
+            last_canceled is not None
+            and self._max_activity_step is not None
+            and self._max_activity_step > last_canceled)
+
+    def _refresh_reply(self) -> None:
         self.reply_step = None
         self.reply_model = None
         self.reply_text = None
@@ -347,16 +483,40 @@ class EvidenceState:
             self.reply_text = None
             self.sensitive_result = False
             self.reply_source_row = None
-        if self.last_step in self.notice_unresolved or self.last_step in self.background_unresolved:
-            pass
         self.resource_limit = bool(self.sticky_resource_limit or self.notice_limit)
         if last_event is not None and last_event.kind == "reply_resource":
             self.resource_limit = True
-        if not self.ownership and self.reply_step is not None:
-            if self.latest_input_step is not None and self.latest_input_step < self.reply_step:
+        if not self.ownership:
+            self.input_step = None
+            if (self.reply_step is not None
+                    and self.latest_input_step is not None
+                    and self.latest_input_step < self.reply_step):
                 self.input_step = self.latest_input_step
-            else:
-                self.input_step = None
+
+    def _refresh_model_steps(self) -> None:
+        self.model_steps = [
+            (step, model)
+            for model, (step, _index) in sorted(
+                self._model_first.items(), key=lambda item: item[1])
+        ]
+
+    # ---------- 派生事实重算 ----------
+
+    def _recompute(self) -> None:
+        """完整重建派生事实；仅用于初始化或异常回退，正常追加走增量更新。"""
+        self._rebuild_indexes()
+        self._model_first = {}
+        models: list[tuple[int, str]] = []
+        for step in sorted(self.model_by_step):
+            for index, model in enumerate(self.model_by_step[step]):
+                if model not in self._model_first:
+                    self._model_first[model] = (step, index)
+                    models.append((step, model))
+        self.model_steps = models
+        self._recompute_inputs()
+        self._recompute_background()
+        self._refresh_canceled()
+        self._refresh_reply()
 
     # ---------- 结构校验与事件写入 ----------
 
@@ -385,28 +545,37 @@ class EvidenceState:
     def advance_boundary(self, step: int) -> None:
         if type(step) is int and step > self.last_step:
             self.last_step = step
-            self._recompute()
+            self._refresh_reply()
 
     def _add_model(self, step: int, model: str | None) -> None:
         if model is None:
             return
-        values = self.model_by_step.setdefault(step, [])
-        if model not in values:
-            values.append(model)
+        values = self.model_by_step.get(step)
+        if values is None:
+            new_values = [model]
+        else:
+            if model in values:
+                return
+            new_values = list(values)
+            new_values.append(model)
+        self.model_by_step[step] = new_values
+        if model not in self._model_first:
+            self._model_first[model] = (step, len(new_values) - 1)
+            self._refresh_model_steps()
 
     def _prune_before_new_step(self, step: int) -> None:
         previous = self.events.get(self.last_step)
         if (self.last_step >= 0 and previous is not None
                 and previous.kind == "reply"):
-            self.events[self.last_step] = RowEvent(
+            self._set_event(self.last_step, RowEvent(
                 step=previous.step, kind="reply_old",
                 model_values=previous.model_values,
                 reply_model=previous.reply_model,
-                activity_kind=previous.activity_kind)
+                activity_kind=previous.activity_kind), refresh=False)
         # 旧步骤的未决回复在后续步骤到达后不再作为候选，保留其他待补项。
         for key in [key for key in self.reply_unresolved if key < step]:
             self.reply_unresolved.pop(key, None)
-        self.events.pop(step, None)
+        self._pop_event(step)
 
     def _store_notice_unresolved(self, row: dict, idx: int) -> bool:
         if idx in self.notice_unresolved:
@@ -448,19 +617,17 @@ class EvidenceState:
             if self.ownership:
                 event = RowEvent(idx, "input", input_status="content_invalid",
                                  activity_kind=True)
-                self.events[idx] = event
-                self._recompute()
+                self._set_event(idx, event)
                 return StepTransition(event=event, stop_invalidation_step=idx)
             self.history_changed = True
-            self._recompute()
+            self._refresh_reply()
             return StepTransition()
         if not self.ownership:
             event = RowEvent(
                 idx, "input", input_status="valid",
                 model_values=tuple(self.model_by_step.get(idx, ())),
                 activity_kind=True)
-            self.events[idx] = event
-            self._recompute()
+            self._set_event(idx, event)
             return StepTransition(event=event)
         try:
             matched = bool(self.input_matcher(raw))
@@ -473,8 +640,7 @@ class EvidenceState:
             from_full=from_full and matched,
             main_row=dict(main_row) if matched and from_full and main_row is not None else None,
             activity_kind=True)
-        self.events[idx] = event
-        self._recompute()
+        self._set_event(idx, event)
         stop_invalidation = idx if (not matched or seen_before) else None
         return StepTransition(event=event, stop_invalidation_step=stop_invalidation)
 
@@ -488,8 +654,7 @@ class EvidenceState:
                 model_values=tuple(self.model_by_step.get(idx, ())),
                 from_full=from_full, main_row=main_row,
                 activity_kind=True)
-            self.events[idx] = event
-            self._recompute()
+            self._set_event(idx, event)
             # 无法核实任务 ID 的后台启动同样属于新执行证据，保守使旧 Stop 失效。
             return StepTransition(event=event, stop_invalidation_step=idx)
         event = RowEvent(
@@ -497,8 +662,7 @@ class EvidenceState:
             model_values=tuple(self.model_by_step.get(idx, ())),
             from_full=from_full, main_row=main_row,
             activity_kind=True)
-        self.events[idx] = event
-        self._recompute()
+        self._set_event(idx, event)
         return StepTransition(event=event, stop_invalidation_step=idx)
 
     def _notice_event(self, idx: int, content: str | None, *,
@@ -509,8 +673,7 @@ class EvidenceState:
             idx, "notice" if content is not None else "other", task_id=task_id,
             model_values=tuple(self.model_by_step.get(idx, ())),
             from_full=from_full, main_row=main_row)
-        self.events[idx] = event
-        self._recompute()
+        self._set_event(idx, event)
         return StepTransition(event=event)
 
     def _reply_event(self, idx: int, content: str | None, tool_calls,
@@ -521,8 +684,7 @@ class EvidenceState:
             event = RowEvent(idx, "other",
                              model_values=tuple(self.model_by_step.get(idx, ())),
                              activity_kind=True)
-            self.events[idx] = event
-            self._recompute()
+            self._set_event(idx, event)
             return StepTransition(changed=True)
         reply_model = resolved_model or main_model
         if tool_calls is not None and not isinstance(tool_calls, list):
@@ -549,8 +711,7 @@ class EvidenceState:
                 idx, "reply_empty",
                 model_values=tuple(self.model_by_step.get(idx, ())),
                 activity_kind=True)
-        self.events[idx] = event
-        self._recompute()
+        self._set_event(idx, event)
         return StepTransition(event=event)
 
     def _store_pending(self, idx: int, row: dict, code: str) -> StepTransition:
@@ -564,31 +725,25 @@ class EvidenceState:
                 if self.ownership:
                     event = RowEvent(idx, "input", input_status="shape_invalid",
                                      activity_kind=True)
-                    self.events[idx] = event
-                    self._recompute()
+                    self._set_event(idx, event)
                     return StepTransition(event=event, stop_invalidation_step=idx)
                 self.history_changed = True
-                self._recompute()
+                self._refresh_reply()
                 return StepTransition()
-            seen_before = any(
-                event.kind == "input" and event.input_status != "shape_invalid"
-                for step, event in self.events.items() if step < idx
-            )
+            seen_before = self.input_first_seen
             if seen_before:
                 if code == "resource_limit":
                     self.sticky_resource_limit = True
                 event = RowEvent(idx, "input", input_status="content_invalid",
                                  activity_kind=True)
-                self.events[idx] = event
-                self._recompute()
+                self._set_event(idx, event)
                 return StepTransition(event=event, stop_invalidation_step=idx)
             self.input_unresolved[idx] = dict(row)
             if code == "resource_limit":
                 self.sticky_resource_limit = True
             event = RowEvent(idx, "input", input_status="pending",
                              activity_kind=True)
-            self.events[idx] = event
-            self._recompute()
+            self._set_event(idx, event)
             return StepTransition(event=event)
         if kind == "GENERIC" and status == "RUNNING":
             if code == "resource_limit":
@@ -600,26 +755,22 @@ class EvidenceState:
             if code == "resource_limit":
                 self.sticky_resource_limit = True
             if not self._store_notice_unresolved(row, idx):
-                self.events[idx] = RowEvent(idx, "other")
-                self._recompute()
+                self._set_event(idx, RowEvent(idx, "other"))
                 return StepTransition()
-            self.events[idx] = RowEvent(idx, "other")
-            self._recompute()
+            self._set_event(idx, RowEvent(idx, "other"))
             return StepTransition()
         if kind == "PLANNER_RESPONSE" and source == "MODEL" and status == "DONE":
             if code == "resource_limit":
                 self.sticky_resource_limit = True
                 event = RowEvent(idx, "reply_resource")
-                self.events[idx] = event
-                self._recompute()
+                self._set_event(idx, event)
                 return StepTransition(event=event)
             self.reply_unresolved[idx] = dict(row)
-            self.events[idx] = RowEvent(idx, "other")
-            self._recompute()
+            self._set_event(idx, RowEvent(idx, "other"))
             return StepTransition(changed=True)
         # 其他行不依赖正文，但截断内容无法核实正文时保守视为历史异常。
         self.history_changed = True
-        self._recompute()
+        self._refresh_reply()
         return StepTransition(changed=True)
 
     def apply_full_error(self, row: dict, code: str) -> StepTransition:
@@ -634,7 +785,7 @@ class EvidenceState:
         if shape is None:
             self.last_step = idx
             self.history_changed = True
-            self._recompute()
+            self._refresh_reply()
             return StepTransition()
         self._add_model(idx, shape[5])
         return self._store_pending(idx, row, code)
@@ -651,14 +802,14 @@ class EvidenceState:
         if main_shape is None:
             self.last_step = idx
             self.history_changed = True
-            self._recompute()
+            self._refresh_reply()
             return StepTransition()
         kind, source, status, main_content, tool_calls, main_model = main_shape
         truncated = row.get("truncated_fields", [])
         if any(field != "content" for field in truncated):
             self.last_step = idx
             self.history_changed = True
-            self._recompute()
+            self._refresh_reply()
             return StepTransition()
         from_full = False
         main_row: dict | None = None
@@ -690,17 +841,12 @@ class EvidenceState:
                 if self.ownership:
                     event = RowEvent(idx, "input", input_status="shape_invalid",
                                      activity_kind=True)
-                    self.events[idx] = event
-                    self._recompute()
+                    self._set_event(idx, event)
                     return StepTransition(event=event, stop_invalidation_step=idx)
                 self.history_changed = True
-                self._recompute()
+                self._refresh_reply()
                 return StepTransition()
-            seen_before = any(
-                event.kind == "input"
-                and event.input_status != "shape_invalid"
-                for step, event in self.events.items() if step < idx
-            )
+            seen_before = self.input_first_seen
             return self._input_event(
                 idx, content, seen_before=seen_before, from_full=from_full,
                 main_row=main_row)
@@ -728,8 +874,7 @@ class EvidenceState:
                 activity_kind=activity_kind)
             if kind == "PLANNER_RESPONSE" and tool_calls:
                 stop_invalidation = idx
-        self.events[idx] = event
-        self._recompute()
+        self._set_event(idx, event)
         return StepTransition(event=event, stop_invalidation_step=stop_invalidation)
 
     def pending_reads(self) -> list[PendingRead]:
@@ -751,31 +896,31 @@ class EvidenceState:
             if code == "resource_limit":
                 self.sticky_resource_limit = True
                 changed = True
-            self._recompute()
+            self._refresh_reply()
             return StepTransition(changed=changed)
         if kind == "reply":
             if code == "resource_limit":
                 self.reply_unresolved.pop(step, None)
                 self.sticky_resource_limit = True
-                self.events[step] = RowEvent(step, "reply_resource",
-                                             activity_kind=True)
+                self._set_event(step, RowEvent(step, "reply_resource",
+                                               activity_kind=True))
                 changed = True
             else:
                 self.reply_unresolved[step] = dict(self.reply_unresolved[step])
                 changed = True
-            self._recompute()
+            self._refresh_reply()
             return StepTransition(changed=changed)
         if kind == "background":
             if code == "resource_limit":
                 self.sticky_resource_limit = True
                 changed = True
-            self._recompute()
+            self._refresh_reply()
             return StepTransition(changed=changed)
         if kind == "notice":
             if code == "resource_limit":
                 self.sticky_resource_limit = True
                 changed = True
-            self._recompute()
+            self._refresh_reply()
             return StepTransition(changed=changed)
         return StepTransition(changed=False)
 
@@ -789,11 +934,15 @@ class EvidenceState:
             main = self.input_unresolved.pop(step, None)
             if not isinstance(main, dict):
                 return StepTransition(changed=True)
-            seen_before = any(
-                event.kind == "input" and event.input_status != "shape_invalid"
-                and event_step < step
-                for event_step, event in self.events.items()
-            )
+            seen_before = False
+            for input_step in sorted(self._input_steps):
+                if input_step >= step:
+                    break
+                earlier = self.events.get(input_step)
+                if (earlier is not None and earlier.kind == "input"
+                        and earlier.input_status != "shape_invalid"):
+                    seen_before = True
+                    break
             return self._input_event(
                 step, content, seen_before=seen_before, from_full=True,
                 main_row=main)
@@ -822,9 +971,12 @@ class EvidenceState:
         return StepTransition(changed=False)
 
     def invalidate_full_events(self) -> StepTransition:
-        """全文指纹失效时撤销全文推导事实并恢复原步骤待补项。"""
+        """全文指纹失效时按原步骤撤销全文推导事实并恢复待补项。"""
         changed = False
-        for step in sorted(list(self.events)):
+        input_changed = False
+        background_changed = False
+        activity_changed = False
+        for step in sorted(list(self._full_steps)):
             event = self.events.get(step)
             if event is None or not event.from_full:
                 continue
@@ -832,26 +984,42 @@ class EvidenceState:
             if event.kind == "input" and event.input_status == "matched":
                 if main is not None:
                     self.input_unresolved[step] = dict(main)
-                self.events[step] = RowEvent(
+                self._set_event(step, RowEvent(
                     step, "input", input_status="pending",
-                    model_values=event.model_values, activity_kind=True)
+                    model_values=event.model_values, activity_kind=True),
+                    refresh=False)
+                input_changed = True
                 changed = True
             elif event.kind in ("background_start", "background_unknown"):
-                self.events.pop(step, None)
+                if event.activity_kind:
+                    activity_changed = True
+                self._pop_event(step)
                 if main is not None:
                     self.background_unresolved[step] = dict(main)
+                background_changed = True
                 changed = True
             elif event.kind == "notice":
-                self.events.pop(step, None)
+                if event.activity_kind:
+                    activity_changed = True
+                self._pop_event(step)
                 if main is not None:
                     self.notice_unresolved[step] = dict(main)
+                background_changed = True
                 changed = True
             elif event.kind == "reply":
-                self.events.pop(step, None)
+                if event.activity_kind:
+                    activity_changed = True
+                self._pop_event(step)
                 if main is not None:
                     self.reply_unresolved[step] = dict(main)
                 self.sticky_resource_limit = False
                 changed = True
         if changed:
-            self._recompute()
+            if input_changed:
+                self._recompute_inputs()
+            if background_changed:
+                self._recompute_background()
+            if activity_changed:
+                self._refresh_canceled()
+            self._refresh_reply()
         return StepTransition(changed=changed)
