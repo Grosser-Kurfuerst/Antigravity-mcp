@@ -47,19 +47,85 @@ class ActivityAndCloseTests(unittest.IsolatedAsyncioTestCase):
                                      initial_rows=[make_user_input(0, "观察任务")]) as h:
                 task_id = await start_task(h)
                 await h.wait_until(lambda: h.obs_waiting, "首次检查未完成")
-                for seconds in (1, 2, 4, 8, 32):
-                    await self.tick(h, seconds)
-                await h.sync(task_id)  # 无新证据的唤醒不重置退避。
-                append_rows(h.home, h.cid, [make_tool_planner(1)])
-                await self.tick(h, 32)
+                self.assertEqual(h.current_obs.poll_backoff, (1, 2, 4, 8, 32))
                 for seconds in (1, 2, 4, 8):
                     await self.tick(h, seconds)
+                self.assertEqual(len(h.get_calls), 1)
+                await self.tick(h, 17)  # 32 秒上游核验期限先到。
+                self.assertEqual(len(h.get_calls), 2)
+                await h.sync(task_id)  # 无新证据的唤醒不重置退避。
+                await self.tick(h, 32)
+                self.assertEqual(len(h.get_calls), 3)
+                append_rows(h.home, h.cid, [make_tool_planner(1)])
+                await h.sync(task_id)
+                self.assertEqual(len(h.get_calls), 3)
+                for seconds in (1, 2, 4, 8, 17):
+                    await self.tick(h, seconds)
+                self.assertEqual(len(h.get_calls), 4)
                 self.assertEqual(h.wait_records[-1]["deadline"] - h.clock(), 32)
                 h.run_state = "RUN_STATE_IDLE"
                 append_rows(h.home, h.cid, [make_reply(2, "完成")])
                 await h.stop()
                 await h.wait_until(lambda: not h.app.manager.slots, "Hook 未唤醒长间隔观察")
                 self.assertEqual((await h.status(task_id))["result"]["text"], "完成")
+                self.assertEqual(len(h.get_calls), 5)
+
+    async def test_task_queries_and_tool_updates_cannot_starve_remote_check(self):
+        with tempfile.TemporaryDirectory() as td, isolated_env(Path(td)):
+            async with ReplayHarness(Path(td), run_state="RUN_STATE_RUNNING",
+                                     initial_rows=[make_user_input(0, "观察任务")]) as h:
+                task_id = await start_task(h)
+                await h.wait_until(lambda: h.obs_waiting, "首次检查未完成")
+                for i in range(1, 33):
+                    append_rows(h.home, h.cid, [make_tool_planner(i)])
+                    await h.status(task_id)
+                    await self.tick(h, 1)
+                    self.assertEqual(len(h.get_calls), 1 if i < 32 else 2)
+                await h.session_status()
+                await h.sync(task_id)
+                self.assertEqual(len(h.get_calls), 3)
+                append_rows(h.home, h.cid, [make_canceled_tool(33)])
+                await h.sync(task_id)
+                self.assertEqual(len(h.get_calls), 4)
+                self.assertEqual(h.app.manager.tasks[task_id].state, "running")
+
+    async def test_background_finish_queries_even_after_idle_and_requires_fresh_idle(self):
+        with tempfile.TemporaryDirectory() as td, isolated_env(Path(td)):
+            async with ReplayHarness(Path(td), initial_rows=[
+                    make_user_input(0, "观察任务"), make_background_start("c1", 1)]) as h:
+                task_id = await start_task(h)
+                await h.wait_until(lambda: h.obs_waiting, "首次检查未完成")
+                await h.stop()
+                await h.sync(task_id)
+                self.assertEqual(len(h.get_calls), 2)
+                h.run_state = "RUN_STATE_RUNNING"
+                append_rows(h.home, h.cid, [make_background_finish(2, "c1", 1)])
+                await h.sync(task_id)
+                self.assertEqual(len(h.get_calls), 3)
+                append_rows(h.home, h.cid, [make_reply(3, "还在运行")])
+                await h.sync(task_id)
+                self.assertEqual(len(h.get_calls), 4)
+                self.assertNotIn("result", await h.status(task_id))
+                self.assertIn("c1", h.app.manager.slots)
+
+    async def test_terminal_slot_retries_outage_without_changing_frozen_snapshot(self):
+        with tempfile.TemporaryDirectory() as td, isolated_env(Path(td)):
+            async with ReplayHarness(Path(td), initial_rows=[
+                    make_user_input(0, "观察任务"), make_background_start("c1", 1)]) as h:
+                task_id = await start_task(h)
+                await h.wait_until(lambda: h.obs_waiting, "首次检查未完成")
+                await h.stop(reason="USER_CANCELED")
+                await h.sync(task_id)
+                record = h.app.manager.tasks[task_id]
+                self.assertEqual((record.state, record.pending_background), ("canceled", 1))
+                with mock.patch.object(h.app, "_get_conversation", side_effect=OSError) as outage:
+                    append_rows(h.home, h.cid, [make_background_finish(2, "c1", 1)])
+                    await self.tick(h, 1)
+                    outage.assert_called_once_with(h.cid)
+                    self.assertIn(h.cid, h.app.manager.slots)
+                await self.tick(h, 1)
+                self.assertNotIn(h.cid, h.app.manager.slots)
+                self.assertEqual((record.state, record.pending_background), ("canceled", 1))
 
     async def test_missing_stop_and_cancel_keep_fast_verification(self):
         for canceled in (False, True):

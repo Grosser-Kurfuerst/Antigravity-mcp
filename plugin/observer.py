@@ -210,6 +210,9 @@ class Observation:
         self.retry_at: float | None = None
         self.last_stamp = None
         self.poll_count = 0
+        self.observed_version = None
+        self.check_at = self.clock()
+        self.recheck = None
         self._source_error = False
 
     # ---------- 异步读取封装 ----------
@@ -436,6 +439,25 @@ class Observation:
             changed = changed or transition.changed
         return changed, max_invalidation
 
+    def _needs_conversation(self, cand: ObservationState, version: int) -> bool:
+        now = self.clock()
+        # 外部回执和活动都会改变版本，普通 status / wait 只唤醒。
+        if (version != self.observed_version
+                or now >= self.check_at
+                or (self.retry_at is not None and now >= self.retry_at)):
+            return True
+        if self.record.state != "running":
+            return cand != self.state
+        before, after = self.state.evidence, cand.evidence
+        # 已确认运行中的普通工具进展只更新本地事实。
+        return (after.latest_input_step != before.latest_input_step
+                or after.last_notice_step != before.last_notice_step
+                or after.last_canceled_step != before.last_canceled_step
+                or (after.reply_step is not None and after.reply_step != before.reply_step)
+                or after.result_incomplete != before.result_incomplete
+                or cand.partial_line != self.state.partial_line
+                or cand.transcript_missing != self.state.transcript_missing)
+
     async def _read_cycle(self, version: int):
         index_snapshot = self.reader.capture_full_index()
         self.reader.reset_full_witnesses()
@@ -488,18 +510,19 @@ class Observation:
         conversation = None
         stale = False
         target_error = None
-        run_state = None
+        checked = self._needs_conversation(cand, version)
+        run_state = None if checked else self.record.run_state
         fresh_idle = False
-        getter_error = None
         verified_target = None
-        try:
-            conversation = await self._getter_call()
-        except Exception as exc:
-            getter_error = getattr(exc, "code", None)
-            if getter_error in ("target_unavailable", "target_unverified"):
-                target_error = getter_error
-            else:
-                stale = True
+        if checked:
+            try:
+                conversation = await self._getter_call()
+            except Exception as exc:
+                code = getattr(exc, "code", None)
+                if code in ("target_unavailable", "target_unverified"):
+                    target_error = code
+                else:
+                    stale = True
         if conversation is not None:
             run_state = getattr(conversation, "run_state", None)
             fresh_idle = run_state == "RUN_STATE_IDLE"
@@ -521,10 +544,10 @@ class Observation:
                 self._target_conflict = True
             elif unverified_start:
                 verified_target = (conv_project, conv_env)
-        if run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
+        if checked and run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
             if cand.observed_idle and cand.tool_after_stop and cand.stops:
                 self._invalidate_stops(cand)
-        if run_state == "RUN_STATE_IDLE":
+        if fresh_idle:
             cand.observed_idle = True
         self._incorporate_staged_stops(
             cand, explicit=False, after_rows=True,
@@ -561,7 +584,7 @@ class Observation:
             "stale": stale,
             "target_error": target_error,
             "rows_new": rows_new,
-            "getter_error": getter_error,
+            "checked": checked,
             "verified_target": verified_target,
             "version": version,
             "full_witnesses": tuple(cand.full_witnesses),
@@ -631,7 +654,7 @@ class Observation:
         )
 
     def _stamp(self, cand: ObservationState, run_state: str | None,
-               fresh_idle: bool, budget_failed: bool, *,
+               budget_failed: bool, *,
                observed_mismatch: bool, history_invalid: bool) -> tuple:
         facts = cand.evidence
         return (
@@ -668,7 +691,6 @@ class Observation:
             facts.last_canceled_step,
             facts.after_canceled_activity,
             run_state,
-            fresh_idle,
             budget_failed,
             facts.history_changed,
         )
@@ -677,6 +699,16 @@ class Observation:
         if self.slot.wake.is_set():
             return "event"
         return await wait_for_deadline(self.clock, deadline_clock, self.slot.wake)
+
+    async def _wait_next(self) -> None:
+        index = (-1 if self.recheck == RECHECK_UNKNOWN
+                 else min(self.poll_count, len(self.poll_backoff) - 1))
+        deadline = (self.retry_at if self.retry_at is not None
+                    else self.clock() + self.poll_backoff[index])
+        # 连续本地进展也不能推迟上游状态核验。
+        outcome = await self._wait_change(min(deadline, self.check_at))
+        if outcome == "time" and self.retry_at is None:
+            self.poll_count += 1
 
     async def _pump_source(self) -> None:
         try:
@@ -729,6 +761,10 @@ class Observation:
             if result is None:
                 continue
             cand: ObservationState = result["candidate"]
+            if not result["checked"] and cand == self.state:
+                # 没有新事实，保留上次决策和原复查期限，绝不用旧 IDLE 重新结算。
+                await self._wait_next()
+                continue
             run_state = result["run_state"]
             fresh_idle = result["fresh_idle"]
             stale = result["stale"]
@@ -756,7 +792,7 @@ class Observation:
                     self.record.task_id,
                     len(facts.reply_text.encode("utf-8"))))
             stamp = self._stamp(
-                cand, run_state, fresh_idle, budget_failed,
+                cand, run_state, budget_failed,
                 observed_mismatch=observed_mismatch,
                 history_invalid=history_invalid)
             if (stamp, self.record.delivery) != self.last_stamp:
@@ -890,6 +926,11 @@ class Observation:
                 return
 
             now = self.clock()
+            # 终态快照冻结后占位仍可能存活，失联轮次不能视为已核验。
+            self.observed_version = None if stale else self.slot.version
+            if result["checked"]:
+                self.check_at = now + self.poll_backoff[-1]
+            self.recheck = decision.recheck
             if decision.recheck == RECHECK_MISSING:
                 if self.retry_at is None:
                     index = min(self.retries_done, len(self.verify_backoff) - 1)
@@ -899,17 +940,7 @@ class Observation:
                     self.retry_at = now + self.verify_backoff[0]
             else:
                 self.retry_at = None
-            if self.retry_at is not None:
-                deadline = self.retry_at
-            elif decision.recheck == RECHECK_UNKNOWN:
-                deadline = now + self.poll_backoff[-1]
-            else:
-                index = min(self.poll_count, len(self.poll_backoff) - 1)
-                deadline = now + self.poll_backoff[index]
-            outcome = await self._wait_change(deadline)
-            if outcome == "time":
-                if self.retry_at is None:
-                    self.poll_count += 1
+            await self._wait_next()
 
     async def run(self) -> None:
         pump = asyncio.create_task(

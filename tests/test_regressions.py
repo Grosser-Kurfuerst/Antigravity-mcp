@@ -1009,6 +1009,7 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                             return await original_get(cid)
 
                         h.app._get_conversation = gated_get
+                        h.clock.advance(32)  # 进入真实上游查询，再制造读期间的竞态。
                         check = asyncio.create_task(h.status(task_id))
                         await asyncio.wait_for(entered.wait(), 2.0)
                         # Stop 在读取期间到达；读取结束后才追加的新轮记录不能被它证明结束。
@@ -1742,6 +1743,7 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                                      ("uncertain", "result_incomplete"))
                     # S+ 后短暂读到旧 RUNNING 且无新工具执行，不使候选失效。
                     h.run_state = "RUN_STATE_RUNNING"
+                    h.clock.advance(32)  # 无文件或事件变化，等上游兜底查询。
                     await h.sync(task_id)
                     running = await h.status(task_id)
                     self.assertEqual(running["run_state"], "RUN_STATE_RUNNING")
@@ -2062,6 +2064,7 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                         return await original_get(cid)
 
                     h.app._get_conversation = gated_get
+                    h.clock.advance(32)
                     check = asyncio.create_task(h.status(task_id))
                     await asyncio.wait_for(entered.wait(), 2.0)
                     rows = [make_user_input(1, "读取中插话"),
