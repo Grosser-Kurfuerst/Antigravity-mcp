@@ -1021,6 +1021,7 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         await asyncio.wait_for(check, 2.0)
                         await h.sync(task_id)
+                        self.assertFalse(timed_out[0], "刷新读取门控超时，未覆盖冲突重放路径")
                         if mode == "tool":
                             missing = await h.finish_budget(task_id)
                             self.assertEqual(
@@ -1061,6 +1062,7 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                         await h.sync(task_id)
                         entered = threading.Event()
                         release = threading.Event()
+                        timed_out = [False]
                         first = [True]
                         original_refresh = h.current_obs.reader.refresh
 
@@ -1068,7 +1070,8 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                             if first[0]:
                                 first[0] = False
                                 entered.set()
-                                release.wait(timeout=2.0)
+                                if not release.wait(timeout=2.0):
+                                    timed_out[0] = True
                             return original_refresh(cursor)
 
                         h.current_obs.reader.refresh = gated_refresh
