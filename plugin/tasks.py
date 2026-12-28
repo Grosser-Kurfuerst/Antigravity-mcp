@@ -9,14 +9,19 @@ import json
 import logging
 import secrets
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 import limits
 import privacy
+from decision import Activity, EVENT_GAP
 from hook import Stop
-from observer import StopInbox
 from transcript import Baseline, ClearWitness, TranscriptCursor
+
+if TYPE_CHECKING:
+    from observer import StopInbox
 
 LOGGER = logging.getLogger(__name__)
 
@@ -161,6 +166,7 @@ class SessionSlot:
     waiters: set = field(default_factory=set)
     baseline: Baseline | None = None
     last_notice_step: int | None = None
+    activities: deque = field(default_factory=deque)
     wake: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -233,6 +239,38 @@ def snapshot(record: TaskRecord, *, offset: int = 0, limit: int = 4096) -> dict:
         elif record.result is not None:
             data["result"] = record.result
     return data
+
+
+class _Keep:
+    def __repr__(self) -> str:
+        return "KEEP"
+
+
+KEEP = _Keep()
+
+
+@dataclass(frozen=True)
+class ObservationCommit:
+    """观察器到管理器的类型化同步提交；KEEP 表示保持原值，显式 None 表示清空。"""
+
+    state: str
+    reason: str | None
+    activity: str
+    delivery: object = KEEP
+    input_step: object = KEEP
+    reply_step: object = KEEP
+    result_text: object = KEEP
+    observed_models: object = KEEP
+    actual_model: object = KEEP
+    warnings: object = KEEP
+    pending_background: object = KEEP
+    verified_target: object = KEEP
+    background: object = KEEP
+    last_notice_step: object = KEEP
+    run_state: object = KEEP
+    stale: object = KEEP
+    release: bool = False
+    clear_witness: object = KEEP
 
 
 class TaskManager:
@@ -560,10 +598,41 @@ class TaskManager:
         slot.version = self._new_slot_version()
         slot.wake.set()
 
-    def notify_stop(self, conversation_id: str, inbox: StopInbox) -> None:
+    def notify_stop(self, conversation_id: str, inbox: "StopInbox") -> None:
         slot = self.slots.get(conversation_id)
         if slot is not None and slot.inbox is inbox:
+            pop = getattr(inbox, "pop_nowait", None)
+            if callable(pop):
+                while True:
+                    item = pop()
+                    if item is None:
+                        break
+                    self._append_activity(slot, item)
             self.bump_slot(slot)
+
+    def _append_activity(self, slot: SessionSlot, activity: Activity) -> None:
+        if not isinstance(activity, Activity):
+            activity = Activity(False, EVENT_GAP)
+        if len(slot.activities) >= limits.MAX_PENDING_EVENTS:
+            slot.activities.clear()
+            slot.activities.append(Activity(False, EVENT_GAP))
+        else:
+            slot.activities.append(activity)
+        slot.version = self._new_slot_version()
+        slot.wake.set()
+
+    def record_activity(self, slot: SessionSlot, activity: Activity) -> bool:
+        if self.slots.get(slot.conversation_id) is not slot:
+            return False
+        self._append_activity(slot, activity)
+        return True
+
+    def take_activities(self, slot: SessionSlot) -> list[Activity]:
+        if self.slots.get(slot.conversation_id) is not slot:
+            return []
+        items = list(slot.activities)
+        slot.activities.clear()
+        return items
 
     def request_recheck(self, task_id: str) -> None:
         record = self.tasks.get(task_id)
@@ -608,46 +677,39 @@ class TaskManager:
     def wake_task_waiters(self, task_id: str) -> None:
         self._wake_waiters(task_id)
 
-    def commit_observation(self, record: TaskRecord, slot: SessionSlot, *,
-                           state: str, reason: str | None, activity: str,
-                           input_step: int | None = None,
-                           reply_step: int | None = None,
-                           reply_model: str | None = None,
-                           result_text: str | None = None,
-                           observed_models: list[str] | None = None,
-                           actual_model: str | None = None,
-                           warnings: list[str] | None = None,
-                           pending_background: int | None = None,
-                           verified_target: tuple[str, str | None] | None = None,
-                           background: set[str] | None = None,
-                           last_notice_step: int | None = None,
-                           run_state: str | None = None,
-                           stale: bool = False,
-                           delivery: str | None = None,
-                           release: bool = False,
-                           clear_witness: object | None = None) -> None:
+    def commit_observation(self, record: TaskRecord, slot: SessionSlot,
+                           commit: ObservationCommit) -> None:
+        if not isinstance(commit, ObservationCommit):
+            raise TypeError("commit must be ObservationCommit")
         cid = record.conversation_id
-        if background is not None:
-            slot.background = set(background)
-        if last_notice_step is not None:
-            slot.last_notice_step = last_notice_step
-        slot.activity = activity
+        if commit.background is not KEEP:
+            slot.background = set(commit.background or ())
+        if commit.last_notice_step is not KEEP:
+            slot.last_notice_step = commit.last_notice_step
+        slot.activity = commit.activity
         if cid is not None:
-            self.session_activity[cid] = activity
+            self.session_activity[cid] = commit.activity
         if record.state in TERMINAL_TASK_STATES:
             self._release_result(record.task_id)
             slot.version = self._new_slot_version()
             self._wake_waiters(record.task_id)
-            if release and cid is not None:
-                self.release_slot(cid, record.task_id, activity=activity,
-                                  clear_witness=clear_witness)
+            if commit.release and cid is not None:
+                witness = None if commit.clear_witness is KEEP else commit.clear_witness
+                self.release_slot(cid, record.task_id, activity=commit.activity,
+                                  clear_witness=witness)
             return
-        if verified_target is not None and record.project_id is None:
-            record.project_id, record.environment_id = verified_target
-        if delivery is not None:
-            record.delivery = delivery
+        if (commit.verified_target is not KEEP
+                and commit.verified_target is not None
+                and record.project_id is None):
+            record.project_id, record.environment_id = commit.verified_target
+        if commit.delivery is not KEEP:
+            record.delivery = commit.delivery
+        state = commit.state
+        reason = commit.reason
         if state == "completed":
             self._release_result(record.task_id)
+            result_text = None if commit.result_text is KEEP else commit.result_text
+            reply_step = None if commit.reply_step is KEEP else commit.reply_step
             if result_text is None or reply_step is None:
                 state = "uncertain"
                 reason = "result_incomplete"
@@ -682,25 +744,48 @@ class TaskManager:
                     "target_unavailable", "target_unverified",
                     "ambiguous_input", "history_changed", "event_gap")):
             self._release_result(record.task_id)
-        if input_step is not None:
-            record.input_step = input_step
-        if observed_models is not None:
-            record.observed_models = list(observed_models)
-        if warnings is not None:
-            record.warnings = list(warnings)
-        if actual_model is not None or state in ("completed", "canceled", "failed", "uncertain"):
-            record.actual_model = actual_model
-        if run_state is not None:
-            record.run_state = run_state
-        record.stale = stale
+        if commit.input_step is not KEEP:
+            record.input_step = commit.input_step
+        if commit.observed_models is not KEEP:
+            record.observed_models = list(commit.observed_models)
+        if commit.warnings is not KEEP:
+            record.warnings = list(commit.warnings)
+        if commit.actual_model is not KEEP:
+            record.actual_model = commit.actual_model
+        if commit.run_state is not KEEP and commit.run_state is not None:
+            record.run_state = commit.run_state
+        if commit.stale is not KEEP:
+            record.stale = bool(commit.stale)
         record.last_observed_at = self.timestamp()
-        if pending_background is not None:
-            record.pending_background = pending_background
+        if commit.pending_background is not KEEP:
+            record.pending_background = commit.pending_background
         slot.version = self._new_slot_version()
         self._wake_waiters(record.task_id)
-        if release and cid is not None:
-            self.release_slot(cid, record.task_id, activity=activity,
-                              clear_witness=clear_witness)
+        if commit.release and cid is not None:
+            witness = None if commit.clear_witness is KEEP else commit.clear_witness
+            self.release_slot(cid, record.task_id, activity=commit.activity,
+                              clear_witness=witness)
+
+    def fail_observation(self, record: TaskRecord, slot: SessionSlot) -> None:
+        """观察器意外退出时保留占位，暴露脱敏错误码并唤醒等待者。"""
+        if record.state in TERMINAL_TASK_STATES:
+            return
+        cid = record.conversation_id
+        if cid is None or self.slots.get(cid) is not slot:
+            return
+        self._release_result(record.task_id)
+        record.state = "uncertain"
+        record.reason = "internal_error"
+        record.reply_step = None
+        record.result_text = None
+        record.result = None
+        record.actual_model = None
+        slot.activity = "unknown"
+        self.session_activity[cid] = "unknown"
+        record.last_observed_at = self.timestamp()
+        slot.version = self._new_slot_version()
+        self._wake_waiters(record.task_id)
+        slot.wake.set()
 
     def begin_observation(self, record: TaskRecord, slot: SessionSlot, inbox: StopInbox):
         """P2 接管入口；由观察器协程在不阻塞派发的前提下持续汇合证据。"""
@@ -710,3 +795,103 @@ class TaskManager:
         if isinstance(result, asyncio.Task):
             slot.observe = result
         return result
+
+
+async def wait_for_deadline(clock, deadline: float, *events):
+    """等待任一事件或单调时钟截止点；支持显式订阅可控时钟，不依赖固定轮询。"""
+    loop = asyncio.get_running_loop()
+    wait_tasks = [asyncio.create_task(event.wait()) for event in events]
+    subscribe = getattr(clock, "subscribe", None)
+    unsubscribe = getattr(clock, "unsubscribe", None)
+    token = None
+    clock_event = asyncio.Event()
+    clock_task = None
+
+    def on_clock_change() -> None:
+        loop.call_soon_threadsafe(clock_event.set)
+
+    if callable(subscribe):
+        token = subscribe(on_clock_change)
+        clock_task = asyncio.create_task(clock_event.wait())
+        wait_tasks.append(clock_task)
+    try:
+        while True:
+            if any(event.is_set() for event in events):
+                return "event"
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return "time"
+            if token is not None:
+                if clock_event.is_set():
+                    clock_event.clear()
+                    if clock_task in wait_tasks:
+                        wait_tasks.remove(clock_task)
+                    clock_task = asyncio.create_task(clock_event.wait())
+                    wait_tasks.append(clock_task)
+                await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
+                if any(event.is_set() for event in events):
+                    return "event"
+                continue
+            await asyncio.wait(wait_tasks, timeout=remaining,
+                               return_when=asyncio.FIRST_COMPLETED)
+            if any(event.is_set() for event in events):
+                return "event"
+            if clock() >= deadline:
+                return "time"
+    finally:
+        for task in wait_tasks:
+            if not task.done():
+                task.cancel()
+        if wait_tasks:
+            await asyncio.gather(*wait_tasks, return_exceptions=True)
+        if token is not None and callable(unsubscribe):
+            unsubscribe(token)
+
+
+async def wait_task(manager: TaskManager, task_id: str,
+                    timeout_seconds: int) -> dict:
+    if manager.closing:
+        raise TaskError("unavailable", "本机服务不可用。")
+    record = manager.get_task(task_id)
+    deadline = manager.clock() + timeout_seconds
+    first = True
+    while True:
+        if manager.closing:
+            raise TaskError("unavailable", "本机服务不可用。")
+        record = manager.get_task(task_id)
+        state = record.state
+        if state == "completed":
+            data = snapshot(record, offset=0, limit=4096)
+            data["wait_outcome"] = "finished"
+            return data
+        if state in TERMINAL_TASK_STATES:
+            data = snapshot(record)
+            data["wait_outcome"] = "finished"
+            return data
+        if state == "needs_input":
+            data = snapshot(record)
+            data["wait_outcome"] = "attention"
+            return data
+        if state == "uncertain":
+            data = snapshot(record)
+            data["wait_outcome"] = "uncertain"
+            return data
+        remaining = deadline - manager.clock()
+        if remaining <= 0:
+            data = snapshot(record)
+            data["wait_outcome"] = "timeout"
+            return data
+        event = asyncio.Event()
+        handle = manager.attach_waiter(record, event)
+        try:
+            if first:
+                first = False
+                manager.request_recheck(task_id)
+            if manager.closing:
+                raise TaskError("unavailable", "本机服务不可用。")
+            current = manager.get_task(task_id)
+            if current.state != state or event.is_set():
+                continue
+            await wait_for_deadline(manager.clock, deadline, event)
+        finally:
+            manager.detach_waiter(handle, event)

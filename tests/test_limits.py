@@ -13,7 +13,7 @@ from helpers import (MockControlServer, isolated_env, run_cli, simple_history,
 
 import conversations
 import ipc
-import observation
+import observer
 import sidecar
 import tasks
 import transcript
@@ -154,7 +154,7 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
             async def fake_send(cid, prompt, *, model):
                 return conversations.WriteReceipt("accepted", cid, None, True)
 
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, get_conversation=fake_get,
@@ -207,7 +207,7 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
                     conversations.Conversation("new1", "p1", "w1", "RUN_STATE_IDLE", ()))
 
             limits = tasks.Limits(max_result_bytes=6, max_total_result_bytes=11)
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, get_conversation=fake_get,
@@ -276,7 +276,7 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
                 return conversations.WriteReceipt("accepted", cid, None, True)
 
             limits = tasks.Limits(max_result_bytes=5, max_total_result_bytes=10)
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, get_conversation=fake_get,
@@ -349,7 +349,7 @@ class EscapeAndPrivacyTests(unittest.IsolatedAsyncioTestCase):
             async def fake_send(cid, prompt, *, model):
                 return conversations.WriteReceipt("accepted", cid, None, True)
 
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home, {"ANTIGRAVITY_CSRF_TOKEN": token}):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, list_conversations=fake_list,

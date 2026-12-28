@@ -12,7 +12,6 @@ import time
 
 import conversations
 import limits as limits_cfg
-import observation
 import privacy
 import targets
 import transcript
@@ -29,13 +28,14 @@ from ipc import (
     read_frame,
     write_frame,
 )
-from observer import StopInbox
+from observer import Observation, StopInbox
 from tasks import (
     CursorStore,
     Limits,
     TaskError,
     TaskManager,
     snapshot,
+    wait_task,
 )
 from transcript import Baseline, ClearWitness, TranscriptCursor, TranscriptError
 
@@ -230,9 +230,11 @@ class Sidecar:
     def __init__(self, *, instance_id: str | None = None, get_conversation=None,
                  list_conversations=None, create_conversation=None, send_message=None,
                  transcript_reader=None, limits: Limits | None = None, clock=None,
-                 wall_clock=None, observer_factory=None):
+                 wall_clock=None, observer_factory=None,
+                 activity_source_factory=None):
         self.instance_id = instance_id or secrets.token_hex(16)
         self.inboxes: dict[str, StopInbox] = {}
+        self._activity_source_factory = activity_source_factory
         self._get_conversation = get_conversation
         self._list_conversations = list_conversations
         self._create_conversation = create_conversation
@@ -258,8 +260,10 @@ class Sidecar:
             return None
         if not callable(getattr(reader, "refresh", None)):
             return None
-        observer = observation.Observation(
-            self.manager, record, slot, inbox, reader, self._get,
+        source = (inbox if self._activity_source_factory is None
+                  else self._activity_source_factory(record, slot, inbox))
+        observer = Observation(
+            self.manager, record, slot, source, reader, self._get,
             read_semaphore=self._read_semaphore)
         return asyncio.create_task(observer.run(),
                                    name=f"observe-{record.conversation_id}")
@@ -969,8 +973,10 @@ class Sidecar:
     def _apply_send_receipt(self, record, slot, inbox, receipt,
                             conversation_id: str, request_id: str,
                             task_id: str) -> dict:
-        # 迟到回执不得改写观察器已提交的终态快照。
-        if record.state in ("completed", "canceled", "failed"):
+        # 迟到回执不得改写观察器已提交的终态快照或内部错误定格。
+        if (record.state in ("completed", "canceled", "failed")
+                or (record.state == "uncertain"
+                    and record.reason == "internal_error")):
             return snapshot(record)
         # 明确目标冲突或未核实目标的回执优先冻结，禁止自动确认、恢复或交付正文。
         if receipt.kind != "not_sent":
@@ -1036,7 +1042,7 @@ class Sidecar:
     async def _execute_wait(self, args: dict) -> dict:
         timeout_seconds = args.get("timeout_seconds", 30)
         try:
-            return await observation.wait_task(
+            return await wait_task(
                 self.manager, args["task_id"], timeout_seconds)
         except TaskError as exc:
             raise SidecarError(exc.code, exc.message, extra=exc.extra) from None

@@ -1,53 +1,49 @@
-"""活动信号、停止收件箱与任务状态决策纯函数。"""
+"""活动信号、停止收件箱与每会话异步观察循环。"""
 
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
+import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
-from hook import Stop
 import limits
+from decision import (
+    EVENT_GAP,
+    RECHECK_CANCEL,
+    RECHECK_MISSING,
+    RECHECK_STOP,
+    RECHECK_UNKNOWN,
+    Activity,
+    DecisionPolicy,
+    Evidence,
+    decide,
+)
+from evidence import EvidenceState, needs_full_row
+from hook import Stop
+from tasks import (
+    KEEP,
+    ObservationCommit,
+    TERMINAL_TASK_STATES,
+    wait_for_deadline,
+)
+from transcript import (
+    Baseline,
+    ClearWitness,
+    TranscriptCursor,
+    TranscriptError,
+    cursor_from_baseline,
+)
 
-EVENT_GAP = "event_gap"
+LOGGER = logging.getLogger(__name__)
+BACKOFF = limits.BACKOFF
+MAX_MISSING_CHECKS = 5
+
 MAX_PENDING_EVENTS = limits.MAX_PENDING_EVENTS
 MAX_SEEN_EVENTS = limits.MAX_SEEN_EVENTS
-
-TERMINAL_STATES = frozenset({"completed", "canceled", "failed"})
-FAILURE_REASONS = frozenset({
-    "ERROR",
-    "MAX_INVOCATIONS",
-    "MAX_FORCED_INVOCATIONS",
-    "MAX_TOKEN_BUDGET_EXCEEDED",
-})
-NEEDS_INPUT_REASONS = frozenset({
-    "NEEDS_INPUT",
-    "NEED_USER_INPUT",
-    "USER_ACTION_REQUIRED",
-    "USER_INPUT_REQUIRED",
-    "WAITING_FOR_INPUT",
-    "WAITING_FOR_USER",
-    "WAITING_FOR_APPROVAL",
-    "APPROVAL_REQUIRED",
-})
-KNOWN_STOP_REASONS = frozenset({"NO_TOOL_CALL", "USER_CANCELED"}) | FAILURE_REASONS
-MISSING_REASONS = frozenset({
-    "missing_stop",
-    "result_incomplete",
-    "input_unverified",
-    "unknown_termination",
-})
-
-
-@dataclass(frozen=True)
-class Activity:
-    fully_idle: bool
-    reason: str | None = None
-    step: int | None = None
-    generation: int | None = None
-    # 收到 Stop 时主记录的文件身份快照，用于区分“记录先于 Stop”与“新记录晚于 Stop”。
-    file_state: tuple | None = field(default=None, compare=False, repr=False)
 
 
 class ActivitySource(Protocol):
@@ -61,7 +57,7 @@ class StopInbox:
                  clock=None):
         from hook import conversation_id
         self.cid = conversation_id(cid)
-        self._clock = (lambda: __import__("time").monotonic_ns()) if clock is None else clock
+        self._clock = (lambda: time.monotonic_ns()) if clock is None else clock
         start = self._clock() if started_ns is None else started_ns
         if type(start) is not int or start < 0:
             raise ValueError("invalid window start time")
@@ -160,333 +156,800 @@ class StopInbox:
         await self._ready.wait()
 
 
-@dataclass(frozen=True)
-class Decision:
-    state: str
-    reason: str | None
-    activity: str
-    candidate_reply_step: int | None
 
 
-@dataclass(frozen=True)
-class Evidence:
-    terminal_state: str | None = None
-    terminal_reason: str | None = None
-    delivery: str | None = None
-    reason: str | None = None
+@dataclass
+class ObservationState:
+    evidence: EvidenceState
+    cursor: TranscriptCursor | None = None
+    stops: list[Activity] = field(default_factory=list)
+    observed_idle: bool = False
+    tool_after_stop: bool = False
+    execution_generation: int = 0
     target_mismatch: bool = False
-    ambiguous_input: bool = False
-    ambiguous_closed: bool = True
     history_changed: bool = False
-    event_gap: bool = False
-    input_step: int | None = None
-    input_unverified: bool = False
-    run_state: str | None = None
-    fresh_idle: bool = False
-    pending_background: int = 0
-    background_unknown: bool = False
-    stops: tuple[Activity, ...] = ()
-    reply_step: int | None = None
-    reply_nonempty: bool = True
-    reply_has_tools: bool = False
-    last_step: int | None = None
-    last_notice_step: int | None = None
-    canceled_step: int | None = None
-    canceled_continued: bool = False
-    cancel_confirmed: bool = True
-    partial_line: bool = False
     transcript_missing: bool = False
-    result_incomplete: bool = False
-    resource_limit: bool = False
-    sensitive_result: bool = False
-    retry_budget_exhausted: bool = False
-    needs_input: bool = False
+    partial_line: bool = False
+    full_witnesses: tuple = ()
+
+    def copy(self) -> "ObservationState":
+        return replace(
+            self,
+            evidence=self.evidence.copy(),
+            stops=list(self.stops),
+            full_witnesses=tuple(self.full_witnesses),
+        )
+
+    @property
+    def last_step(self) -> int:
+        return self.cursor.last_step if self.cursor is not None else -1
 
 
-def _value(evidence, name: str, default=None):
-    if isinstance(evidence, dict):
-        return evidence.get(name, default)
-    return getattr(evidence, name, default)
+class Observation:
+    def __init__(self, manager, record, slot, source: ActivitySource, reader,
+                 get_conversation, *, clock=None, backoff=None,
+                 read_semaphore=None):
+        self.manager = manager
+        self.record = record
+        self.slot = slot
+        self.source = source
+        self.reader = reader
+        self.get_conversation = get_conversation
+        self.read_semaphore = read_semaphore
+        self.clock = manager.clock if clock is None else clock
+        self.backoff = tuple(BACKOFF if backoff is None else backoff)
+        baseline = record.baseline if isinstance(record.baseline, Baseline) else None
+        cursor = (cursor_from_baseline(baseline) if baseline is not None
+                  else TranscriptCursor(record.conversation_id))
+        last_step = baseline.last_step if baseline is not None else cursor.last_step
+        initial_pending = frozenset(baseline.pending) if baseline is not None else frozenset()
+        evidence = EvidenceState(
+            record.conversation_id,
+            input_matcher=lambda raw: self.manager.input_matches(self.record, raw),
+            initial_pending=initial_pending,
+            last_step=last_step,
+        )
+        self.state = ObservationState(evidence=evidence, cursor=cursor)
+        self._staged_stops: list[tuple[Activity, int | None]] = []
+        if hasattr(source, "probe"):
+            try:
+                setattr(source, "probe", getattr(reader, "probe_identity", None))
+            except Exception:
+                pass
+        self.event_gap = False
+        self.retries_done = 0
+        self.retry_at: float | None = None
+        self.last_stamp = None
+        self.poll_count = 0
+        self._source_error = False
 
+    # ---------- 异步读取封装 ----------
 
-def _activities(evidence) -> list[Activity]:
-    raw = _value(evidence, "stops", ())
-    if not raw:
-        return []
-    return list(raw)
+    async def _reader_call(self, name: str, *args):
+        method = getattr(self.reader, name, None)
+        if method is None:
+            raise TranscriptError("activity_unknown", "记录适配器不支持该操作。")
+        semaphore = self.read_semaphore
+        if semaphore is None:
+            if inspect.iscoroutinefunction(method):
+                return await method(*args)
+            return await asyncio.to_thread(method, *args)
+        async with semaphore:
+            if inspect.iscoroutinefunction(method):
+                return await method(*args)
+            return await asyncio.to_thread(method, *args)
 
+    async def _getter_call(self):
+        value = self.get_conversation(self.record.conversation_id)
+        if inspect.isawaitable(value):
+            return await value
+        return value
 
-def _latest_stop(evidence) -> Activity | None:
-    items = _activities(evidence)
-    return items[-1] if items else None
+    async def _read_full_row(self, row: dict):
+        try:
+            full = await self._reader_call(
+                "read_full", row.get("step_index"), row)
+        except TranscriptError as exc:
+            code = "resource_limit" if exc.code == "resource_limit" else "result_incomplete"
+            return None, code
+        except Exception:
+            return None, "result_incomplete"
+        return full, None
 
+    def _reset_full_witnesses(self) -> None:
+        reset = getattr(self.reader, "reset_full_witnesses", None)
+        if callable(reset):
+            try:
+                reset()
+            except Exception:
+                pass
 
-def newer_evidence_after_stop(evidence, stop) -> bool:
-    """S− 之后是否出现可重新判断的完成通知、最终回复或取消证据。"""
-    step = getattr(stop, "step", None)
-    if type(step) is not int:
-        return False
-    for name in ("last_notice_step", "reply_step", "canceled_step"):
-        value = _value(evidence, name)
-        if type(value) is int and value > step:
+    def _current_full_witnesses(self) -> tuple:
+        getter = getattr(self.reader, "full_witnesses", None)
+        if not callable(getter):
+            return ()
+        try:
+            return tuple(getter() or ())
+        except Exception:
+            return ()
+
+    async def _verify_full_witnesses(self, exact: tuple, stored: tuple) -> bool:
+        verifier = getattr(self.reader, "verify_full_witness", None)
+        if not callable(verifier):
             return True
-    return False
+        for witness in exact:
+            try:
+                value = await self._reader_call("verify_full_witness", witness)
+            except Exception:
+                return False
+            if value is not True:
+                return False
+        prefix = getattr(self.reader, "verify_full_prefix", None)
+        if not callable(prefix):
+            return True
+        trusted: dict[int, str] = {}
+        for witness in stored:
+            pairs = getattr(witness, "step_digests", ()) or ()
+            if not isinstance(pairs, tuple):
+                continue
+            for item in pairs:
+                if (isinstance(item, tuple) and len(item) == 2
+                        and type(item[0]) is int and isinstance(item[1], str)):
+                    trusted[item[0]] = item[1]
+        accepts_trusted = True
+        try:
+            params = list(inspect.signature(prefix).parameters.values())
+            accepts_trusted = len(params) >= 2
+        except (TypeError, ValueError):
+            accepts_trusted = True
+        for witness in stored:
+            if witness in exact:
+                continue
+            try:
+                if accepts_trusted:
+                    value = await self._reader_call(
+                        "verify_full_prefix", witness, trusted)
+                else:
+                    value = await self._reader_call("verify_full_prefix", witness)
+            except Exception:
+                return False
+            if value is not True:
+                return False
+        return True
 
+    def _discard_full_candidate(self, cand: ObservationState) -> None:
+        """全文文件指纹失效时撤销全文推导事实并恢复原步骤待补项。"""
+        cand.full_witnesses = ()
+        cand.evidence.invalidate_full_events()
 
-def whole_session_clear(evidence) -> bool:
-    """整个会话已核实无活动且存在可信的完整结束证据。"""
-    if (_value(evidence, "pending_background", 0) or 0) > 0:
-        return False
-    if _value(evidence, "background_unknown", False):
-        return False
-    if _value(evidence, "partial_line", False) or _value(evidence, "transcript_missing", False):
-        return False
-    if _value(evidence, "run_state") != "RUN_STATE_IDLE":
-        return False
-    if not _value(evidence, "fresh_idle", False):
-        return False
-    latest = _latest_stop(evidence)
-    if _value(evidence, "ambiguous_input", False):
-        if not _value(evidence, "ambiguous_closed", True):
-            return False
-        if latest is None:
-            return False
-        last_step = _value(evidence, "last_step")
-        if (isinstance(latest.step, int) and isinstance(last_step, int)
-                and latest.step < last_step):
-            return False
-    if latest is not None:
-        if not latest.fully_idle:
-            return False
-        return isinstance(latest.reason, str) and latest.reason in KNOWN_STOP_REASONS
-    if _value(evidence, "canceled_step") is not None:
-        return (not _value(evidence, "canceled_continued", False)
-                and _value(evidence, "reply_step") is None)
-    return False
+    def _drain_activities(self, *, explicit_boundary: int | None = None) -> list[Activity]:
+        drained: list[Activity] = []
+        for item in self.manager.take_activities(self.slot):
+            drained.append(item)
+            if item.reason == EVENT_GAP:
+                self.event_gap = True
+            else:
+                self._staged_stops.append((item, explicit_boundary))
+        return drained
 
+    @staticmethod
+    def _invalidate_stops(cand: ObservationState, *,
+                          before_step: int | None = None) -> None:
+        if before_step is None:
+            cand.execution_generation += 1
+            cand.stops.clear()
+            cand.tool_after_stop = False
+            return
+        kept = [item for item in cand.stops
+                if isinstance(item.step, int) and item.step >= before_step]
+        if len(kept) == len(cand.stops):
+            return
+        cand.execution_generation += 1
+        cand.stops = [replace(item, generation=cand.execution_generation)
+                      for item in kept]
+        if not kept:
+            cand.tool_after_stop = False
 
-def _reply_ready(evidence, last_step: int | None) -> bool:
-    input_step = _value(evidence, "input_step")
-    reply_step = _value(evidence, "reply_step")
-    if input_step is None or reply_step is None:
+    @staticmethod
+    def _rows_invalidate_stop_after(rows: list[dict], boundary: int | None,
+                                    *, input_step: int | None = None) -> bool:
+        if not isinstance(boundary, int):
+            return bool(rows)
+        for row in rows:
+            if not isinstance(row, dict):
+                return True
+            idx = row.get("step_index")
+            if type(idx) is not int or idx <= boundary:
+                continue
+            kind = row.get("type")
+            status = row.get("status")
+            if kind == "USER_INPUT":
+                if (input_step is not None and idx == input_step
+                        and row.get("source") == "USER_EXPLICIT"
+                        and status == "DONE"):
+                    continue
+                return True
+            if status == "CANCELED":
+                return True
+            if kind == "GENERIC" and status == "RUNNING":
+                return True
+            if kind == "PLANNER_RESPONSE" and row.get("tool_calls"):
+                return True
         return False
-    if reply_step <= input_step:
-        return False
-    last_notice = _value(evidence, "last_notice_step")
-    if last_notice is not None and reply_step <= last_notice:
-        return False
-    if last_step is not None and reply_step != last_step:
-        return False
-    if not _value(evidence, "reply_nonempty", True):
-        return False
-    if _value(evidence, "reply_has_tools", False):
-        return False
-    return True
 
+    def _incorporate_staged_stops(self, cand: ObservationState, *,
+                                  explicit: bool,
+                                  after_rows: bool = False,
+                                  rows: list[dict] | None = None,
+                                  base_step: int | None = None) -> None:
+        for item, boundary in self._staged_stops:
+            if (boundary is not None) != explicit:
+                continue
+            if explicit:
+                deferred = item.file_state is not None
+                if deferred != after_rows:
+                    continue
+            if item.file_state is not None:
+                cursor = cand.cursor
+                matches = (isinstance(cursor, TranscriptCursor)
+                           and item.file_state == (cursor.dev, cursor.ino,
+                                                   cursor.size, cursor.mtime_ns))
+                step = cand.last_step
+                if not matches:
+                    old_step = (base_step if base_step is not None
+                                else (boundary if explicit else cand.last_step))
+                    if self._rows_invalidate_stop_after(
+                            rows or [], old_step,
+                            input_step=cand.evidence.input_step):
+                        continue
+            else:
+                step = boundary if explicit else cand.last_step
+            if not item.fully_idle:
+                self._invalidate_stops(cand)
+                item = replace(
+                    item, step=step,
+                    generation=cand.execution_generation)
+            else:
+                item = replace(
+                    item, step=step,
+                    generation=cand.execution_generation)
+                if item.reason == "NO_TOOL_CALL":
+                    cand.tool_after_stop = False
+            cand.stops.append(item)
 
-def unresolved_notice_with_closed_tail(evidence) -> bool:
-    """S+、IDLE、末尾回复均出现，但有通知补读未决时按缺失记录复查。"""
-    if not _value(evidence, "result_incomplete", False):
-        return False
-    if (_value(evidence, "pending_background", 0) or 0) <= 0:
-        return False
-    if _value(evidence, "partial_line", False) or _value(evidence, "transcript_missing", False):
-        return False
-    if _value(evidence, "run_state") != "RUN_STATE_IDLE":
-        return False
-    if not _value(evidence, "fresh_idle", False):
-        return False
-    last_step = _value(evidence, "last_step")
-    if last_step is None:
-        last_step = _value(evidence, "reply_step")
-    return _reply_ready(evidence, last_step)
+    def _apply_transition(self, cand: ObservationState,
+                          transition) -> None:
+        if transition is None:
+            return
+        if transition.stop_invalidation_step is not None:
+            self._invalidate_stops(
+                cand, before_step=transition.stop_invalidation_step)
+        event = transition.event
+        if event is None:
+            return
+        if event.kind == "reply_tool":
+            if cand.stops:
+                boundary = cand.stops[-1].step
+                if boundary is None or event.step > boundary:
+                    self._invalidate_stops(cand, before_step=event.step)
+                    if not cand.stops:
+                        cand.tool_after_stop = True
 
+    async def _apply_rows(self, cand: ObservationState, rows: list[dict]) -> None:
+        previous = self.state.last_step
+        for row in rows:
+            if not isinstance(row, dict):
+                cand.history_changed = True
+                return
+            idx = row.get("step_index")
+            if type(idx) is not int or idx != previous + 1:
+                cand.history_changed = True
+                return
+            previous = idx
+            if needs_full_row(row):
+                full, error = await self._read_full_row(row)
+                if error is not None:
+                    transition = cand.evidence.apply_full_error(row, error)
+                else:
+                    transition = cand.evidence.apply_row(row, resolved=full)
+            else:
+                transition = cand.evidence.apply_row(row)
+            self._apply_transition(cand, transition)
 
-def _activity_for_waiting(evidence) -> str:
-    if ((_value(evidence, "pending_background", 0) or 0) > 0
-            or _value(evidence, "run_state") in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")):
-        return "busy"
-    return "unknown"
+    @staticmethod
+    def _pending_still(evidence: EvidenceState, kind: str, step: int) -> bool:
+        mapping = {
+            "input": evidence.input_unresolved,
+            "reply": evidence.reply_unresolved,
+            "background": evidence.background_unresolved,
+            "notice": evidence.notice_unresolved,
+        }
+        return step in mapping.get(kind, {})
 
+    async def _resolve_pending(self, cand: ObservationState) -> bool:
+        changed = False
+        for item in cand.evidence.pending_reads():
+            if not self._pending_still(cand.evidence, item.kind, item.step):
+                continue
+            full, error = await self._read_full_row(item.row)
+            if error is not None:
+                transition = cand.evidence.apply_pending_error(
+                    item.kind, item.step, error)
+            else:
+                transition = cand.evidence.apply_resolved_pending(
+                    item.kind, item.step, full)
+            self._apply_transition(cand, transition)
+            changed = changed or transition.changed
+        return changed
 
-def decide(evidence) -> Decision:
-    """按 P2 契约顺序把汇合证据映射为状态、原因、活动与候选步骤。"""
-    terminal_state = _value(evidence, "terminal_state")
-    if terminal_state in TERMINAL_STATES:
-        if whole_session_clear(evidence):
-            activity = "clear"
-        elif ((_value(evidence, "pending_background", 0) or 0) > 0
-              or _value(evidence, "background_unknown", False)):
-            activity = "busy" if (_value(evidence, "pending_background", 0) or 0) > 0 else "unknown"
+    async def _read_cycle(self, version: int):
+        self._reset_full_witnesses()
+        cand = self.state.copy()
+        base_step = self.state.last_step
+        self._incorporate_staged_stops(cand, explicit=True)
+        rows_new = False
+        cycle_rows: list[dict] = []
+        try:
+            result = await self._reader_call("refresh", self.state.cursor)
+        except TranscriptError as exc:
+            if exc.code == "resource_limit":
+                cand.evidence.sticky_resource_limit = True
+            else:
+                cand.history_changed = True
+            result = None
+        except Exception:
+            cand.history_changed = True
+            result = None
+        if result is not None:
+            cand.transcript_missing = bool(getattr(result, "missing", False))
+            complete = bool(getattr(result, "complete", True))
+            cand.partial_line = not complete and not cand.transcript_missing
+            if not cand.transcript_missing:
+                new_cursor = getattr(result, "cursor", None)
+                if isinstance(new_cursor, TranscriptCursor):
+                    cand.cursor = new_cursor
+                rows = list(getattr(result, "rows", getattr(result, "steps", [])) or [])
+                cycle_rows = rows
+                rows_new = bool(rows)
+                await self._apply_rows(cand, rows)
+                if isinstance(cand.cursor, TranscriptCursor):
+                    cand.evidence.advance_boundary(cand.cursor.last_step)
+                resolved = await self._resolve_pending(cand)
+                rows_new = rows_new or resolved
+                if (isinstance(cand.cursor, TranscriptCursor)
+                        and getattr(self.reader, "verify_cursor", None) is not None):
+                    try:
+                        verified = await self._reader_call("verify_cursor", cand.cursor)
+                    except Exception:
+                        verified = False
+                    if not verified:
+                        return None
         else:
-            activity = "unknown"
-        reason = _value(evidence, "terminal_reason")
-        if reason is None:
-            reason = _value(evidence, "reason")
-        return Decision(terminal_state, reason, activity, None)
+            cand.partial_line = False
 
-    delivery = _value(evidence, "delivery")
-    if delivery == "rejected":
-        return Decision("failed", _value(evidence, "reason") or "rejected", "unknown", None)
-
-    if _value(evidence, "target_mismatch", False):
-        return Decision("uncertain", "target_mismatch", "unknown", None)
-    if _value(evidence, "event_gap", False):
-        return Decision("uncertain", "event_gap", "unknown", None)
-    if _value(evidence, "history_changed", False):
-        return Decision("uncertain", "history_changed", "unknown", None)
-    if _value(evidence, "ambiguous_input", False):
-        clear = whole_session_clear(evidence)
-        activity = "clear" if clear else _activity_for_waiting(evidence)
-        return Decision("uncertain", "ambiguous_input", activity, None)
-    if _value(evidence, "resource_limit", False):
-        return Decision("uncertain", "resource_limit", "unknown", None)
-    if delivery is None:
-        return Decision("dispatching", _value(evidence, "reason"), "busy", None)
-
-    stops = _activities(evidence)
-    latest = stops[-1] if stops else None
-    input_step = _value(evidence, "input_step")
-    exhausted = _value(evidence, "retry_budget_exhausted", False)
-    run_state = _value(evidence, "run_state")
-    fresh_idle = _value(evidence, "fresh_idle", False)
-    partial = _value(evidence, "partial_line", False)
-    missing = _value(evidence, "transcript_missing", False)
-    background_unknown = _value(evidence, "background_unknown", False)
-    pending = _value(evidence, "pending_background", 0) or 0
-
-    if input_step is None:
-        if delivery is None:
-            return Decision("dispatching", _value(evidence, "reason"), "busy", None)
-        if _value(evidence, "input_unverified", False):
-            if delivery == "dispatching":
-                return Decision("dispatching", _value(evidence, "reason"), "busy", None)
-            if exhausted:
-                return Decision("uncertain", "input_unverified", "unknown", None)
-            return Decision("verifying", None, "unknown", None)
-        if delivery == "accepted":
-            if exhausted:
-                return Decision("uncertain", "input_unverified", "unknown", None)
-            return Decision("accepted", None, "busy", None)
-        if delivery in ("created_only", "unknown"):
-            if exhausted:
-                return Decision("uncertain", "input_unverified", "unknown", None)
-            return Decision("uncertain", _value(evidence, "reason"), "unknown", None)
-        if exhausted:
-            return Decision("uncertain", "input_unverified", "unknown", None)
-        return Decision("uncertain", _value(evidence, "reason"), "unknown", None)
-
-    latest_reason = latest.reason if latest is not None else None
-    if _value(evidence, "needs_input", False) or (
-            latest_reason is not None and latest_reason in NEEDS_INPUT_REASONS):
-        return Decision("needs_input", None, "busy", None)
-    if latest is not None and not latest.fully_idle:
-        if not newer_evidence_after_stop(evidence, latest):
-            return Decision("running", None, "busy", None)
-        # S− 只说明发出当时尚未完全空闲；有后续证据时按无有效 S+ 重新判断。
-        stops = ()
-        latest = None
-
-    if latest is not None and latest.fully_idle:
-        reason = latest.reason
-        if reason == "USER_CANCELED":
-            if background_unknown:
-                return Decision("uncertain", "activity_unknown", "unknown", None)
-            if (run_state != "RUN_STATE_IDLE" or not fresh_idle or partial or missing):
-                if exhausted:
-                    return Decision("uncertain", "result_incomplete", "unknown", None)
-                return Decision("verifying", None, "unknown", None)
-            activity = "clear" if whole_session_clear(evidence) else ("busy" if pending > 0 else "unknown")
-            return Decision("canceled", "USER_CANCELED", activity, None)
-        if reason in FAILURE_REASONS:
-            if background_unknown:
-                return Decision("uncertain", "activity_unknown", "unknown", None)
-            if (run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
-                    or not fresh_idle or partial or missing):
-                if exhausted:
-                    return Decision("uncertain", "result_incomplete", "unknown", None)
-                return Decision("verifying", None, "unknown", None)
-            activity = "clear" if whole_session_clear(evidence) else ("busy" if pending > 0 else "unknown")
-            return Decision("failed", reason, activity, None)
-        if reason != "NO_TOOL_CALL":
-            if exhausted:
-                return Decision("uncertain", "unknown_termination", "unknown", None)
-            return Decision("verifying", None, "unknown", None)
-
-        if background_unknown:
-            return Decision("uncertain", "activity_unknown", "unknown", None)
-        if pending > 0 and not unresolved_notice_with_closed_tail(evidence):
-            return Decision("running", None, "busy", None)
-        if partial or missing:
-            if exhausted:
-                return Decision("uncertain", "result_incomplete", "unknown", None)
-            return Decision("verifying", None, "unknown", None)
-        if not fresh_idle or run_state != "RUN_STATE_IDLE":
-            if exhausted:
-                return Decision("uncertain", "result_incomplete", "unknown", None)
-            return Decision("verifying", None, "unknown", None)
-
-        last_step = _value(evidence, "last_step")
-        if last_step is None:
-            last_step = _value(evidence, "reply_step")
-        reply_ok = _reply_ready(evidence, last_step)
-        if _value(evidence, "sensitive_result", False) and reply_ok:
-            activity = "clear" if whole_session_clear(evidence) else "unknown"
-            return Decision("uncertain", "sensitive_result", activity, None)
-        if _value(evidence, "result_incomplete", False) or not reply_ok:
-            if exhausted:
-                return Decision("uncertain", "result_incomplete", "unknown", None)
-            return Decision("verifying", None, "unknown", None)
-        activity = "clear" if whole_session_clear(evidence) else "unknown"
-        return Decision("completed", "NO_TOOL_CALL", activity,
-                        _value(evidence, "reply_step"))
-
-    # 没有完全空闲 Stop：先处理无 Stop 的取消步骤。
-    canceled_step = _value(evidence, "canceled_step")
-    if (canceled_step is not None and input_step is not None
-            and canceled_step > input_step
-            and not _value(evidence, "canceled_continued", False)):
-        if background_unknown:
-            return Decision("uncertain", "activity_unknown", "unknown", None)
-        if pending > 0:
-            return Decision("running", None, "busy", None)
-        if partial or missing:
-            if exhausted:
-                return Decision("uncertain", "result_incomplete", "unknown", None)
-            return Decision("verifying", None, "unknown", None)
+        conversation = None
+        stale = False
+        target_error = None
+        run_state = None
+        fresh_idle = False
+        getter_error = None
+        verified_target = None
+        try:
+            conversation = await self._getter_call()
+        except Exception as exc:
+            getter_error = getattr(exc, "code", None)
+            if getter_error in ("target_unavailable", "target_unverified"):
+                target_error = getter_error
+            else:
+                stale = True
+        if conversation is not None:
+            run_state = getattr(conversation, "run_state", None)
+            fresh_idle = run_state == "RUN_STATE_IDLE"
+            conv_cid = getattr(conversation, "conversation_id", None)
+            conv_project = getattr(conversation, "project_id", None)
+            conv_env = getattr(conversation, "environment_id", None)
+            expected_project = self.record.project_id
+            expected_env = self.record.environment_id
+            unverified_start = self.record.project_id is None and self.record.op == "start"
+            if unverified_start:
+                expected_project = self.record.requested_project_id
+                expected_env = self.record.requested_environment_id
+            mismatch = (conv_cid != self.record.conversation_id
+                        or (expected_project is not None
+                            and (conv_project != expected_project
+                                 or conv_env != expected_env)))
+            if mismatch:
+                cand.target_mismatch = True
+            elif unverified_start:
+                verified_target = (conv_project, conv_env)
         if run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
-            return Decision("running", None, "busy", None)
-        if not fresh_idle or run_state != "RUN_STATE_IDLE":
-            if exhausted:
-                return Decision("uncertain", "missing_stop", "unknown", None)
-            return Decision("verifying", None, "unknown", None)
-        if not _value(evidence, "cancel_confirmed", True):
-            return Decision("verifying", None, "busy", None)
-        return Decision("canceled", "canceled_step", "clear", None)
+            if cand.observed_idle and cand.tool_after_stop and cand.stops:
+                self._invalidate_stops(cand)
+        if run_state == "RUN_STATE_IDLE":
+            cand.observed_idle = True
+        self._incorporate_staged_stops(
+            cand, explicit=False, after_rows=True,
+            rows=cycle_rows, base_step=base_step)
+        self._incorporate_staged_stops(
+            cand, explicit=True, after_rows=True,
+            rows=cycle_rows, base_step=base_step)
+        current_witnesses = tuple(self._current_full_witnesses())
+        if current_witnesses:
+            merged = list(cand.full_witnesses)
+            for witness in current_witnesses:
+                if witness not in merged:
+                    merged.append(witness)
+            cand.full_witnesses = tuple(merged)
+        if not await self._verify_full_witnesses(
+                current_witnesses, tuple(cand.full_witnesses)):
+            self._discard_full_candidate(cand)
+        if (result is not None and not cand.transcript_missing
+                and isinstance(cand.cursor, TranscriptCursor)
+                and getattr(self.reader, "verify_cursor", None) is not None):
+            try:
+                verified = await self._reader_call("verify_cursor", cand.cursor)
+            except Exception:
+                verified = False
+            if not verified:
+                return None
+        return {
+            "candidate": cand,
+            "run_state": run_state,
+            "fresh_idle": fresh_idle,
+            "stale": stale,
+            "target_error": target_error,
+            "rows_new": rows_new,
+            "getter_error": getter_error,
+            "verified_target": verified_target,
+            "version": version,
+            "full_witnesses": tuple(cand.full_witnesses),
+        }
 
-    if background_unknown:
-        return Decision("uncertain", "activity_unknown", "unknown", None)
-    if pending > 0:
-        return Decision("running", None, "busy", None)
-    if run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
-        return Decision("running", None, "busy", None)
+    # ---------- 证据与调度 ----------
 
-    if fresh_idle and run_state == "RUN_STATE_IDLE":
-        last_step = _value(evidence, "last_step")
-        if last_step is None:
-            last_step = _value(evidence, "reply_step")
-        reply_step = _value(evidence, "reply_step")
-        if (_value(evidence, "result_incomplete", False)
-                or (reply_step is not None and not _reply_ready(evidence, last_step))):
-            missing_reason = "result_incomplete"
-        else:
-            missing_reason = "missing_stop"
-        if exhausted:
-            return Decision("uncertain", missing_reason, "unknown", None)
-        return Decision("verifying", None, "unknown", None)
+    def _observed_models(self, cand: ObservationState) -> list[str]:
+        facts = cand.evidence
+        if facts.input_step is None:
+            return []
+        models: list[str] = []
+        for step, model in facts.model_steps:
+            if step >= facts.input_step and model not in models:
+                models.append(model)
+        return models
 
-    if delivery in ("accepted", None, "created_only", "unknown"):
-        if delivery == "accepted":
-            return Decision("running", None, "busy", None)
-        return Decision("running", None, "unknown", None)
-    return Decision("running", None, _activity_for_waiting(evidence))
+    def _evidence(self, cand: ObservationState, *, run_state: str | None,
+                  fresh_idle: bool, budget_failed: bool,
+                  target_error: str | None, stale: bool) -> Evidence:
+        record = self.record
+        facts = cand.evidence
+        terminal = record.state in TERMINAL_TASK_STATES
+        stops = [item for item in cand.stops
+                 if item.generation is None
+                 or item.generation == cand.execution_generation]
+        history_changed = bool(cand.history_changed or facts.history_changed)
+        reply_nonempty = (facts.reply_step is not None
+                          and (facts.reply_text is not None
+                               or facts.sensitive_result))
+        return Evidence(
+            terminal_state=record.state if terminal else None,
+            terminal_reason=record.reason if terminal else None,
+            current_state=record.state,
+            delivery=record.delivery,
+            reason=record.reason,
+            target_mismatch=bool(cand.target_mismatch
+                                 or record.reason == "target_mismatch"),
+            target_error=target_error,
+            stale=stale,
+            ambiguous_input=facts.ambiguous_input,
+            ambiguous_closed=(
+                not facts.ambiguous_input
+                or (facts.last_ambiguous_step is not None
+                    and cand.last_step > facts.last_ambiguous_step)),
+            history_changed=history_changed,
+            event_gap=self.event_gap,
+            input_step=facts.input_step,
+            input_unverified=facts.input_unverified,
+            run_state=run_state,
+            fresh_idle=fresh_idle,
+            pending_background=len(facts.pending),
+            background_unknown=facts.background_unknown,
+            stops=tuple(stops),
+            reply_step=facts.reply_step,
+            reply_nonempty=reply_nonempty,
+            reply_has_tools=False,
+            last_step=cand.last_step,
+            last_notice_step=facts.last_notice_step,
+            canceled_step=facts.last_canceled_step,
+            canceled_continued=facts.after_canceled_activity,
+            partial_line=cand.partial_line,
+            transcript_missing=cand.transcript_missing,
+            result_incomplete=facts.result_incomplete,
+            resource_limit=bool(facts.resource_limit or budget_failed),
+            sensitive_result=facts.sensitive_result,
+        )
+
+    def _stamp(self, cand: ObservationState, run_state: str | None,
+               fresh_idle: bool, budget_failed: bool) -> tuple:
+        record = self.record
+        facts = cand.evidence
+        return (
+            cand.last_step,
+            tuple((item.fully_idle, item.reason, item.step, item.generation)
+                  for item in cand.stops),
+            cand.execution_generation,
+            cand.observed_idle,
+            cand.tool_after_stop,
+            self.event_gap,
+            record.delivery,
+            facts.input_step,
+            facts.input_first_seen,
+            facts.input_unverified,
+            facts.ambiguous_input,
+            facts.last_ambiguous_step,
+            facts.first_input_mismatch,
+            cand.target_mismatch,
+            cand.history_changed or facts.history_changed,
+            cand.transcript_missing,
+            cand.partial_line,
+            facts.background_unknown,
+            tuple(sorted(facts.pending)),
+            facts.last_notice_step,
+            tuple(sorted(facts.notice_unresolved)),
+            tuple(sorted(facts.background_unresolved)),
+            tuple(sorted(facts.input_unresolved)),
+            tuple(sorted(facts.reply_unresolved)),
+            facts.reply_step,
+            facts.reply_model,
+            facts.sensitive_result,
+            facts.resource_limit,
+            facts.notice_limit,
+            facts.result_incomplete,
+            facts.last_canceled_step,
+            facts.after_canceled_activity,
+            run_state,
+            fresh_idle,
+            budget_failed,
+            facts.history_changed,
+        )
+
+    async def _wait_change(self, deadline_clock: float) -> str:
+        if self.slot.wake.is_set():
+            return "event"
+        return await wait_for_deadline(self.clock, deadline_clock, self.slot.wake)
+
+    async def _pump_source(self) -> None:
+        try:
+            while True:
+                activity = await self.source.next_activity()
+                if not isinstance(activity, Activity):
+                    activity = Activity(False, EVENT_GAP)
+                if not self.manager.record_activity(self.slot, activity):
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.error("activity source failed code=internal_error")
+            self._source_error = True
+            self.slot.wake.set()
+
+    async def _loop(self) -> None:
+        while True:
+            if self.manager.closing:
+                return
+            if self.manager.slots.get(self.record.conversation_id) is not self.slot:
+                return
+            self.slot.wake.clear()
+            drained_items = self._drain_activities()
+            drained = bool(drained_items)
+            version = self.slot.version
+            result = await self._read_cycle(version)
+            if self.manager.closing:
+                return
+            if self.manager.slots.get(self.record.conversation_id) is not self.slot:
+                return
+            if self._source_error:
+                raise RuntimeError("activity source failed")
+            if self.slot.version != version:
+                boundary = self.state.last_step
+                if isinstance(result, dict):
+                    candidate = result.get("candidate")
+                    if isinstance(candidate, ObservationState):
+                        boundary = candidate.last_step
+                if self._staged_stops:
+                    self._staged_stops = [
+                        (item, boundary if item_boundary is None else item_boundary)
+                        for item, item_boundary in self._staged_stops
+                    ]
+                self._drain_activities(explicit_boundary=boundary)
+                continue
+            if result is None:
+                continue
+            cand: ObservationState = result["candidate"]
+            run_state = result["run_state"]
+            fresh_idle = result["fresh_idle"]
+            stale = result["stale"]
+            target_error = result.get("target_error")
+            rows_new = result["rows_new"]
+            verified_target = result.get("verified_target")
+            witness_snapshot = result.get("full_witnesses", ())
+            if stale:
+                verified_target = None
+
+            facts = cand.evidence
+            budget_failed = bool(
+                facts.reply_step is not None and facts.reply_text is not None
+                and not self.manager.result_budget_ok(
+                    self.record.task_id,
+                    len(facts.reply_text.encode("utf-8"))))
+            stamp = self._stamp(cand, run_state, fresh_idle, budget_failed)
+            if stamp != self.last_stamp:
+                self.last_stamp = stamp
+                self.retries_done = 0
+                self.retry_at = None
+                self.poll_count = 0
+                if drained:
+                    self.poll_count = 0
+            receipt_pending = (self.record.delivery is None
+                               and self.record.state not in TERMINAL_TASK_STATES)
+            if self.retry_at is not None and self.clock() >= self.retry_at:
+                self.retries_done += 1
+                self.retry_at = None
+
+            policy = DecisionPolicy(
+                retry_budget_exhausted=self.retries_done >= MAX_MISSING_CHECKS,
+                cancel_confirmed=self.retries_done >= 1,
+                needs_input=False,
+            )
+            base_evidence = self._evidence(
+                cand, run_state=run_state, fresh_idle=fresh_idle,
+                budget_failed=budget_failed, target_error=target_error,
+                stale=stale)
+            decision = decide(base_evidence, policy)
+
+            target_failed = bool(
+                target_error and not receipt_pending and not stale
+                and self.record.state not in TERMINAL_TASK_STATES)
+            conflict_target = bool(base_evidence.target_mismatch or target_failed)
+            history_invalid = bool(cand.history_changed or facts.history_changed)
+            if stale:
+                observed_models = list(self.record.observed_models)
+            else:
+                observed_models = ([] if (receipt_pending or conflict_target or history_invalid)
+                                   else self._observed_models(cand))
+            actual_model = self.record.actual_model if stale else None
+            if (not receipt_pending and not stale and not conflict_target
+                    and not history_invalid
+                    and facts.reply_step is not None
+                    and facts.input_step is not None
+                    and facts.reply_step == cand.last_step
+                    and not facts.ambiguous_input):
+                actual_model = facts.reply_model
+            warnings = [w for w in self.record.warnings if w != "model_mismatch"]
+            if (actual_model is not None and self.record.requested_model
+                    and actual_model != self.record.requested_model):
+                warnings.append("model_mismatch")
+
+            result_text = None
+            reply_step = None
+            if decision.state == "completed":
+                if (decision.candidate_reply_step is not None
+                        and decision.candidate_reply_step == facts.reply_step
+                        and facts.reply_text is not None):
+                    result_text = facts.reply_text
+                    reply_step = decision.candidate_reply_step
+            release = bool(decision.release_slot)
+            published_input_step = (None if (
+                conflict_target or facts.ambiguous_input or history_invalid)
+                else facts.input_step)
+            needs_commit = (
+                release
+                or decision.state != self.record.state
+                or decision.reason != self.record.reason
+                or decision.delivery != self.record.delivery
+                or (published_input_step is not None
+                    and self.record.input_step != published_input_step)
+                or actual_model != self.record.actual_model
+                or observed_models != self.record.observed_models
+                or warnings != self.record.warnings
+                or self.record.pending_background != len(facts.pending)
+                or (verified_target is not None and self.record.project_id is None)
+                or self.slot.background != set(facts.pending)
+                or self.slot.last_notice_step != facts.last_notice_step
+                or self.slot.activity != decision.activity
+                or self.record.run_state != run_state
+                or self.record.stale != stale
+                or self.state.execution_generation != cand.execution_generation
+                or tuple(self.state.stops) != tuple(cand.stops)
+                or rows_new
+            )
+            self.state = cand
+            self._staged_stops = []
+            clear_boundary = None
+            if (release and decision.activity == "clear"
+                    and isinstance(cand.cursor, TranscriptCursor)):
+                clear_boundary = ClearWitness(
+                    conversation_id=self.record.conversation_id,
+                    project_id=self.record.project_id,
+                    environment_id=self.record.environment_id,
+                    cursor=cand.cursor,
+                    full_witnesses=tuple(witness_snapshot or ()),
+                    ending=decision.reason or decision.state,
+                )
+            if needs_commit:
+                actual_field = (
+                    actual_model if (
+                        actual_model is not None
+                        or decision.state in ("completed", "canceled", "failed",
+                                              "uncertain"))
+                    else KEEP)
+                commit = ObservationCommit(
+                    state=decision.state,
+                    reason=decision.reason,
+                    activity=decision.activity,
+                    delivery=decision.delivery,
+                    input_step=(published_input_step
+                                if published_input_step is not None
+                                else KEEP),
+                    reply_step=reply_step if reply_step is not None else KEEP,
+                    result_text=result_text if result_text is not None else KEEP,
+                    observed_models=tuple(observed_models),
+                    actual_model=actual_field,
+                    warnings=tuple(warnings),
+                    pending_background=len(facts.pending),
+                    verified_target=(verified_target
+                                     if verified_target is not None else KEEP),
+                    background=frozenset(facts.pending),
+                    last_notice_step=facts.last_notice_step,
+                    run_state=(run_state if run_state is not None else KEEP),
+                    stale=bool(stale),
+                    release=release,
+                    clear_witness=(clear_boundary
+                                   if clear_boundary is not None else KEEP),
+                )
+                self.manager.commit_observation(self.record, self.slot, commit)
+            if release:
+                return
+            if decision.recheck == RECHECK_STOP:
+                return
+
+            now = self.clock()
+            if decision.recheck == RECHECK_MISSING:
+                if self.retry_at is None:
+                    index = min(self.retries_done, len(self.backoff) - 1)
+                    self.retry_at = now + self.backoff[index]
+            elif decision.recheck == RECHECK_CANCEL:
+                if self.retry_at is None:
+                    self.retry_at = now + self.backoff[0]
+            else:
+                self.retry_at = None
+            if self.retry_at is not None:
+                deadline = self.retry_at
+            elif decision.recheck == RECHECK_UNKNOWN:
+                deadline = now + self.backoff[-1]
+            else:
+                index = min(self.poll_count, len(self.backoff) - 1)
+                deadline = now + self.backoff[index]
+            outcome = await self._wait_change(deadline)
+            if outcome == "time":
+                if self.retry_at is None:
+                    self.poll_count += 1
+            else:
+                self.poll_count = 0
+
+    async def run(self) -> None:
+        pump = asyncio.create_task(
+            self._pump_source(), name=f"activity-{self.record.conversation_id}")
+        try:
+            await self._loop()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.error("observation failed code=internal_error")
+            try:
+                self.manager.fail_observation(self.record, self.slot)
+            except Exception:
+                LOGGER.error("observation failure commit code=internal_error")
+        finally:
+            if not pump.done():
+                pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)

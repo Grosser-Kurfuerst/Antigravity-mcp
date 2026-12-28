@@ -22,7 +22,8 @@ from helpers import (
 
 import hook
 import ipc
-from observer import Activity, EVENT_GAP, StopInbox
+from decision import Activity, EVENT_GAP
+from observer import StopInbox
 
 
 def stop_payload(cid="c1", fully_idle=False, reason="NO_TOOL_CALL",

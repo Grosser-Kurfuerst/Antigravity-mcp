@@ -53,7 +53,7 @@ from helpers import (
 )
 import agentapi
 import conversations
-import observation
+import tasks as tasks_module
 import sidecar
 import tasks
 
@@ -723,7 +723,7 @@ class RegressionCaseTests(unittest.IsolatedAsyncioTestCase):
 
                     h.app.manager.attach_waiter = attach
                     waiter = asyncio.create_task(
-                        observation.wait_task(h.app.manager, task_id, 30))
+                        tasks.wait_task(h.app.manager, task_id, 30))
                     await asyncio.wait_for(attached.wait(), 5.0)
                     self.assertTrue(any(slot.waiters
                                         for slot in h.app.manager.slots.values()))
@@ -751,7 +751,7 @@ class RegressionCaseTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(started["delivery"], "accepted")
                     h.app.shutdown()
                     with self.assertRaises(tasks.TaskError) as ctx:
-                        await observation.wait_task(h.app.manager, task_id, 0)
+                        await tasks.wait_task(h.app.manager, task_id, 0)
                     self.assertEqual(ctx.exception.code, "unavailable")
                     self.assertEqual(h.app.manager._orphan_waiters, {})
                     self.assertTrue(all(not slot.waiters
@@ -2209,7 +2209,7 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
         manager.attach_waiter = attach
         waiter = asyncio.create_task(
-            observation.wait_task(manager, task_id, 30))
+            tasks.wait_task(manager, task_id, 30))
         await asyncio.wait_for(attached.wait(), 2.0)
         self.assertIn(task_id, manager._orphan_waiters)
         manager.shutdown()
@@ -2218,7 +2218,7 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.code, "unavailable")
         self.assertEqual(manager._orphan_waiters, {})
         with self.assertRaises(tasks.TaskError):
-            await observation.wait_task(manager, task_id, 0)
+            await tasks.wait_task(manager, task_id, 0)
 
     # ---------- §3.5 F10 快照契约矩阵 ----------
     async def test_f10_noncompleted_snapshot_contract_matrix(self):

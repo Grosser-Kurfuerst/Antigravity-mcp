@@ -13,11 +13,11 @@ from helpers import (MockUpstream, isolated_env, read_recorded_args, run_cli,
                      write_project_config, write_transcript)
 
 import conversations
-import observation
+import observer
 import sidecar
 import transcript
 from hook import Stop
-from observer import Activity, Evidence, decide
+from decision import Activity, Evidence, DecisionPolicy, decide
 
 
 def req(number: int) -> str:
@@ -79,6 +79,14 @@ def overwrite_rows(home, cid, rows, full_rows=None):
 
 
 class DecideTests(unittest.TestCase):
+    @staticmethod
+    def exhausted(evidence):
+        return decide(evidence, DecisionPolicy(retry_budget_exhausted=True))
+
+    @staticmethod
+    def unconfirmed(evidence):
+        return decide(evidence, DecisionPolicy(cancel_confirmed=False))
+
     def test_normal_candidate_missing_and_unknown_reasons(self):
         base = dict(
             delivery="accepted", input_step=0, run_state="RUN_STATE_IDLE",
@@ -94,8 +102,8 @@ class DecideTests(unittest.TestCase):
         missing_reply = decide(Evidence(**(base | {"reply_step": None})))
         self.assertEqual(missing_reply.state, "verifying")
         self.assertIsNone(missing_reply.candidate_reply_step)
-        missing_reply_ex = decide(Evidence(**(base | {
-            "reply_step": None, "retry_budget_exhausted": True})))
+        missing_reply_ex = self.exhausted(Evidence(**(base | {
+            "reply_step": None})))
         self.assertEqual((missing_reply_ex.state, missing_reply_ex.reason),
                          ("uncertain", "result_incomplete"))
 
@@ -103,16 +111,16 @@ class DecideTests(unittest.TestCase):
             activity = Activity(True, reason)
             first = decide(Evidence(**(base | {"stops": (activity,)})))
             self.assertEqual(first.state, "verifying")
-            final = decide(Evidence(**(base | {
-                "stops": (activity,), "retry_budget_exhausted": True})))
+            final = self.exhausted(Evidence(**(base | {
+                "stops": (activity,)})))
             self.assertEqual((final.state, final.reason),
                              ("uncertain", "unknown_termination"))
             self.assertIsNone(final.candidate_reply_step)
 
         no_stop = decide(Evidence(**(base | {"stops": ()})))
         self.assertEqual(no_stop.state, "verifying")
-        no_stop_ex = decide(Evidence(**(base | {
-            "stops": (), "retry_budget_exhausted": True})))
+        no_stop_ex = self.exhausted(Evidence(**(base | {
+            "stops": ()})))
         self.assertEqual((no_stop_ex.state, no_stop_ex.reason),
                          ("uncertain", "missing_stop"))
 
@@ -158,7 +166,8 @@ class DecideTests(unittest.TestCase):
         self.assertEqual((unknown_bg.state, unknown_bg.reason),
                          ("uncertain", "activity_unknown"))
 
-        needs = decide(Evidence(**(base | {"needs_input": True, "run_state": "RUN_STATE_RUNNING"})))
+        needs = decide(Evidence(**(base | {"run_state": "RUN_STATE_RUNNING"})),
+                       DecisionPolicy(needs_input=True))
         self.assertEqual(needs.state, "needs_input")
 
     def test_conflicts_input_states_and_cancel_step(self):
@@ -188,23 +197,20 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(dispatching.state, "dispatching")
         accepted = decide(Evidence(delivery="accepted"))
         self.assertEqual(accepted.state, "accepted")
-        accepted_ex = decide(Evidence(delivery="accepted", retry_budget_exhausted=True))
+        accepted_ex = self.exhausted(Evidence(delivery="accepted"))
         self.assertEqual((accepted_ex.state, accepted_ex.reason),
                          ("uncertain", "input_unverified"))
-        created = decide(Evidence(delivery="created_only", reason=None,
-                                  retry_budget_exhausted=True))
+        created = self.exhausted(Evidence(delivery="created_only", reason=None))
         self.assertEqual((created.state, created.reason),
                          ("uncertain", "input_unverified"))
         unknown = decide(Evidence(delivery="unknown", reason="timeout"))
         self.assertEqual((unknown.state, unknown.reason), ("uncertain", "timeout"))
 
-        cancel_unconfirmed = decide(Evidence(
-            delivery="accepted", input_step=0, canceled_step=1,
-            cancel_confirmed=False, **idle))
+        cancel_unconfirmed = self.unconfirmed(Evidence(
+            delivery="accepted", input_step=0, canceled_step=1, **idle))
         self.assertEqual(cancel_unconfirmed.state, "verifying")
         cancel_confirmed = decide(Evidence(
-            delivery="accepted", input_step=0, canceled_step=1,
-            cancel_confirmed=True, **idle))
+            delivery="accepted", input_step=0, canceled_step=1, **idle))
         self.assertEqual((cancel_confirmed.state, cancel_confirmed.reason),
                          ("canceled", "canceled_step"))
         continued = decide(Evidence(
@@ -231,7 +237,7 @@ class DecideTests(unittest.TestCase):
 class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
     def make_app(self, home, cid="c1", *, send_receipt=None, send_gate=None,
                  get_conversation=None, start_receipt=None, limits=None,
-                 transcript_reader=None):
+                 transcript_reader=None, activity_source=None):
         async def fake_create(project_id, prompt, *, environment_id, title, model):
             if start_receipt is not None:
                 return await start_receipt(project_id, prompt)
@@ -255,6 +261,8 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
         options = {}
         if transcript_reader is not None:
             options["transcript_reader"] = transcript_reader
+        if activity_source is not None:
+            options["activity_source_factory"] = lambda record, slot, inbox: activity_source
         return sidecar.Sidecar(
             instance_id="a" * 32, create_conversation=fake_create,
             get_conversation=fake_get, send_message=fake_send, limits=limits,
@@ -317,7 +325,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                  "status": "DONE", "model": "gemini-4-neon-high", "content": "全部通过"},
             ]
             write_transcript(home, "c1", augmented[:4])  # 步骤 0..3 已落盘
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     app = self.make_app(home)
                     started = await app.dispatch("start", {
@@ -362,7 +370,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
             write_transcript(home, "c1", [input_row(0, "运行测试")])
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     app = self.make_app(home)
                     started = await app.dispatch("start", {
@@ -616,24 +624,23 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(pending_wait["wait_outcome"], "timeout")
                         self.assertEqual(pending_wait["state"], "dispatching")
 
-                        with mock.patch.object(observation, "WAIT_POLL", 5.0):
-                            waiter = asyncio.create_task(app.dispatch("wait", {
-                                "task_id": task_id, "timeout_seconds": 30}, req(3)))
-                            waiter_loop = time.monotonic() + 2
-                            while (not app.manager.slots["c1"].waiters
-                                   and time.monotonic() < waiter_loop):
-                                await asyncio.sleep(0.005)
-                            self.assertTrue(app.manager.slots["c1"].waiters)
-                            send_gate.set()
-                            data = await send_task
-                            self.assertEqual(data["delivery"], "unknown")
-                            self.assertEqual((data["state"], data["reason"]),
-                                             ("uncertain", "target_mismatch"))
-                            self.assertNotIn("result", data)
-                            self.assertNotIn("input_step", data)
-                            self.assertNotIn("reply_step", data)
-                            self.assertEqual(data["observed_models"], [])
-                            waited = await asyncio.wait_for(waiter, 2)
+                        waiter = asyncio.create_task(app.dispatch("wait", {
+                            "task_id": task_id, "timeout_seconds": 30}, req(3)))
+                        waiter_loop = time.monotonic() + 2
+                        while (not app.manager.slots["c1"].waiters
+                               and time.monotonic() < waiter_loop):
+                            await asyncio.sleep(0.005)
+                        self.assertTrue(app.manager.slots["c1"].waiters)
+                        send_gate.set()
+                        data = await send_task
+                        self.assertEqual(data["delivery"], "unknown")
+                        self.assertEqual((data["state"], data["reason"]),
+                                         ("uncertain", "target_mismatch"))
+                        self.assertNotIn("result", data)
+                        self.assertNotIn("input_step", data)
+                        self.assertNotIn("reply_step", data)
+                        self.assertEqual(data["observed_models"], [])
+                        waited = await asyncio.wait_for(waiter, 2)
                         self.assertEqual(waited["wait_outcome"], "uncertain")
                         self.assertEqual(waited["delivery"], "unknown")
                         self.assertEqual((waited["state"], waited["reason"]),
@@ -705,7 +712,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     # 首个输入不匹配：不得跳过并认领后面同文输入，也不升级投递。
                     app = self.make_app(home, cid="c2")
@@ -777,7 +784,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
             write_project_config(home, "p1.json", cfg())
             rows = sample_rows()
             write_transcript(home, "c1", rows[:4])
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     app = self.make_app(home)
                     started = await app.dispatch("start", {
@@ -829,8 +836,16 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     # 上一条人工轮次未被错误关联；这里只验证新任务已独立受理。
                     self.assertEqual(waited["state"], "completed")
 
-                    # 只给 Activity(True, None) 不得成功。
-                    app2 = self.make_app(home, cid="c2")
+                    # 只给 Activity(True, None) 不得成功；替代来源只实现 next_activity。
+                    class OnlySource:
+                        def __init__(self):
+                            self.queue = asyncio.Queue()
+
+                        async def next_activity(self):
+                            return await self.queue.get()
+
+                    source = OnlySource()
+                    app2 = self.make_app(home, cid="c2", activity_source=source)
                     write_transcript(home, "c2", [
                         input_row(0, "只有空原因"), reply_row(1, "不能交付")])
                     task2 = await app2.dispatch("start", {
@@ -838,9 +853,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                         "prompt": "只有空原因"}, req(5))
                     await self.wait_for(
                         app2, task2["task_id"], lambda d: d.get("input_step") == 0)
-                    app2.inboxes["c2"]._pending.append(Activity(True, None))
-                    app2.inboxes["c2"]._ready.set()
-                    app2.manager.notify_stop("c2", app2.inboxes["c2"])
+                    await source.queue.put(Activity(True, None))
                     state2 = await self.wait_for(
                         app2, task2["task_id"],
                         lambda d: d["reason"] == "unknown_termination")
@@ -853,7 +866,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
             write_transcript(home, "c1", [input_row(0, "新后台")])
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     app = self.make_app(home)
                     task = await app.dispatch("start", {
@@ -922,7 +935,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                 send_calls.append((cid, prompt))
                 return conversations.WriteReceipt("accepted", cid, None, True)
 
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     app = sidecar.Sidecar(
                         instance_id="a" * 32, get_conversation=fake_get,
@@ -996,7 +1009,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
             write_project_config(home, "p1.json", cfg())
             write_transcript(home, "c1", [
                 input_row(0, "超限"), reply_row(1, "123456")])
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     from tasks import Limits
                     app = self.make_app(home, limits=Limits(max_result_bytes=5))
@@ -1018,7 +1031,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home):
                     app = self.make_app(home, cid="c1")
                     write_transcript(home, "c1", sample_rows()[:2])
@@ -1117,7 +1130,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
             home = Path(td)
             write_project_config(home, "p1.json", cfg())
             token = "secret-token-sensitive"
-            with mock.patch.object(observation, "BACKOFF", (0.01,) * 5):
+            with mock.patch.object(observer, "BACKOFF", (0.01,) * 5):
                 with isolated_env(home, {"ANTIGRAVITY_CSRF_TOKEN": token}):
                     app = self.make_app(home, cid="c1")
                     write_transcript(home, "c1", [

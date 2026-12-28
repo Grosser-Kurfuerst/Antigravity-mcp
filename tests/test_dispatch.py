@@ -32,7 +32,7 @@ import ipc
 import sidecar
 import tasks
 from hook import Stop
-from observer import Activity
+from decision import Activity
 from transcript import Baseline, TranscriptError
 
 

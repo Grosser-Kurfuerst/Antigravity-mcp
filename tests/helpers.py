@@ -618,6 +618,8 @@ def append_full_rows(home: Path, cid: str, rows: list[dict]) -> None:
 class ControlledClock:
     def __init__(self, start: float = 1000.0):
         self.value = float(start)
+        self._listeners: set = set()
+        self.subscribe_calls = 0
 
     def __call__(self) -> float:
         return self.value
@@ -625,14 +627,34 @@ class ControlledClock:
     def now(self) -> float:
         return self.value
 
+    def subscribe(self, callback):
+        self.subscribe_calls += 1
+        self._listeners.add(callback)
+        return callback
+
+    def listener_count(self) -> int:
+        return len(self._listeners)
+
+    def unsubscribe(self, token) -> None:
+        self._listeners.discard(token)
+
+    def _notify(self) -> None:
+        for callback in list(self._listeners):
+            try:
+                callback()
+            except Exception:
+                pass
+
     def set_at_least(self, value: float) -> None:
         if value > self.value:
             self.value = float(value)
+            self._notify()
 
     def advance(self, seconds: float) -> None:
         if seconds < 0:
             raise ValueError("seconds must be non-negative")
         self.value += seconds
+        self._notify()
 
 
 class ReplayHarness:
@@ -643,9 +665,9 @@ class ReplayHarness:
                  agentapi_response: str = '{"response":{"sendMessage":{}}}',
                  initial_rows: list[dict] | None = None,
                  initial_full: list[dict] | None = None,
-                 clock: ControlledClock | None = None, limits=None):
+                 clock: ControlledClock | None = None, limits=None,
+                 activity_source_factory=None):
         import conversations
-        import observation
         import sidecar
         import transcript
 
@@ -681,6 +703,7 @@ class ReplayHarness:
         self.observer_tasks: list[asyncio.Task] = []
         self._stop_ns = 0
         self._rid = 0
+        self._activity_source_factory = activity_source_factory
         self._closed = False
         self._change_event = asyncio.Event()
         owner = self
@@ -742,15 +765,17 @@ class ReplayHarness:
                 self.run_state, ()))
 
     def _observer_factory(self, record, slot, inbox):
-        import observation
+        import observer
         try:
             reader = self.app._reader_factory(record.conversation_id)
         except Exception:
             return None
         if not callable(getattr(reader, "refresh", None)):
             return None
-        obs = observation.Observation(
-            self.app.manager, record, slot, inbox, reader, self.app._get,
+        source = (inbox if self._activity_source_factory is None
+                  else self._activity_source_factory(record, slot, inbox))
+        obs = observer.Observation(
+            self.app.manager, record, slot, source, reader, self.app._get,
             read_semaphore=self.app._read_semaphore)
         self.observations.append(obs)
         self.current_obs = obs
@@ -779,15 +804,18 @@ class ReplayHarness:
         return task
 
     def _wrap_manager(self):
+        import tasks
         manager = self.app.manager
         original_commit = manager.commit_observation
         original_release = manager.release_slot
 
-        def commit_wrapper(*args, **kwargs):
-            record = args[0]
-            entry = dict(kwargs)
+        def commit_wrapper(record, slot, commit):
+            entry = {
+                key: ("KEEP" if value is tasks.KEEP else value)
+                for key, value in commit.__dict__.items()
+            }
             entry["task_id"] = record.task_id
-            result = original_commit(*args, **kwargs)
+            result = original_commit(record, slot, commit)
             entry["after"] = {
                 "state": record.state,
                 "reason": record.reason,

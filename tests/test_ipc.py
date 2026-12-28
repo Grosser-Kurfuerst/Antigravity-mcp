@@ -27,7 +27,8 @@ import conversations
 import ipc
 import sidecar
 from hook import Stop
-from observer import Activity, StopInbox
+from decision import Activity
+from observer import StopInbox
 
 
 def make_socket_file(path: Path, mode: int = 0o600) -> socket.socket:

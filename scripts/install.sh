@@ -51,11 +51,12 @@ WHITELIST_PLUGIN = [
     "agentapi.py",
     "cli.py",
     "conversations.py",
+    "decision.py",
+    "evidence.py",
     "files.py",
     "hook.py",
     "ipc.py",
     "limits.py",
-    "observation.py",
     "observer.py",
     "privacy.py",
     "sidecar.py",
@@ -66,6 +67,15 @@ WHITELIST_PLUGIN = [
     "hooks.json",
     "sidecars/bridge/sidecar.json",
 ]
+# 仅接受代码中显式列出的完整历史布局，不接受任意子集、并集或清单自报路径。
+WHITELIST_BASELINE = frozenset(
+    (set(WHITELIST_PLUGIN) - {"decision.py", "evidence.py"}) | {"observation.py"}
+)
+WHITELIST_R2 = frozenset(WHITELIST_PLUGIN)
+KNOWN_LAYOUTS = {
+    "baseline": WHITELIST_BASELINE,
+    "r2": WHITELIST_R2,
+}
 MANIFESTS = ("plugin.json", "hooks.json", "sidecars/bridge/sidecar.json")
 
 
@@ -317,16 +327,23 @@ def parse_manifest(manifest_path: Path) -> dict:
     wrapper_digest = wrapper.get("sha256")
     if not isinstance(wrapper_digest, str) or SHA256_RE.fullmatch(wrapper_digest) is None:
         fail("安装文件清单包装入口无效。")
-    if set(files) != WHITELIST_SET:
+    files_set = set(files)
+    layout = None
+    for name, expected in KNOWN_LAYOUTS.items():
+        if files_set == expected:
+            layout = name
+            break
+    if layout is None:
         fail("安装文件清单包含额外或缺失文件，拒绝操作。")
     cleaned: dict[str, str] = {}
     for rel, digest in files.items():
-        if (not isinstance(rel, str) or rel not in WHITELIST_SET
+        if (not isinstance(rel, str) or rel not in KNOWN_LAYOUTS[layout]
                 or not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None):
             fail("安装文件清单包含无效路径或摘要。")
         cleaned[rel] = digest
     return {"files": cleaned, "wrapper": {"relative": ".local/bin/agy-bridge",
-                                           "sha256": wrapper_digest}}
+                                           "sha256": wrapper_digest},
+            "layout": layout}
 
 
 def verify_plugin_file_disabled(plugin_dir: Path) -> None:
