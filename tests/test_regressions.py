@@ -14,6 +14,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1032,6 +1033,77 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                             done = await h.status(task_id)
                             self.assertEqual(done["state"], "completed")
                             self.assertEqual(done["result"]["text"], "新工具后的结果")
+                        else:
+                            state = await h.status(task_id)
+                            self.assertEqual((state["state"], state["reason"]),
+                                             ("uncertain", "ambiguous_input"))
+                            self.assert_no_reply_fields(state)
+                            self.assertIn("c1", h.app.manager.slots)
+                            self.assertNotEqual(
+                                (await h.session_status("c1"))["activity"], "clear")
+                            await h.stop(fully_idle=True)
+                            await h.sync(task_id)
+                            self.assertNotIn("c1", h.app.manager.slots)
+                            final = await h.status(task_id)
+                            self.assertEqual((final["state"], final["reason"]),
+                                             ("uncertain", "ambiguous_input"))
+                            self.assert_no_reply_fields(final)
+
+    async def test_stop_during_refresh_thread_does_not_validate_same_cycle_rows(self):
+        for mode in ("tool", "interjection"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                with isolated_env(home), backoff():
+                    async with ReplayHarness(home) as h:
+                        task_id = await self._start_task(h, "刷新线程旧Stop")
+                        append_main_rows(home, "c1", [make_user_input(0, "刷新线程旧Stop")])
+                        append_full_rows(home, "c1", [make_user_input(0, "刷新线程旧Stop")])
+                        await h.sync(task_id)
+                        entered = threading.Event()
+                        release = threading.Event()
+                        first = [True]
+                        original_refresh = h.current_obs.reader.refresh
+
+                        def gated_refresh(cursor=None):
+                            if first[0]:
+                                first[0] = False
+                                entered.set()
+                                release.wait(timeout=2.0)
+                            return original_refresh(cursor)
+
+                        h.current_obs.reader.refresh = gated_refresh
+                        check = asyncio.create_task(h.status(task_id))
+                        for _ in range(400):
+                            if entered.is_set():
+                                break
+                            await asyncio.sleep(0.005)
+                        self.assertTrue(entered.is_set(), "观察器未进入刷新读取")
+                        # Stop 在 refresh 线程读取前到达；随后写入的新轮记录在同一次
+                        # 读取与版本冲突候选里出现，必须使这个旧 Stop 失效。
+                        await h.stop(fully_idle=True)
+                        if mode == "tool":
+                            rows = [make_tool_planner(1), make_foreground_done(2),
+                                    make_reply(3, "刷新后新结果")]
+                        else:
+                            rows = [make_user_input(1, "刷新中人工插话"),
+                                    make_reply(2, "刷新中人工回复")]
+                        append_main_rows(home, "c1", rows)
+                        append_full_rows(home, "c1", rows)
+                        release.set()
+                        await asyncio.wait_for(check, 2.0)
+                        await h.sync(task_id)
+                        if mode == "tool":
+                            missing = await h.finish_budget(task_id)
+                            self.assertEqual(
+                                (missing["state"], missing["reason"]),
+                                ("uncertain", "missing_stop"))
+                            self.assert_no_reply_fields(missing)
+                            self.assertIn("c1", h.app.manager.slots)
+                            await h.stop(fully_idle=True)
+                            await h.sync(task_id)
+                            done = await h.status(task_id)
+                            self.assertEqual(done["state"], "completed")
+                            self.assertEqual(done["result"]["text"], "刷新后新结果")
                         else:
                             state = await h.status(task_id)
                             self.assertEqual((state["state"], state["reason"]),

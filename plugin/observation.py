@@ -338,8 +338,10 @@ class Observation:
                 if not matches:
                     # 收到 Stop 后主记录又变化：仅当变化包含工具/插话/后台/取消等
                     # 新活动时才失效旧 Stop；同轮迟到正文仍可由真实 Stop 结算。
-                    old_step = (boundary if explicit
-                                else (base_step if base_step is not None else cand.last_step))
+                    # 冲突重放时不能把校验边界抬到候选末步骤，否则同一轮读取到的
+                    # 新记录无法使更早的 Stop 失效。
+                    old_step = (base_step if base_step is not None
+                                else (boundary if explicit else cand.last_step))
                     if self._rows_invalidate_stop_after(rows or [], old_step):
                         continue
             else:
@@ -739,16 +741,6 @@ class Observation:
                 cand.target_mismatch = True
             elif unverified_start:
                 verified_target = (conv_project, conv_env)
-        # 会话元数据异步读取期间记录若变化，同样丢弃候选。
-        if (result is not None and not cand.transcript_missing
-                and isinstance(cand.cursor, TranscriptCursor)
-                and getattr(self.reader, "verify_cursor", None) is not None):
-            try:
-                verified = await self._reader_call("verify_cursor", cand.cursor)
-            except Exception:
-                verified = False
-            if not verified:
-                return None
         if run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
             if cand.observed_idle and cand.tool_after_stop and cand.stops:
                 self._invalidate_stops(cand)
@@ -772,6 +764,16 @@ class Observation:
         if not await self._verify_full_witnesses(
                 current_witnesses, tuple(cand.full_witnesses)):
             self._discard_full_candidate(cand)
+        # 全文复核完成后再做最后一次主记录末端校验；其后到提交之间不再 await。
+        if (result is not None and not cand.transcript_missing
+                and isinstance(cand.cursor, TranscriptCursor)
+                and getattr(self.reader, "verify_cursor", None) is not None):
+            try:
+                verified = await self._reader_call("verify_cursor", cand.cursor)
+            except Exception:
+                verified = False
+            if not verified:
+                return None
         return {
             "candidate": cand,
             "run_state": run_state,
