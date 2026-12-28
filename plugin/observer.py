@@ -353,8 +353,9 @@ class Observation:
     @staticmethod
     def _rows_invalidate_stop_after(rows: list[dict], boundary: int | None,
                                     row_invalidation: tuple[int | None, bool] | None) -> bool:
-        max_step, unbounded = row_invalidation or (None, False)
-        if unbounded:
+        # (最大失效步骤, 是否因行结构异常无条件失效)
+        max_step, always_invalidate = row_invalidation or (None, False)
+        if always_invalidate:
             return True
         if not isinstance(boundary, int):
             return bool(rows)
@@ -481,7 +482,7 @@ class Observation:
                         or transition.stop_invalidation_step > max_invalidation):
                     max_invalidation = transition.stop_invalidation_step
             event = transition.event
-            if event is not None and event.kind in ("reply_tool", "canceled"):
+            if event is not None and event.kind == "reply_tool":
                 if max_invalidation is None or item.step > max_invalidation:
                     max_invalidation = item.step
             self._apply_transition(cand, transition)

@@ -442,7 +442,7 @@ class EvidenceState:
 
     def _input_event(self, idx: int, content: str, *, seen_before: bool,
                      from_full: bool = False,
-                     main_row: dict | None = None) -> tuple[StepTransition, int | None]:
+                     main_row: dict | None = None) -> StepTransition:
         raw = extract_user_request(content)
         if raw is None:
             if self.ownership:
@@ -450,10 +450,10 @@ class EvidenceState:
                                  activity_kind=True)
                 self.events[idx] = event
                 self._recompute()
-                return StepTransition(event=event, stop_invalidation_step=idx), idx
+                return StepTransition(event=event, stop_invalidation_step=idx)
             self.history_changed = True
             self._recompute()
-            return StepTransition(), None
+            return StepTransition()
         if not self.ownership:
             event = RowEvent(
                 idx, "input", input_status="valid",
@@ -461,7 +461,7 @@ class EvidenceState:
                 activity_kind=True)
             self.events[idx] = event
             self._recompute()
-            return StepTransition(event=event), None
+            return StepTransition(event=event)
         try:
             matched = bool(self.input_matcher(raw))
         except Exception:
@@ -476,11 +476,11 @@ class EvidenceState:
         self.events[idx] = event
         self._recompute()
         stop_invalidation = idx if (not matched or seen_before) else None
-        return StepTransition(event=event, stop_invalidation_step=stop_invalidation), stop_invalidation
+        return StepTransition(event=event, stop_invalidation_step=stop_invalidation)
 
     def _background_event(self, idx: int, content: str | None, *,
                           from_full: bool = False,
-                          main_row: dict | None = None) -> tuple[StepTransition, int | None]:
+                          main_row: dict | None = None) -> StepTransition:
         task_id = background_task_id(content, self.cid, idx) if content is not None else None
         if task_id is None:
             event = RowEvent(
@@ -491,7 +491,7 @@ class EvidenceState:
             self.events[idx] = event
             self._recompute()
             # 无法核实任务 ID 的后台启动同样属于新执行证据，保守使旧 Stop 失效。
-            return StepTransition(event=event, stop_invalidation_step=idx), idx
+            return StepTransition(event=event, stop_invalidation_step=idx)
         event = RowEvent(
             idx, "background_start", task_id=task_id,
             model_values=tuple(self.model_by_step.get(idx, ())),
@@ -499,7 +499,7 @@ class EvidenceState:
             activity_kind=True)
         self.events[idx] = event
         self._recompute()
-        return StepTransition(event=event, stop_invalidation_step=idx), idx
+        return StepTransition(event=event, stop_invalidation_step=idx)
 
     def _notice_event(self, idx: int, content: str | None, *,
                       from_full: bool = False,
@@ -594,9 +594,8 @@ class EvidenceState:
             if code == "resource_limit":
                 self.sticky_resource_limit = True
             self.background_unresolved[idx] = dict(row)
-            transition, _ = self._background_event(
+            return self._background_event(
                 idx, None, from_full=True, main_row=dict(row))
-            return transition
         if kind == "SYSTEM_MESSAGE" and source == "SYSTEM" and status == "DONE":
             if code == "resource_limit":
                 self.sticky_resource_limit = True
@@ -702,14 +701,12 @@ class EvidenceState:
                 and event.input_status != "shape_invalid"
                 for step, event in self.events.items() if step < idx
             )
-            transition, _ = self._input_event(
+            return self._input_event(
                 idx, content, seen_before=seen_before, from_full=from_full,
                 main_row=main_row)
-            return transition
         if kind == "GENERIC" and status == "RUNNING":
-            transition, _ = self._background_event(
+            return self._background_event(
                 idx, content, from_full=from_full, main_row=main_row)
-            return transition
         if kind == "SYSTEM_MESSAGE" and source == "SYSTEM" and status == "DONE":
             return self._notice_event(idx, content, from_full=from_full,
                                       main_row=main_row)
@@ -797,10 +794,9 @@ class EvidenceState:
                 and event_step < step
                 for event_step, event in self.events.items()
             )
-            transition, _ = self._input_event(
+            return self._input_event(
                 step, content, seen_before=seen_before, from_full=True,
                 main_row=main)
-            return transition
         if kind == "reply":
             main = self.reply_unresolved.pop(step, None)
             if not isinstance(main, dict):
@@ -815,9 +811,8 @@ class EvidenceState:
             main = self.background_unresolved.pop(step, None)
             if not isinstance(main, dict):
                 return StepTransition(changed=True)
-            transition, _ = self._background_event(
+            return self._background_event(
                 step, content, from_full=True, main_row=main)
-            return transition
         if kind == "notice":
             main = self.notice_unresolved.pop(step, None)
             if not isinstance(main, dict):
