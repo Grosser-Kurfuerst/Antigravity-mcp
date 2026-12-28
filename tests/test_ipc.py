@@ -413,6 +413,58 @@ class SidecarProcessTests(unittest.TestCase):
                 self.assertFalse(runtime_paths_for(home).control.exists())
                 self.assertFalse(runtime_paths_for(home).stop.exists())
 
+    def test_invalid_raw_frames_are_rejected_before_any_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            home, upstream, extra = self.start_environment(td)
+            proc = start_sidecar(home, extra)
+            try:
+                handshake = wait_sidecar_ready(home, proc)
+                before = len(upstream.requests)
+                invalid_requests = [
+                    {
+                        "version": 1, "instance_id": handshake["instance_id"],
+                        "request_id": secrets.token_hex(16), "op": "start",
+                        "args": {"project_id": "p1", "prompt": " "},
+                    },
+                    {
+                        "version": 1, "instance_id": handshake["instance_id"],
+                        "request_id": secrets.token_hex(16), "op": "send",
+                        "args": {"conversation_id": "c1", "prompt": "x",
+                                 "model": "bad model"},
+                    },
+                    {
+                        "version": 1, "instance_id": handshake["instance_id"],
+                        "request_id": secrets.token_hex(16), "op": "start",
+                        "args": {"project_id": "p1", "prompt": "x", "extra": 1},
+                    },
+                    {
+                        "version": 1, "instance_id": handshake["instance_id"],
+                        "request_id": "bad", "op": "start",
+                        "args": {"project_id": "p1", "prompt": "x"},
+                    },
+                    {
+                        "version": 1, "instance_id": "f" * 32,
+                        "request_id": secrets.token_hex(16), "op": "start",
+                        "args": {"project_id": "p1", "prompt": "x"},
+                    },
+                ]
+                for payload in invalid_requests:
+                    with self.subTest(payload=payload):
+                        sock, _ = open_control(home)
+                        try:
+                            sock.sendall(json.dumps(payload).encode("utf-8") + b"\n")
+                            response = ipc.recv_frame(sock, ipc.CONTROL_LIMIT)
+                        finally:
+                            sock.close()
+                        self.assertIs(response["ok"], False)
+                        self.assertIn(response["error"]["code"],
+                                      ("invalid_request", "protocol_mismatch"))
+                self.assertEqual(len(upstream.requests), before)
+                self.assertTrue(raw_status(home)["ok"])
+            finally:
+                stop_process(proc)
+                upstream.stop()
+
     def test_second_instance_fails_and_signal_cleanup(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
