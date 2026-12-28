@@ -30,7 +30,6 @@ from ipc import (
 )
 from observer import Observation, StopInbox
 from tasks import (
-    CursorStore,
     Limits,
     TaskError,
     TaskManager,
@@ -136,7 +135,14 @@ class Sidecar:
             observer_factory=(observer_factory if observer_factory is not None
                               else self._start_observation),
         )
-        self.cursors = CursorStore(limits=self.manager.limits, clock=self.manager.clock)
+        self.cursors = targets.CursorStore(
+            limits=self.manager.limits, clock=self.manager.clock)
+        self.targets = targets.TargetService(
+            get_conversation=self._get,
+            list_conversations=self._list,
+            store=self.cursors,
+            mark_known=self.manager.mark_known,
+        )
         self._read_semaphore = asyncio.Semaphore(limits_cfg.MAX_FILE_READS)
         self._active_controls = 0
 
@@ -249,15 +255,20 @@ class Sidecar:
         _validate_args(op, args)
 
         async def runner(task_id: str) -> dict:
-            return await self._execute(op, args, request_id, task_id)
+            try:
+                return await self._execute(op, args, request_id, task_id)
+            except targets.TargetError as exc:
+                raise SidecarError(exc.code, exc.message,
+                                   extra=exc.extra or None) from None
 
         try:
             result = await self.manager.execute(op, args, request_id, runner)
             return privacy.sanitize_data(result)
-        except TaskError as exc:
+        except (TaskError, targets.TargetError) as exc:
             if isinstance(exc, SidecarError):
                 raise
-            raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
+            raise SidecarError(exc.code, exc.message,
+                               extra=getattr(exc, "extra", None)) from None
 
     async def _execute(self, op: str, args: dict, request_id: str, task_id: str) -> dict:
         if op == "projects":
@@ -276,192 +287,11 @@ class Sidecar:
             return await self._execute_wait(args)
         raise _error("not_implemented")
 
-    async def _verify_project_via_list(self, project_id: str, environment_id: str | None, *,
-                                       first_page: ConversationPage | None = None,
-                                       page_size: int = 20,
-                                       stop_after_first: bool = True,
-                                       stop_after_page: bool = False) -> list[Conversation]:
-        page = first_page if first_page is not None else await self._list(
-            project_id, page_size, None)
-        verified: list[Conversation] = []
-        seen_tokens: set[str] = set()
-        while True:
-            for item in page.items:
-                cid = item.get("conversation_id")
-                if not _valid_id(cid):
-                    continue
-                try:
-                    conversation = await self._get(cid)
-                except SidecarError as exc:
-                    if exc.code == "upstream_unavailable":
-                        raise
-                    continue
-                if conversation.project_id != project_id:
-                    continue
-                if environment_id is not None and conversation.environment_id != environment_id:
-                    continue
-                verified.append(conversation)
-                if stop_after_first:
-                    return verified
-            if verified and stop_after_page:
-                return verified
-            token = page.next_token
-            if not isinstance(token, str) or not token or token in seen_tokens:
-                break
-            seen_tokens.add(token)
-            page = await self._list(project_id, page_size, token)
-        return verified
-
-    async def _projects_fallback(self, project_id: str) -> tuple[dict, str]:
-        verified = await self._verify_project_via_list(
-            project_id, None, page_size=20, stop_after_first=False, stop_after_page=True)
-        if not verified:
-            raise SidecarError("target_unverified")
-        environments: set[str | None] = {None}
-        for conversation in verified:
-            environments.add(conversation.environment_id)
-        env_items = [{"environment_id": None, "name": "default"}]
-        for env in sorted(env for env in environments if env is not None):
-            env_items.append({"environment_id": env, "name": ""})
-        item = {"project_id": project_id, "name": "", "environments": env_items}
-        catalog = targets.load_catalog()
-        return item, catalog.reason or "config_unavailable"
-
-    def _mark_page_known(self, page: ConversationPage) -> None:
-        for item in page.items:
-            cid = item.get("conversation_id")
-            if _valid_id(cid):
-                self.manager.mark_known(cid)
-
     async def _execute_projects(self, args: dict) -> dict:
-        project_id = args.get("project_id")
-        page_size = args.get("page_size", 20)
-        cursor = args.get("cursor")
-        if cursor is not None:
-            try:
-                return targets.projects(project_id, page_size, cursor, store=self.cursors)
-            except TaskError as exc:
-                raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
-            except targets.TargetError as exc:
-                raise SidecarError(exc.code, exc.message) from None
-        catalog = targets.load_catalog()
-        if project_id is not None:
-            if project_id in catalog.conflicts:
-                raise SidecarError("target_unverified")
-            if project_id not in catalog.items:
-                item, reason = await self._projects_fallback(project_id)
-                return {
-                    "items": [item],
-                    "coverage": "partial",
-                    "next_cursor": None,
-                    "reason": reason,
-                }
-            try:
-                return targets.projects(project_id, page_size, None,
-                                        catalog=catalog, store=self.cursors)
-            except targets.TargetError as exc:
-                raise SidecarError(exc.code, exc.message) from None
-        try:
-            return targets.projects(None, page_size, None,
-                                    catalog=catalog, store=self.cursors)
-        except targets.TargetError as exc:
-            raise SidecarError(exc.code, exc.message) from None
+        return await self.targets.projects(args)
 
     async def _execute_sessions(self, args: dict) -> dict:
-        project_id = args["project_id"]
-        page_size = args.get("page_size", 20)
-        cursor = args.get("cursor")
-        if cursor is not None:
-            try:
-                entry = self.cursors.get(cursor, "sessions", project_id, page_size)
-            except TaskError as exc:
-                raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
-            upstream_token = entry.data.get("upstream_token")
-            if not isinstance(upstream_token, str) or not upstream_token:
-                raise SidecarError("invalid_cursor")
-            reasons: list[str] = []
-            if entry.extra.get("config_project"):
-                catalog = targets.load_catalog()
-                if project_id not in catalog.items:
-                    reasons.append("project_disappeared")
-            page = await self._list(project_id, page_size, upstream_token)
-            self._mark_page_known(page)
-            if page.partial_reason:
-                reasons.append(page.partial_reason)
-            data = {
-                "items": page.items,
-                "coverage": "partial" if reasons else "complete",
-                "next_cursor": None,
-            }
-            if reasons:
-                data["reason"] = ",".join(dict.fromkeys(reasons))
-            if page.next_token:
-                data["next_cursor"] = self.cursors.create(
-                    "sessions", project_id, page_size,
-                    {"upstream_token": page.next_token},
-                    extra={"config_project": bool(entry.extra.get("config_project"))},
-                )
-            return data
-        catalog = targets.load_catalog()
-        if project_id in catalog.conflicts:
-            raise SidecarError("target_unverified")
-        config_project = project_id in catalog.items
-        if config_project:
-            try:
-                targets.verify_target(project_id, None, catalog=catalog)
-            except targets.TargetError as exc:
-                raise SidecarError(exc.code, exc.message) from None
-            page = await self._list(project_id, page_size, None)
-        else:
-            page = await self._list(project_id, page_size, None)
-            verified = await self._verify_project_via_list(
-                project_id, None, first_page=page, page_size=page_size,
-                stop_after_first=True)
-            if not verified:
-                raise SidecarError("target_unverified")
-        self._mark_page_known(page)
-        data = {
-            "items": page.items,
-            "coverage": "partial" if page.partial_reason else "complete",
-            "next_cursor": None,
-        }
-        if page.partial_reason:
-            data["reason"] = page.partial_reason
-        if page.next_token:
-            data["next_cursor"] = self.cursors.create(
-                "sessions", project_id, page_size,
-                {"upstream_token": page.next_token},
-                extra={"config_project": config_project},
-            )
-        return data
-
-    async def _resolve_project(self, project_id: str, environment_id: str | None, *,
-                               need_environment: bool) -> bool:
-        catalog = targets.load_catalog()
-        if project_id in catalog.conflicts:
-            raise SidecarError("target_unverified")
-        if project_id in catalog.items:
-            try:
-                targets.verify_target(
-                    project_id, environment_id if need_environment else None,
-                    catalog=catalog)
-            except targets.TargetError as exc:
-                raise SidecarError(exc.code, exc.message) from None
-            return True
-        verified = await self._verify_project_via_list(
-            project_id, environment_id if need_environment else None,
-            page_size=20, stop_after_first=True)
-        if not verified:
-            raise SidecarError("target_unverified")
-        return False
-
-    @staticmethod
-    def _conversation_exists_allowed(project_id: str, environment_id: str | None) -> None:
-        catalog = targets.load_catalog()
-        if project_id in catalog.conflicts:
-            raise SidecarError("target_unverified")
-        if not targets.environment_allowed(project_id, environment_id, catalog=catalog):
-            raise SidecarError("target_unverified")
+        return await self.targets.sessions(args)
 
     def _reserve(self, conversation_id: str, request_id: str):
         try:
@@ -535,7 +365,8 @@ class Sidecar:
         title = args.get("title")
         model = _expand_model(args.get("model"))
         self._ensure_write_upstream()
-        await self._resolve_project(project_id, environment_id, need_environment=True)
+        await self.targets.resolve_project(
+            project_id, environment_id, need_environment=True)
         # await 期间其它任务可能已确认全局失联；在创建窗口和任务登记前再次复核。
         self._ensure_write_upstream()
         if self.manager.active_task_count() >= self.manager.limits.max_active_tasks:
@@ -650,8 +481,8 @@ class Sidecar:
             self._assert_expected(
                 conversation_id, conversation, expected_project_id,
                 expected_env_present, expected_environment_id)
-            self._conversation_exists_allowed(conversation.project_id,
-                                              conversation.environment_id)
+            await self.targets.conversation_exists_allowed(
+                conversation.project_id, conversation.environment_id)
             self._create_windows_block(self.manager, conversation_id,
                                        conversation.project_id)
             if conversation.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
@@ -697,7 +528,8 @@ class Sidecar:
             self._assert_expected(
                 conversation_id, latest, expected_project_id,
                 expected_env_present, expected_environment_id)
-            self._conversation_exists_allowed(latest.project_id, latest.environment_id)
+            await self.targets.conversation_exists_allowed(
+                latest.project_id, latest.environment_id)
             if use_witness and not self._clear_witness_matches(witness, latest):
                 self._drop_clear_witness(conversation_id)
                 raise SidecarError("target_mismatch", extra={

@@ -52,60 +52,6 @@ class Limits:
 
 
 @dataclass
-class CursorEntry:
-    op: str
-    project_id: str | None
-    page_size: int
-    data: dict
-    extra: dict
-    last_used: float
-
-
-class CursorStore:
-    def __init__(self, *, limits: Limits | None = None, clock=None):
-        self.limits = limits or Limits()
-        self.clock = time.monotonic if clock is None else clock
-        self._entries: dict[str, CursorEntry] = {}
-
-    def __len__(self) -> int:
-        return len(self._entries)
-
-    def create(self, op: str, project_id: str | None, page_size: int,
-               data: dict, *, extra: dict | None = None) -> str:
-        now = self.clock()
-        self._purge(now)
-        while len(self._entries) >= max(1, self.limits.max_cursors):
-            oldest = min(self._entries, key=lambda key: self._entries[key].last_used)
-            self._entries.pop(oldest, None)
-        token = secrets.token_hex(16)
-        self._entries[token] = CursorEntry(op, project_id, page_size, dict(data),
-                                           dict(extra or {}), now)
-        return token
-
-    def _purge(self, now: float) -> None:
-        expired = [key for key, entry in self._entries.items()
-                   if now - entry.last_used >= self.limits.cursor_idle_seconds]
-        for key in expired:
-            self._entries.pop(key, None)
-
-    def get(self, token: str, op: str, project_id: str | None, page_size: int) -> CursorEntry:
-        message = "游标无效或已失效，请从第一页重新查询。"
-        if not isinstance(token, str) or not token:
-            raise TaskError("invalid_cursor", message)
-        entry = self._entries.get(token)
-        if entry is None:
-            raise TaskError("invalid_cursor", message)
-        now = self.clock()
-        if now - entry.last_used >= self.limits.cursor_idle_seconds:
-            self._entries.pop(token, None)
-            raise TaskError("invalid_cursor", message)
-        if entry.op != op or entry.project_id != project_id or entry.page_size != page_size:
-            raise TaskError("invalid_cursor", message)
-        entry.last_used = now
-        return entry
-
-
-@dataclass
 class RequestEntry:
     op: str
     fingerprint: str

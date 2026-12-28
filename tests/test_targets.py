@@ -2,10 +2,21 @@ import asyncio
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from helpers import isolated_env, write_project_config
+from helpers import (
+    ReplayHarness,
+    append_full_rows,
+    append_main_rows,
+    isolated_env,
+    make_reply,
+    make_user_input,
+    write_project_config,
+)
 
 import conversations
 import sidecar
@@ -458,6 +469,57 @@ class CursorAndTargetDispatchTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(ctx.exception.code, "target_unverified")
                 self.assertEqual(writes, [])
                 self.assertEqual(calls[0][0], "missing")
+
+
+class OffLoopCatalogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_blocked_config_scan_keeps_completed_task_and_other_requests_responsive(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            entered = threading.Event()
+            release = threading.Event()
+            original = targets.load_catalog
+
+            def blocked_catalog(root=None):
+                entered.set()
+                deadline = time.monotonic() + 3.0
+                while not release.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                return original(root)
+
+            with isolated_env(home):
+                async with ReplayHarness(home) as h:
+                    started = await h.app.dispatch("start", {
+                        "project_id": "p1", "environment_id": "w1",
+                        "prompt": "配置扫描期间可查询",
+                    }, h.next_req())
+                    task_id = started["task_id"]
+                    rows = [make_user_input(0, "配置扫描期间可查询"),
+                            make_reply(1, "已完成答案")]
+                    append_main_rows(home, "c1", rows)
+                    append_full_rows(home, "c1", rows)
+                    await h.stop(fully_idle=True)
+                    await h.sync(task_id)
+                    done = await h.status(task_id)
+                    self.assertEqual(done["state"], "completed")
+
+                    with mock.patch.object(targets, "load_catalog",
+                                           side_effect=blocked_catalog):
+                        pending = asyncio.create_task(h.app.dispatch(
+                            "projects", {"page_size": 20}, h.next_req()))
+                        deadline = time.monotonic() + 1.0
+                        while not entered.is_set():
+                            if time.monotonic() > deadline:
+                                self.fail("配置扫描未进入线程屏障")
+                            await asyncio.sleep(0.01)
+                        status = await asyncio.wait_for(
+                            h.app.dispatch("status", {"task_id": task_id},
+                                           h.next_req()), timeout=0.5)
+                        self.assertEqual(status["state"], "completed")
+                        self.assertEqual(status["result"]["text"], "已完成答案")
+                        release.set()
+                        data = await asyncio.wait_for(pending, timeout=2.0)
+                        self.assertEqual(data["items"][0]["project_id"], "p1")
+                    release.set()
 
 
 if __name__ == "__main__":
