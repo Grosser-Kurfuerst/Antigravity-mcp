@@ -30,6 +30,31 @@ TRANSPORT_CODES = frozenset({
     "upstream_unavailable", "runtime_path_too_long",
 })
 
+MESSAGES = {
+    "invalid_request": "请求格式或参数无效。",
+    "not_implemented": "当前阶段尚未实现该操作。",
+    "protocol_mismatch": "协议版本或实例不匹配，请同时更新 CLI 与插件。",
+    "target_unavailable": "目标会话不存在或不可用。",
+    "target_unverified": "无法核实目标会话。",
+    "target_mismatch": "目标与预期不一致。",
+    "upstream_unavailable": "上游服务不可用，请检查 App 和插件状态。",
+    "unavailable": "本机服务不可用。",
+    "busy": "会话仍在执行。",
+    "activity_unknown": "无法确认会话当前活动。",
+    "binding_conflict": "目标会话已被其他任务占用。",
+    "request_conflict": "相同请求 ID 的参数不一致。",
+    "invalid_cursor": "游标无效或已失效，请从第一页重新查询。",
+    "invalid_offset": "正文偏移超出范围。",
+    "task_unavailable": "任务不存在或已不在当前实例。",
+    "resource_limit": "资源限制已满，请稍后重试。",
+    "permission_denied": "当前用户无权访问。",
+    "transport_error": "本机连接中断。",
+}
+
+
+def error_message(code: str, message: str | None = None) -> str:
+    return message or MESSAGES.get(code, "请求失败。")
+
 
 class ProtocolError(Exception):
     """校验失败；code 使用服务端稳定错误码，message 为可展示文本。"""
