@@ -6,13 +6,13 @@ Sidecar 和 Stop Hook 以全局插件形式安装，由 App 启用和启动。Si
 
 ## 当前状态与验收范围
 
-**CLI 和插件可供测试，首版桌面验收未通过。** 在 Antigravity Server 2.43.1 上已验证不同工作区的新建会话、普通用户气泡、Neon High 和 XHigh 多轮续发，以及 Codex 中断等待后由 Pi 取回同一后台任务的最终结果。
+**CLI 和插件可供测试，首版桌面验收尚未全部通过。** 在 Antigravity Server 2.43.1 上已验证不同工作区的新建会话、普通用户气泡、Neon High 和 XHigh 多轮续发，以及 Codex 中断等待后由 Pi 取回同一后台任务的最终结果。
 
 **后台停止已通过专项真机复验。** 在桌面只停止后台命令、没有整轮结论时，Bridge 核对取消通知与会话空闲后返回 `uncertain / background_canceled`，不交付进度正文，允许续发。若命令还在执行或无法核实取消通知，仍会保留占位。详见[复验记录](docs/validation.md#轮询与后台停止专项真机复验)。
 
-**已知问题。** 长回复可能无法取回。实测完整正文已落盘，CLI 返回 `uncertain / result_incomplete`，同一会话后续续发也被拒绝。
+**长回复回收和续发已通过专项真机复验。** 在原先无法续发的会话中，CLI 用三种页长逐字取回了 9,239 个字符，并在下一轮正确取回校验词。若完整记录缺失或与截断标记冲突，Bridge 仍会拒绝交付正文。详见[复验记录](docs/validation.md#长文回收与续发专项真机复验)。
 
-遇到上述情况，请在桌面核对原会话，勿重复派发。详见[真机验收记录](docs/validation.md#9-cli-真机验收)和[首版验收用例](docs/implementation/P3-release.md#5-a1a9-整体验收)。
+若返回 `uncertain`，请在桌面核对原会话，勿重复派发。同名项目和独立 Server 重启恢复仍只有模拟证据。详见[真机验收记录](docs/validation.md#9-cli-真机验收)和[首版验收用例](docs/implementation/P3-release.md#5-a1a9-整体验收)。
 
 ## 安装、启用与卸载
 
