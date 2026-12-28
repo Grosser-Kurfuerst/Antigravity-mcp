@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import re
 import secrets
 import signal
 import sys
@@ -13,6 +12,7 @@ import time
 import conversations
 import limits as limits_cfg
 import privacy
+import protocol
 import targets
 import transcript
 from agentapi import send_message as agentapi_send_message
@@ -39,19 +39,16 @@ from tasks import (
 )
 from transcript import Baseline, ClearWitness, TranscriptCursor, TranscriptError
 
-PROTOCOL_VERSION = 1
-MAX_PROMPT_BYTES = limits_cfg.MAX_PROMPT_BYTES
-MAX_TITLE_BYTES = limits_cfg.MAX_TITLE_BYTES
-MAX_CURSOR_BYTES = limits_cfg.MAX_CURSOR_BYTES
-MAX_INT = 2**31 - 1
-ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
-TASK_RE = re.compile(r"[a-f0-9]{32}\.[a-f0-9]{32}")
-REQUEST_RE = re.compile(r"[a-f0-9]{32}")
-MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-MODEL_ALIASES = {
-    "neon-high": "gemini-4-neon-high",
-    "neon-xhigh": "gemini-4-neon-xhigh",
-}
+PROTOCOL_VERSION = protocol.PROTOCOL_VERSION
+MAX_PROMPT_BYTES = protocol.MAX_PROMPT_BYTES
+MAX_TITLE_BYTES = protocol.MAX_TITLE_BYTES
+MAX_CURSOR_BYTES = protocol.MAX_CURSOR_BYTES
+MAX_INT = protocol.MAX_INT
+ID_RE = protocol.ID_RE
+TASK_RE = protocol.TASK_RE
+REQUEST_RE = protocol.REQUEST_RE
+MODEL_RE = protocol.MODEL_RE
+MODEL_ALIASES = protocol.MODEL_ALIASES
 
 MESSAGES = {
     "invalid_request": "请求格式或参数无效。",
@@ -94,136 +91,26 @@ def _error(code: str, message: str | None = None, *, extra: dict | None = None) 
 
 
 def _valid_id(value) -> bool:
-    return isinstance(value, str) and ID_RE.fullmatch(value) is not None
+    return protocol.valid_id(value)
 
 
 def _valid_task(value) -> bool:
-    return isinstance(value, str) and TASK_RE.fullmatch(value) is not None
+    return protocol.valid_task_id(value)
 
 
 def _valid_int(value, low: int, high: int) -> bool:
-    return type(value) is int and low <= value <= high
-
-
-def _validate_prompt(value) -> None:
-    if not isinstance(value, str) or "\x00" in value or not value.strip():
-        raise _error("invalid_request")
-    try:
-        raw = value.encode("utf-8")
-    except UnicodeEncodeError:
-        raise _error("invalid_request") from None
-    if len(raw) > MAX_PROMPT_BYTES:
-        raise _error("invalid_request")
-
-
-def _validate_title(value) -> None:
-    if (not isinstance(value, str) or not value.strip()
-            or any(ch in value for ch in ("\n", "\r", "\x00"))):
-        raise _error("invalid_request")
-    try:
-        raw = value.encode("utf-8")
-    except UnicodeEncodeError:
-        raise _error("invalid_request") from None
-    if len(raw) > MAX_TITLE_BYTES:
-        raise _error("invalid_request")
-
-
-def _validate_cursor(value) -> None:
-    if (not isinstance(value, str) or not value or "\x00" in value
-            or "\n" in value or "\r" in value):
-        raise _error("invalid_request")
-    if len(value.encode("utf-8", "surrogatepass")) > MAX_CURSOR_BYTES:
-        raise _error("invalid_request")
+    return protocol.valid_int(value, low, high)
 
 
 def _validate_args(op, args) -> None:
-    if not isinstance(op, str) or not isinstance(args, dict):
-        raise _error("invalid_request")
-    if op == "projects":
-        if not set(args) <= {"project_id", "page_size", "cursor"}:
-            raise _error("invalid_request")
-        if "project_id" in args and not _valid_id(args["project_id"]):
-            raise _error("invalid_request")
-        if "page_size" in args and not _valid_int(args["page_size"], 1, 100):
-            raise _error("invalid_request")
-        if "cursor" in args:
-            _validate_cursor(args["cursor"])
-    elif op == "sessions":
-        if "project_id" not in args or not set(args) <= {"project_id", "page_size", "cursor"}:
-            raise _error("invalid_request")
-        if not _valid_id(args["project_id"]):
-            raise _error("invalid_request")
-        if "page_size" in args and not _valid_int(args["page_size"], 1, 100):
-            raise _error("invalid_request")
-        if "cursor" in args:
-            _validate_cursor(args["cursor"])
-    elif op == "start":
-        allowed = {"project_id", "prompt", "environment_id", "title", "model"}
-        if "project_id" not in args or "prompt" not in args or not set(args) <= allowed:
-            raise _error("invalid_request")
-        if not _valid_id(args["project_id"]):
-            raise _error("invalid_request")
-        _validate_prompt(args["prompt"])
-        if "environment_id" in args and not _valid_id(args["environment_id"]):
-            raise _error("invalid_request")
-        if "title" in args:
-            _validate_title(args["title"])
-        if "model" in args and not (isinstance(args["model"], str)
-                                    and MODEL_RE.fullmatch(args["model"])):
-            raise _error("invalid_request")
-    elif op == "send":
-        allowed = {"conversation_id", "prompt", "expected_project_id",
-                   "expected_environment_id", "model"}
-        if ("conversation_id" not in args or "prompt" not in args
-                or not set(args) <= allowed):
-            raise _error("invalid_request")
-        if not _valid_id(args["conversation_id"]):
-            raise _error("invalid_request")
-        _validate_prompt(args["prompt"])
-        if args["prompt"].startswith("-"):
-            raise SidecarError("invalid_request", "正文不能以连字符开头。")
-        if "expected_project_id" in args and not _valid_id(args["expected_project_id"]):
-            raise _error("invalid_request")
-        if "expected_environment_id" in args:
-            value = args["expected_environment_id"]
-            if value is not None and not _valid_id(value):
-                raise _error("invalid_request")
-        if "model" in args and not (isinstance(args["model"], str)
-                                    and MODEL_RE.fullmatch(args["model"])):
-            raise _error("invalid_request")
-    elif op == "status":
-        allowed = {"task_id", "conversation_id", "offset", "limit"}
-        if not set(args) <= allowed:
-            raise _error("invalid_request")
-        has_conversation = "conversation_id" in args
-        has_task = "task_id" in args
-        if has_conversation == has_task:
-            raise _error("invalid_request")
-        if has_conversation:
-            if set(args) != {"conversation_id"} or not _valid_id(args["conversation_id"]):
-                raise _error("invalid_request")
-        else:
-            if not _valid_task(args["task_id"]):
-                raise _error("invalid_request")
-            if "offset" in args and not _valid_int(args["offset"], 0, MAX_INT):
-                raise _error("invalid_request")
-            if "limit" in args and not _valid_int(args["limit"], 1, 16384):
-                raise _error("invalid_request")
-    elif op == "wait":
-        if "task_id" not in args or not set(args) <= {"task_id", "timeout_seconds"}:
-            raise _error("invalid_request")
-        if not _valid_task(args["task_id"]):
-            raise _error("invalid_request")
-        if "timeout_seconds" in args and not _valid_int(args["timeout_seconds"], 0, MAX_INT):
-            raise _error("invalid_request")
-    else:
-        raise _error("invalid_request")
+    try:
+        protocol.validate_args(op, args)
+    except protocol.ProtocolError as exc:
+        raise SidecarError(exc.code, exc.message) from None
 
 
 def _expand_model(model: str | None) -> str | None:
-    if model is None:
-        return None
-    return MODEL_ALIASES.get(model, model)
+    return protocol.expand_model(model)
 
 
 class Sidecar:

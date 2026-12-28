@@ -10,6 +10,7 @@ import sys
 
 import limits
 import privacy
+import protocol
 from ipc import (
     CONTROL_LIMIT,
     IpcError,
@@ -19,33 +20,27 @@ from ipc import (
     send_frame,
 )
 
-PROTOCOL_VERSION = 1
-MAX_PROMPT_BYTES = limits.MAX_PROMPT_BYTES
-MAX_TITLE_BYTES = limits.MAX_TITLE_BYTES
-MAX_CURSOR_BYTES = limits.MAX_CURSOR_BYTES
-DEFAULT_PAGE_SIZE = 20
-DEFAULT_OFFSET = 0
-DEFAULT_LIMIT = 4096
-DEFAULT_TIMEOUT = 30
-MAX_INT = 2**31 - 1
+PROTOCOL_VERSION = protocol.PROTOCOL_VERSION
+MAX_PROMPT_BYTES = protocol.MAX_PROMPT_BYTES
+MAX_TITLE_BYTES = protocol.MAX_TITLE_BYTES
+MAX_CURSOR_BYTES = protocol.MAX_CURSOR_BYTES
+DEFAULT_PAGE_SIZE = protocol.DEFAULT_PAGE_SIZE
+DEFAULT_OFFSET = protocol.DEFAULT_OFFSET
+DEFAULT_LIMIT = protocol.DEFAULT_LIMIT
+DEFAULT_TIMEOUT = protocol.DEFAULT_TIMEOUT
+MAX_INT = protocol.MAX_INT
 CONNECT_TIMEOUT = 2.0
 FIRST_FRAME_TIMEOUT = 2.0
 RESPONSE_TIMEOUT = 45.0
 WAIT_RESPONSE_MARGIN = 10.0
-DISPATCH_OPS = frozenset({"start", "send"})
+DISPATCH_OPS = protocol.DISPATCH_OPS
 
-ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
-TASK_RE = re.compile(r"[a-f0-9]{32}\.[a-f0-9]{32}")
-MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-REQUEST_RE = re.compile(r"[a-f0-9]{32}")
-MODEL_ALIASES = {
-    "neon-high": "gemini-4-neon-high",
-    "neon-xhigh": "gemini-4-neon-xhigh",
-}
-TRANSPORT_CODES = frozenset({
-    "unavailable", "permission_denied", "protocol_mismatch", "transport_error",
-    "upstream_unavailable", "runtime_path_too_long",
-})
+ID_RE = protocol.ID_RE
+TASK_RE = protocol.TASK_RE
+MODEL_RE = protocol.MODEL_RE
+REQUEST_RE = protocol.REQUEST_RE
+MODEL_ALIASES = protocol.MODEL_ALIASES
+TRANSPORT_CODES = protocol.TRANSPORT_CODES
 
 
 class UsageError(Exception):
@@ -91,40 +86,37 @@ class FlagOnce(argparse.Action):
 
 
 def _parse_id(value: str) -> str:
-    if not ID_RE.fullmatch(value):
+    if not protocol.valid_id(value):
         raise argparse.ArgumentTypeError("ID 无效")
     return value
 
 
 def _parse_task_id(value: str) -> str:
-    if not TASK_RE.fullmatch(value):
+    if not protocol.valid_task_id(value):
         raise argparse.ArgumentTypeError("任务 ID 无效")
     return value
 
 
 def _parse_model(value: str) -> str:
-    mapped = MODEL_ALIASES.get(value, value)
-    if not MODEL_RE.fullmatch(mapped):
+    mapped = protocol.expand_model(value)
+    if not protocol.valid_model(mapped):
         raise argparse.ArgumentTypeError("模型无效")
     return mapped
 
 
 def _parse_title(value: str) -> str:
-    if not value.strip() or any(ch in value for ch in ("\n", "\r", "\x00")):
-        raise argparse.ArgumentTypeError("标题无效")
     try:
-        raw = value.encode("utf-8")
-    except UnicodeEncodeError:
+        protocol.validate_title(value)
+    except protocol.ProtocolError:
         raise argparse.ArgumentTypeError("标题无效") from None
-    if len(raw) > MAX_TITLE_BYTES:
-        raise argparse.ArgumentTypeError("标题过长")
     return value
 
 
 def _parse_cursor(value: str) -> str:
-    if (not value or "\x00" in value or "\n" in value or "\r" in value
-            or len(value.encode("utf-8", "surrogatepass")) > MAX_CURSOR_BYTES):
-        raise argparse.ArgumentTypeError("游标无效")
+    try:
+        protocol.validate_cursor(value)
+    except protocol.ProtocolError:
+        raise argparse.ArgumentTypeError("游标无效") from None
     return value
 
 
@@ -139,7 +131,7 @@ def _bounded_int(low: int, high: int, label: str):
         if not re.fullmatch(r"-?[0-9]+", value):
             raise argparse.ArgumentTypeError(f"{label} 必须是整数")
         number = int(value, 10)
-        if not low <= number <= high:
+        if not protocol.valid_int(number, low, high):
             raise argparse.ArgumentTypeError(f"{label} 超出范围")
         return number
     return parse
@@ -245,10 +237,12 @@ def _read_prompt() -> str:
         text = bytes(data).decode("utf-8", "strict")
     except UnicodeDecodeError:
         raise UsageError("正文不是合法的 UTF-8") from None
-    if "\x00" in text:
-        raise UsageError("正文包含 NUL")
-    if not text.strip():
-        raise UsageError("正文不能为空白")
+    try:
+        protocol.validate_prompt(text)
+    except protocol.ProtocolError:
+        if "\x00" in text:
+            raise UsageError("正文包含 NUL") from None
+        raise UsageError("正文不能为空白") from None
     return text
 
 
