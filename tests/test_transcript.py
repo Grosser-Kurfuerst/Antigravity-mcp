@@ -715,6 +715,208 @@ class FullIndexPerformanceTests(unittest.TestCase):
             self.assertLessEqual(
                 counts["full_bytes_read"], full_path.stat().st_size)
 
+    def test_repeated_saved_witness_verification_reuses_cache_after_reset(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            _, full_path, main_rows, _ = write_long_rounds(home, 32)
+            reader = transcript.TranscriptReader("c1", root=home)
+            reader.read_full(1, main_rows[1])
+            witnesses = reader.full_witnesses()
+            append_full_rows(home, "c1", [make_reply(64, "normal")])
+            original_parse = transcript.parse_json_object
+            calls = [0]
+
+            def counting_parse(raw):
+                calls[0] += 1
+                return original_parse(raw)
+
+            with mock.patch.object(transcript, "parse_json_object",
+                                   side_effect=counting_parse):
+                with _measure_file_reads({"full": full_path}) as counts:
+                    self.assertTrue(reader.verify_full_prefixes(witnesses))
+            current_size = full_path.stat().st_size
+            self.assertLessEqual(counts["full_bytes_read"], current_size)
+            self.assertGreater(counts["full_bytes_read"], 0)
+            self.assertEqual(calls[0], 1)
+            for _ in range(2):
+                reader.reset_full_witnesses()
+                calls[0] = 0
+                with mock.patch.object(transcript, "parse_json_object",
+                                       side_effect=counting_parse):
+                    with _measure_file_reads({"full": full_path}) as counts:
+                        self.assertTrue(reader.verify_full_prefixes(witnesses))
+                self.assertEqual(counts["full_bytes_read"], 0)
+                self.assertEqual(counts["full_read_calls"], 0)
+                self.assertEqual(calls[0], 0)
+            reader.reset_full_witnesses()
+            calls[0] = 0
+            with mock.patch.object(transcript, "parse_json_object",
+                                   side_effect=counting_parse):
+                with _measure_file_reads({"full": full_path}) as counts:
+                    self.assertTrue(reader.verify_full_prefix(witnesses[0]))
+            self.assertEqual(counts["full_bytes_read"], 0)
+            self.assertEqual(calls[0], 0)
+
+    def test_second_append_parses_only_new_line_and_old_step_conflict_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            _, full_path, main_rows, _ = write_long_rounds(home, 4)
+            reader = transcript.TranscriptReader("c1", root=home)
+            reader.read_full(1, main_rows[1])
+            witnesses = reader.full_witnesses()
+            original_parse = transcript.parse_json_object
+            parse_calls = [0]
+
+            def counting_parse(raw):
+                parse_calls[0] += 1
+                return original_parse(raw)
+
+            append_full_rows(home, "c1", [make_reply(8, "第一次追加")])
+            with mock.patch.object(transcript, "parse_json_object",
+                                   side_effect=counting_parse):
+                with _measure_file_reads({"full": full_path}) as counts:
+                    self.assertTrue(reader.verify_full_prefixes(witnesses))
+            self.assertEqual(parse_calls[0], 1)
+            self.assertLessEqual(counts["full_bytes_read"],
+                                 full_path.stat().st_size)
+
+            append_full_rows(home, "c1", [make_reply(9, "第二次追加")])
+            reader.reset_full_witnesses()
+            parse_calls[0] = 0
+            with mock.patch.object(transcript, "parse_json_object",
+                                   side_effect=counting_parse):
+                with _measure_file_reads({"full": full_path}) as counts:
+                    self.assertTrue(reader.verify_full_prefixes(witnesses))
+            self.assertEqual(parse_calls[0], 1)
+            self.assertLessEqual(counts["full_bytes_read"],
+                                 full_path.stat().st_size)
+
+            append_full_rows(home, "c1", [make_reply(1, "旧步骤冲突")])
+            reader.reset_full_witnesses()
+            parse_calls[0] = 0
+            with mock.patch.object(transcript, "parse_json_object",
+                                   side_effect=counting_parse):
+                with _measure_file_reads({"full": full_path}) as counts:
+                    self.assertFalse(reader.verify_full_prefixes(witnesses))
+            self.assertEqual(parse_calls[0], 1)
+            self.assertLessEqual(counts["full_bytes_read"],
+                                 full_path.stat().st_size)
+            with _measure_file_reads({"full": full_path}) as counts:
+                self.assertFalse(reader.verify_full_prefix(witnesses[0]))
+            self.assertEqual(counts["full_bytes_read"], 0)
+
+    def test_prefix_verification_rejects_oversized_file_and_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            _, full_path, main_rows, _ = write_long_rounds(home, 4)
+            reader = transcript.TranscriptReader("c1", root=home)
+            reader.read_full(1, main_rows[1])
+            witnesses = reader.full_witnesses()
+            append_full_rows(home, "c1", [make_reply(8, "正常追加")])
+            with mock.patch.object(transcript, "MAX_BYTES", witnesses[0].size):
+                self.assertFalse(reader.verify_full_prefixes(witnesses))
+                self.assertFalse(reader.verify_full_prefix(witnesses[0]))
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            write_transcript(home, "c1", simple_history("c1"))
+            full_path = home / ".gemini" / "antigravity" / "brain" / "c1" / ".system_generated" / "logs" / "transcript_full.jsonl"
+            reader = transcript.TranscriptReader("c1", root=home)
+            reader.read_full(1, None)
+            witness = reader.full_witness()
+            self.assertIsNotNone(witness)
+            append_full_rows(home, "c1", [make_reply(2, "x" * 1000)])
+            max_old_line = max(
+                len(line) for line in full_path.read_bytes().splitlines()
+                if b'"content":"' + b"x" * 1000 not in line)
+            with mock.patch.object(transcript, "MAX_LINE_BYTES", max_old_line + 10):
+                self.assertFalse(reader.verify_full_prefixes([witness]))
+                self.assertFalse(reader.verify_full_prefix(witness))
+            self.assertTrue(reader.verify_full_prefixes([witness]))
+            # 即使索引命中，限制收紧后也必须拒绝已超单行上限的文件。
+            with mock.patch.object(transcript, "MAX_LINE_BYTES", 500):
+                self.assertFalse(reader.verify_full_prefixes([witness]))
+                self.assertFalse(reader.verify_full_prefix(witness))
+
+    def test_prefix_cache_distinguishes_trusted_sets_and_same_size_rewrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            _, full_path, main_rows, _ = write_long_rounds(home, 2)
+            reader = transcript.TranscriptReader("c1", root=home)
+            reader.read_full(1, main_rows[1])
+            witness = reader.full_witness()
+            self.assertIsNotNone(witness)
+            bare = transcript.FileWitness(
+                witness.file_name, witness.dev, witness.ino, witness.size,
+                witness.mtime_ns, witness.digest)
+            append_full_rows(home, "c1", [make_reply(1, "追加冲突")])
+            self.assertTrue(reader.verify_full_prefix(bare))
+            conflict_digest = witness.step_digests[0][1]
+            self.assertFalse(reader.verify_full_prefix(
+                bare, {1: conflict_digest}))
+            with _measure_file_reads({"full": full_path}) as counts:
+                self.assertFalse(reader.verify_full_prefix(
+                    bare, {1: conflict_digest}))
+            self.assertEqual(counts["full_bytes_read"], 0)
+
+            # 同尺寸改写并恢复 mtime 后，仍须因 ctime/内容变化重新验证。
+            original = full_path.read_bytes()
+            stat = full_path.stat()
+            mutated = original.replace(b"x" * 20, b"y" * 20, 1)
+            self.assertEqual(len(mutated), len(original))
+            self.assertNotEqual(mutated, original)
+            full_path.write_bytes(mutated)
+            os.utime(full_path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertFalse(reader.verify_full_prefix(bare))
+
+            # 恢复原内容后验证缓存有界，不因不同可信摘要集合无限增长。
+            full_path.write_bytes(original)
+            os.utime(full_path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            reader.reset_full_witnesses()
+            for number in range(40):
+                self.assertTrue(reader.verify_full_prefix(
+                    bare, {999: f"trusted-{number}"}))
+            self.assertLessEqual(len(reader._prefix_cache),
+                                 transcript.PREFIX_VERIFY_CACHE_LIMIT)
+            self.assertGreater(len(reader._prefix_cache), 0)
+
+    def test_candidate_snapshot_rolls_back_prefix_cache_and_proofs(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            _, full_path, main_rows, _ = write_long_rounds(home, 4)
+            reader = transcript.TranscriptReader("c1", root=home)
+            reader.read_full(1, main_rows[1])
+            witnesses = reader.full_witnesses()
+            append_full_rows(home, "c1", [make_reply(8, "版本待确认")])
+            snapshot = reader.capture_full_index()
+            original_parse = transcript.parse_json_object
+
+            def measured_verify():
+                calls = [0]
+
+                def counting_parse(raw):
+                    calls[0] += 1
+                    return original_parse(raw)
+
+                with mock.patch.object(transcript, "parse_json_object",
+                                       side_effect=counting_parse):
+                    with _measure_file_reads({"full": full_path}) as counts:
+                        result = reader.verify_full_prefixes(witnesses)
+                return result, calls[0], counts["full_bytes_read"]
+
+            result, parses, bytes_read = measured_verify()
+            self.assertTrue(result)
+            self.assertEqual(parses, 1)
+            self.assertLessEqual(bytes_read, full_path.stat().st_size)
+            self.assertGreater(len(reader._prefix_cache), 0)
+
+            reader.restore_full_index(snapshot)
+            result, parses, bytes_read = measured_verify()
+            self.assertTrue(result)
+            self.assertEqual(parses, 1)
+            self.assertLessEqual(bytes_read, full_path.stat().st_size)
+            self.assertGreater(bytes_read, 0)
+
     def test_write_precheck_bytes_reported_separately_and_reader_index_released(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

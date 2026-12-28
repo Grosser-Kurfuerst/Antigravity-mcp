@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import files
@@ -17,6 +18,7 @@ MAX_BYTES = limits.MAX_TRANSCRIPT_BYTES
 MAX_LINE_BYTES = limits.MAX_TRANSCRIPT_LINE_BYTES
 from evidence import EvidenceState, needs_full_row, trusted_model
 OMISSION_MARKER = "…"
+PREFIX_VERIFY_CACHE_LIMIT = 16
 
 
 def retained_fragments(content: str) -> tuple[str, str] | None:
@@ -144,6 +146,9 @@ class _FullIndex:
     digest: str
     rows: dict[int, _FullRowInfo]
     conflicts: set[int]
+    duplicates: dict[int, list[_FullRowInfo]] = field(default_factory=dict)
+    invalid_offsets: list[int] = field(default_factory=list)
+    max_line_length: int = 0
 
 
 @dataclass(frozen=True)
@@ -229,7 +234,8 @@ class TranscriptReader:
         self._last_full_witness: FileWitness | None = None
         self._full_witnesses: list[FileWitness] = []
         self._full_index: _FullIndex | None = None
-        self._last_prefix_verify: tuple[tuple, bool] | None = None
+        self._prefix_cache: OrderedDict[tuple, bool] = OrderedDict()
+        self._prefix_proofs: set[tuple] = set()
 
     def probe_identity(self) -> tuple[int, int, int, int] | None:
         """返回主记录当前文件身份快照；不可访问或异常时返回 None。"""
@@ -430,19 +436,35 @@ class TranscriptReader:
         return (info.st_size == cursor.size
                 and info.st_mtime_ns == cursor.mtime_ns)
 
+    @staticmethod
+    def _witness_core(witness: FileWitness) -> tuple:
+        pairs = witness.step_digests
+        if not isinstance(pairs, tuple):
+            pairs = ()
+        normalized = tuple(sorted(
+            (step, digest) for step, digest in pairs
+            if (isinstance((step, digest), tuple)
+                and type(step) is int and isinstance(digest, str))))
+        return (witness.file_name, witness.dev, witness.ino, witness.size,
+                witness.mtime_ns, witness.digest, normalized)
+
     def capture_full_index(self):
-        """返回当前全文索引快照；观察版本未确认时可回滚候选索引。"""
-        return (self._full_index, self._last_prefix_verify)
+        """返回全文索引、验证缓存与前缀证明快照，供观察版本未确认时整体回滚。"""
+        return (self._full_index, list(self._prefix_cache.items()),
+                set(self._prefix_proofs))
 
     def restore_full_index(self, snapshot) -> None:
-        if (isinstance(snapshot, tuple) and len(snapshot) == 2
-                and (snapshot[0] is None or isinstance(snapshot[0], _FullIndex))):
-            self._full_index, self._last_prefix_verify = snapshot
+        if (isinstance(snapshot, tuple) and len(snapshot) == 3
+                and (snapshot[0] is None or isinstance(snapshot[0], _FullIndex))
+                and isinstance(snapshot[1], list)
+                and isinstance(snapshot[2], set)):
+            self._full_index = snapshot[0]
+            self._prefix_cache = OrderedDict(snapshot[1])
+            self._prefix_proofs = set(snapshot[2])
 
     def reset_full_witnesses(self) -> None:
         self._full_witnesses = []
         self._last_full_witness = None
-        self._last_prefix_verify = None
 
     def full_witnesses(self) -> tuple[FileWitness, ...]:
         return tuple(self._full_witnesses)
@@ -479,37 +501,154 @@ class TranscriptReader:
     def verify_full_prefix(self, witness: FileWitness | None,
                            trusted: dict[int, str] | None = None) -> bool:
         """确认旧边界前缀未变，并检查纯追加中已采信步骤是否出现冲突副本。"""
-        if (not isinstance(witness, FileWitness)
-                or witness.file_name != self.full_path.name
-                or not witness.digest):
-            return False
+        return self.verify_full_prefixes([witness], trusted)
+
+    def verify_full_prefixes(self, witnesses,
+                             trusted: dict[int, str] | None = None) -> bool:
+        """批量单流核对旧边界：复用现状索引与有界验证缓存，只解析新增行。"""
+        items = list(witnesses or ())
+        if not items:
+            return True
         expected: dict[int, str] = {}
-        if isinstance(witness.step_digests, tuple):
-            for item in witness.step_digests:
-                if (isinstance(item, tuple) and len(item) == 2
-                        and type(item[0]) is int and isinstance(item[1], str)):
-                    expected[item[0]] = item[1]
+        cores: list[tuple] = []
+        for witness in items:
+            if (not isinstance(witness, FileWitness)
+                    or witness.file_name != self.full_path.name
+                    or not witness.digest
+                    or type(witness.size) is not int or witness.size < 0
+                    or type(witness.dev) is not int
+                    or type(witness.ino) is not int
+                    or type(witness.mtime_ns) is not int):
+                return False
+            if isinstance(witness.step_digests, tuple):
+                for item in witness.step_digests:
+                    if (isinstance(item, tuple) and len(item) == 2
+                            and type(item[0]) is int and isinstance(item[1], str)):
+                        expected[item[0]] = item[1]
+            cores.append(self._witness_core(witness))
         if isinstance(trusted, dict):
             for step, digest in trusted.items():
                 if type(step) is int and isinstance(digest, str):
                     expected[step] = digest
+        identities = {(w.dev, w.ino) for w in items}
+        if len(identities) != 1:
+            return False
+        dev, ino = next(iter(identities))
+        sizes = sorted({w.size for w in items})
+        min_size = sizes[0]
+        max_size = sizes[-1]
+        key_tail = (tuple(sorted(set(cores))),
+                    tuple(sorted(expected.items())),
+                    MAX_BYTES, MAX_LINE_BYTES)
         fd = files.open_relative(self.full_path, self.root, directory=False)
         if fd is None:
             return False
         try:
-            info = os.fstat(fd)
-            key = (
-                witness.file_name, witness.dev, witness.ino, witness.size,
-                witness.mtime_ns, witness.digest,
-                tuple(sorted(expected.items())),
-                info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-                info.st_ctime_ns,
-            )
-            if self._last_prefix_verify is not None and self._last_prefix_verify[0] == key:
-                return self._last_prefix_verify[1]
-            value = self._verify_full_prefix_fd(fd, info, witness, expected)
-            self._last_prefix_verify = (key, value)
-            return value
+            before = os.fstat(fd)
+            if before.st_size > MAX_BYTES:
+                return False
+            if ((before.st_dev, before.st_ino) != (dev, ino)
+                    or max_size > before.st_size):
+                return False
+            state = (before.st_dev, before.st_ino, before.st_size,
+                     before.st_mtime_ns, before.st_ctime_ns)
+            cache_key = state + key_tail
+            cached = self._prefix_cache.get(cache_key)
+            if cached is not None:
+                self._prefix_cache.move_to_end(cache_key)
+                return cached
+            prefix_digests: dict[int, str] = {}
+            try:
+                index = self._load_full_index(
+                    fd, before, "result_incomplete",
+                    prefix_sizes=set(sizes), prefix_digests=prefix_digests)
+            except (TranscriptError, AttributeError, OSError):
+                return False
+            after = os.fstat(fd)
+            if state != (after.st_dev, after.st_ino, after.st_size,
+                         after.st_mtime_ns, after.st_ctime_ns):
+                return False
+            result = index.max_line_length <= MAX_LINE_BYTES
+            if not result:
+                pass
+            elif index.indexed_size != before.st_size:
+                if before.st_size > min_size:
+                    result = False
+                else:
+                    computed: dict[int, str] = {}
+                    try:
+                        self._hash_prefix_fd(
+                            fd, before.st_size, "result_incomplete",
+                            boundaries=set(sizes), boundary_digests=computed)
+                    except (TranscriptError, AttributeError, OSError):
+                        return False
+                    after = os.fstat(fd)
+                    if state != (after.st_dev, after.st_ino, after.st_size,
+                                 after.st_mtime_ns, after.st_ctime_ns):
+                        return False
+                    for witness in items:
+                        if computed.get(witness.size) != witness.digest:
+                            result = False
+                            break
+            else:
+                missing_sizes: set[int] = set()
+                for witness in items:
+                    core = self._witness_core(witness)
+                    if witness.size == index.indexed_size:
+                        if witness.digest != index.digest:
+                            result = False
+                            break
+                        self._prefix_proofs.add(core)
+                    elif witness.size in prefix_digests:
+                        if prefix_digests[witness.size] != witness.digest:
+                            result = False
+                            break
+                        self._prefix_proofs.add(core)
+                    elif core in self._prefix_proofs:
+                        continue
+                    else:
+                        missing_sizes.add(witness.size)
+                if result and missing_sizes:
+                    computed = {}
+                    try:
+                        self._hash_prefix_fd(
+                            fd, max(missing_sizes), "result_incomplete",
+                            boundaries=missing_sizes, boundary_digests=computed)
+                    except (TranscriptError, AttributeError, OSError):
+                        return False
+                    after = os.fstat(fd)
+                    if state != (after.st_dev, after.st_ino, after.st_size,
+                                 after.st_mtime_ns, after.st_ctime_ns):
+                        return False
+                    for witness in items:
+                        if witness.size not in missing_sizes:
+                            continue
+                        if computed.get(witness.size) != witness.digest:
+                            result = False
+                            break
+                        self._prefix_proofs.add(self._witness_core(witness))
+            if result:
+                if any(offset >= min_size for offset in index.invalid_offsets):
+                    result = False
+                else:
+                    for step, expected_digest in expected.items():
+                        first = index.rows.get(step)
+                        if (first is not None and first.offset >= min_size
+                                and first.digest != expected_digest):
+                            result = False
+                            break
+                        for extra in index.duplicates.get(step, ()):
+                            if (extra.offset >= min_size
+                                    and extra.digest != expected_digest):
+                                result = False
+                                break
+                        if not result:
+                            break
+            self._prefix_cache[cache_key] = result
+            self._prefix_cache.move_to_end(cache_key)
+            while len(self._prefix_cache) > PREFIX_VERIFY_CACHE_LIMIT:
+                self._prefix_cache.popitem(last=False)
+            return result
         except (AttributeError, OSError):
             return False
         finally:
@@ -518,78 +657,42 @@ class TranscriptReader:
             except OSError:
                 pass
 
-    def _verify_full_prefix_fd(self, fd: int, info: os.stat_result,
-                               witness: FileWitness,
-                               expected: dict[int, str]) -> bool:
-        if ((info.st_dev, info.st_ino) != (witness.dev, witness.ino)
-                or info.st_size < witness.size):
-            return False
-        remaining = witness.size
+    def _hash_prefix_fd(self, fd: int, size: int, code: str, *,
+                        boundaries: set[int] | None = None,
+                        boundary_digests: dict[int, str] | None = None) -> "hashlib._Hash":
         digest = hashlib.sha256()
+        if boundaries and boundary_digests is not None and 0 in boundaries:
+            boundary_digests[0] = digest.hexdigest()
+        targets = sorted(value for value in (boundaries or ()) if 0 < value <= size)
+        target_index = 0
         offset = 0
-        while remaining > 0:
-            chunk = os.pread(fd, min(65536, remaining), offset)
-            if not chunk:
-                return False
-            digest.update(chunk)
-            offset += len(chunk)
-            remaining -= len(chunk)
-        if digest.hexdigest() != witness.digest:
-            return False
-        appended_size = info.st_size - witness.size
-        if appended_size <= 0:
-            return True
-        if appended_size > MAX_BYTES:
-            return False
-        appended = bytearray()
-        offset = witness.size
-        while len(appended) < appended_size:
-            chunk = os.pread(fd, min(65536, appended_size - len(appended)),
-                             offset)
-            if not chunk:
-                return False
-            appended.extend(chunk)
-            offset += len(chunk)
-        if not appended or appended[-1:] != b"\n":
-            return False
-        try:
-            rows = self._parse_complete_rows(
-                bytes(appended[:-1]).split(b"\n"), "result_incomplete")
-        except TranscriptError:
-            return False
-        for row in rows:
-            idx = row.get("step_index")
-            if type(idx) is not int or idx < 0:
-                return False
-            expected_digest = expected.get(idx)
-            if expected_digest is None:
-                continue
-            try:
-                row_digest = _canonical_row_digest(row)
-            except (TypeError, ValueError, RecursionError):
-                return False
-            if row_digest != expected_digest:
-                return False
-        return True
-
-    def _hash_prefix_fd(self, fd: int, size: int, code: str) -> "hashlib._Hash":
-        digest = hashlib.sha256()
-        offset = 0
-        remaining = size
-        while remaining > 0:
-            chunk = os.pread(fd, min(65536, remaining), offset)
+        while offset < size:
+            limit = targets[target_index] if target_index < len(targets) else size
+            want = min(65536, limit - offset)
+            chunk = os.pread(fd, want, offset)
             if not chunk:
                 raise TranscriptError(code, "完整正文在读取期间发生变化。")
             digest.update(chunk)
             offset += len(chunk)
-            remaining -= len(chunk)
+            while (target_index < len(targets)
+                   and targets[target_index] == offset):
+                if boundary_digests is not None:
+                    boundary_digests[targets[target_index]] = digest.hexdigest()
+                target_index += 1
         return digest
 
     def _scan_full_range(self, fd: int, start: int, end: int,
                          hasher, rows: dict[int, _FullRowInfo],
                          conflicts: set[int], code: str,
                          *, wanted: set[int] | None = None,
-                         captured: dict[int, dict] | None = None) -> tuple[int, str]:
+                         captured: dict[int, dict] | None = None,
+                         duplicates: dict[int, list[_FullRowInfo]] | None = None,
+                         invalid_offsets: list[int] | None = None,
+                         boundaries: set[int] | None = None,
+                         boundary_digests: dict[int, str] | None = None,
+                         max_line_length: int = 0) -> tuple[int, str, int]:
+        if boundaries and boundary_digests is not None and start == 0 and 0 in boundaries:
+            boundary_digests[0] = hasher.hexdigest()
         pos = start
         pending = bytearray()
         line_start = start
@@ -621,6 +724,8 @@ class TranscriptReader:
                 pending.clear()
                 if not line_bytes or len(line_bytes) > MAX_LINE_BYTES:
                     raise TranscriptError(code, "会话记录行无效。")
+                if len(line_bytes) > max_line_length:
+                    max_line_length = len(line_bytes)
                 try:
                     row = parse_json_object(line_bytes)
                 except IpcError:
@@ -631,25 +736,36 @@ class TranscriptReader:
                     raise TranscriptError(code, "完整正文无法规范化。") from None
                 row_length = len(line_bytes) + 1
                 idx = row.get("step_index")
+                row_info = _FullRowInfo(line_start, row_length, digest)
                 if type(idx) is int and idx >= 0:
                     existing = rows.get(idx)
                     if existing is None:
-                        rows[idx] = _FullRowInfo(line_start, row_length, digest)
-                    elif existing.digest != digest:
-                        conflicts.add(idx)
+                        rows[idx] = row_info
+                    else:
+                        if duplicates is not None:
+                            duplicates.setdefault(idx, []).append(row_info)
+                        if existing.digest != digest:
+                            conflicts.add(idx)
                     if (wanted is not None and captured is not None
                             and idx in wanted and idx not in captured):
                         captured[idx] = row
+                elif invalid_offsets is not None:
+                    invalid_offsets.append(line_start)
                 hasher.update(line_bytes)
                 hasher.update(b"\n")
-                line_start = chunk_start + newline + 1
+                line_end = chunk_start + newline + 1
+                if boundaries and line_end in boundaries and boundary_digests is not None:
+                    boundary_digests[line_end] = hasher.hexdigest()
+                line_start = line_end
                 consumed = newline + 1
-        return line_start, hasher.hexdigest()
+        return line_start, hasher.hexdigest(), max_line_length
 
     def _load_full_index(self, fd: int, info: os.stat_result,
                          code: str = "result_incomplete", *,
                          wanted: set[int] | None = None,
-                         captured: dict[int, dict] | None = None) -> _FullIndex:
+                         captured: dict[int, dict] | None = None,
+                         prefix_sizes: set[int] | None = None,
+                         prefix_digests: dict[int, str] | None = None) -> _FullIndex:
         if info.st_size > MAX_BYTES:
             raise TranscriptError("resource_limit", "完整正文超过限制。")
         current = self._full_index
@@ -659,29 +775,50 @@ class TranscriptReader:
                     and info.st_ctime_ns == current.observed_ctime_ns):
                 return current
             if info.st_size >= current.indexed_size:
-                hasher = self._hash_prefix_fd(fd, current.indexed_size, code)
+                hasher = self._hash_prefix_fd(
+                    fd, current.indexed_size, code,
+                    boundaries=prefix_sizes, boundary_digests=prefix_digests)
                 if hasher.hexdigest() == current.digest:
                     rows = dict(current.rows)
                     conflicts = set(current.conflicts)
-                    indexed_size, new_digest = self._scan_full_range(
+                    duplicates = {idx: list(values)
+                                  for idx, values in current.duplicates.items()}
+                    invalid_offsets = list(current.invalid_offsets)
+                    max_line_length = current.max_line_length
+                    self._prefix_proofs = {
+                        core for core in self._prefix_proofs
+                        if (core[1], core[2]) == (info.st_dev, info.st_ino)
+                        and core[3] <= current.indexed_size
+                    }
+                    indexed_size, new_digest, max_line_length = self._scan_full_range(
                         fd, current.indexed_size, info.st_size,
                         hasher, rows, conflicts, code,
-                        wanted=wanted, captured=captured)
+                        wanted=wanted, captured=captured,
+                        duplicates=duplicates, invalid_offsets=invalid_offsets,
+                        boundaries=prefix_sizes, boundary_digests=prefix_digests,
+                        max_line_length=max_line_length)
                     index = _FullIndex(
                         info.st_dev, info.st_ino, info.st_size,
                         info.st_mtime_ns, info.st_ctime_ns, indexed_size,
-                        new_digest, rows, conflicts)
+                        new_digest, rows, conflicts, duplicates, invalid_offsets,
+                        max_line_length)
                     self._full_index = index
                     return index
+        self._prefix_proofs.clear()
         hasher = hashlib.sha256()
-        rows: dict[int, _FullRowInfo] = {}
-        conflicts: set[int] = set()
-        indexed_size, digest = self._scan_full_range(
+        rows = {}
+        conflicts = set()
+        duplicates: dict[int, list[_FullRowInfo]] = {}
+        invalid_offsets: list[int] = []
+        indexed_size, digest, max_line_length = self._scan_full_range(
             fd, 0, info.st_size, hasher, rows, conflicts, code,
-            wanted=wanted, captured=captured)
+            wanted=wanted, captured=captured,
+            duplicates=duplicates, invalid_offsets=invalid_offsets,
+            boundaries=prefix_sizes, boundary_digests=prefix_digests)
         index = _FullIndex(
             info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-            info.st_ctime_ns, indexed_size, digest, rows, conflicts)
+            info.st_ctime_ns, indexed_size, digest, rows, conflicts,
+            duplicates, invalid_offsets, max_line_length)
         self._full_index = index
         return index
 
@@ -744,6 +881,7 @@ class TranscriptReader:
                 before = os.fstat(fd)
             except OSError:
                 raise TranscriptError("result_incomplete", "完整正文不可用。") from None
+            witness_start = len(self._full_witnesses)
             wanted_set: set[int] | None = None
             captured: dict[int, dict] | None = None
             steps = {step for step, _ in requests
@@ -770,121 +908,12 @@ class TranscriptReader:
                         after.st_mtime_ns, after.st_ctime_ns)):
                 raise TranscriptError("result_incomplete",
                                       "完整正文在读取期间发生变化。")
+            if index.indexed_size == before.st_size:
+                for witness in self._full_witnesses[witness_start:]:
+                    if ((witness.dev, witness.ino, witness.size)
+                            == (before.st_dev, before.st_ino, before.st_size)):
+                        self._prefix_proofs.add(self._witness_core(witness))
             return results
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-    def verify_full_prefixes(self, witnesses, trusted: dict[int, str] | None = None) -> bool:
-        """对一组旧全文边界做一次流式核对：前缀摘要与追加区域的冲突副本。"""
-        items = list(witnesses or ())
-        if not items:
-            return True
-        expected: dict[int, str] = {}
-        for witness in items:
-            if (not isinstance(witness, FileWitness)
-                    or witness.file_name != self.full_path.name
-                    or not witness.digest
-                    or type(witness.size) is not int or witness.size < 0):
-                return False
-            for item in getattr(witness, "step_digests", ()) or ():
-                if (isinstance(item, tuple) and len(item) == 2
-                        and type(item[0]) is int and isinstance(item[1], str)):
-                    expected[item[0]] = item[1]
-        if isinstance(trusted, dict):
-            for step, digest in trusted.items():
-                if type(step) is int and isinstance(digest, str):
-                    expected[step] = digest
-        fd = files.open_relative(self.full_path, self.root, directory=False)
-        if fd is None:
-            return False
-        try:
-            info = os.fstat(fd)
-            identities = {(w.dev, w.ino) for w in items}
-            if len(identities) != 1:
-                return False
-            dev, ino = next(iter(identities))
-            if (info.st_dev, info.st_ino) != (dev, ino):
-                return False
-            sizes = sorted({w.size for w in items})
-            if sizes[-1] > info.st_size:
-                return False
-            max_size = sizes[-1]
-            min_size = sizes[0]
-            boundary_map: dict[int, str] = {}
-            boundary_index = 0
-            pos = 0
-            hasher = hashlib.sha256()
-            pending = bytearray()
-            line_start = min_size
-            while pos < info.st_size:
-                target = (sizes[boundary_index]
-                          if boundary_index < len(sizes)
-                          and pos < sizes[boundary_index] else None)
-                want = min(65536, info.st_size - pos)
-                if target is not None:
-                    want = min(want, target - pos)
-                chunk = os.pread(fd, want, pos)
-                if not chunk:
-                    return False
-                chunk_end = pos + len(chunk)
-                if pos < max_size:
-                    hash_part = chunk[:min(len(chunk), max_size - pos)]
-                    hasher.update(hash_part)
-                while (boundary_index < len(sizes)
-                       and sizes[boundary_index] == chunk_end):
-                    boundary_map[sizes[boundary_index]] = hasher.hexdigest()
-                    boundary_index += 1
-                if chunk_end > min_size:
-                    parse_start = max(min_size, pos)
-                    parse_part = chunk[parse_start - pos:]
-                    consumed = 0
-                    while True:
-                        newline = parse_part.find(b"\n", consumed)
-                        if newline < 0:
-                            if not pending:
-                                line_start = parse_start + consumed
-                            pending.extend(parse_part[consumed:])
-                            if len(pending) > MAX_LINE_BYTES:
-                                return False
-                            break
-                        piece = parse_part[consumed:newline]
-                        if not pending:
-                            line_start = parse_start + consumed
-                        pending.extend(piece)
-                        line_bytes = bytes(pending)
-                        pending.clear()
-                        if not line_bytes or len(line_bytes) > MAX_LINE_BYTES:
-                            return False
-                        try:
-                            row = parse_json_object(line_bytes)
-                        except IpcError:
-                            return False
-                        idx = row.get("step_index")
-                        if type(idx) is not int or idx < 0:
-                            return False
-                        expected_digest = expected.get(idx)
-                        if expected_digest is not None:
-                            try:
-                                row_digest = _canonical_row_digest(row)
-                            except (TypeError, ValueError, RecursionError):
-                                return False
-                            if row_digest != expected_digest:
-                                return False
-                        consumed = newline + 1
-                pos = chunk_end
-            if boundary_index != len(sizes):
-                return False
-            for witness in items:
-                if boundary_map.get(witness.size) != witness.digest:
-                    return False
-            if info.st_size > min_size and pending:
-                return False
-            return True
-        except (AttributeError, OSError):
-            return False
         finally:
             try:
                 os.close(fd)
