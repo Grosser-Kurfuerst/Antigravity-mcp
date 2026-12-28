@@ -1,0 +1,7 @@
+interface:
+  display_name: "委派给 Antigravity"
+  short_description: "手动委派任务到 Antigravity 桌面会话，等待结果并逐批独立验收"
+  default_prompt: "使用 $delegate-to-antigravity 将以下任务交给 Antigravity，并独立验收结果。"
+
+policy:
+  allow_implicit_invocation: false
