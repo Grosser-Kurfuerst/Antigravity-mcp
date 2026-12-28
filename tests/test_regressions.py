@@ -1021,7 +1021,6 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         await asyncio.wait_for(check, 2.0)
                         await h.sync(task_id)
-                        self.assertFalse(timed_out[0], "刷新读取门控超时，未覆盖冲突重放路径")
                         if mode == "tool":
                             missing = await h.finish_budget(task_id)
                             self.assertEqual(
@@ -1095,6 +1094,7 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         await asyncio.wait_for(check, 2.0)
                         await h.sync(task_id)
+                        self.assertFalse(timed_out[0], "刷新读取门控超时，未覆盖冲突重放路径")
                         if mode == "tool":
                             missing = await h.finish_budget(task_id)
                             self.assertEqual(
