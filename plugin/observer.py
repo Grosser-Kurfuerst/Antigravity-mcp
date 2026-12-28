@@ -11,19 +11,11 @@ from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 import limits
-from decision import (
-    EVENT_GAP,
-    RECHECK_CANCEL,
-    RECHECK_MISSING,
-    RECHECK_UNKNOWN,
-    Activity,
-    DecisionPolicy,
-    Evidence,
-    decide,
-)
+from decision import Activity, Decision, EVENT_GAP, Evidence, decide
 from evidence import EvidenceState
-from records import needs_full_row
 from hook import Stop
+from records import needs_full_row
+from scheduling import ObservationSchedule
 from tasks import (
     KEEP,
     ObservationCommit,
@@ -39,7 +31,6 @@ from transcript import (
 )
 
 LOGGER = logging.getLogger(__name__)
-MAX_MISSING_CHECKS = len(limits.VERIFY_BACKOFF)
 
 MAX_PENDING_EVENTS = limits.MAX_PENDING_EVENTS
 MAX_SEEN_EVENTS = limits.MAX_SEEN_EVENTS
@@ -196,6 +187,25 @@ class ObservationState:
         return self.cursor.last_step if self.cursor is not None else -1
 
 
+@dataclass
+class ReadCycle:
+    """一次候选读取。只有占位版本仍匹配时才可提交。"""
+
+    candidate: ObservationState
+    version: int
+    index_snapshot: tuple
+    rows_new: bool = False
+    checked: bool = False
+    stale: bool = False
+    run_state: str | None = None
+    target_error: str | None = None
+    verified_target: tuple[str, str | None] | None = None
+
+    @property
+    def fresh_idle(self) -> bool:
+        return self.checked and self.run_state == "RUN_STATE_IDLE"
+
+
 class Observation:
     def __init__(self, manager, record, slot, source: ActivitySource, reader,
                  get_conversation, *, clock=None, backoff=None,
@@ -208,8 +218,7 @@ class Observation:
         self.get_conversation = get_conversation
         self.read_semaphore = read_semaphore
         self.clock = manager.clock if clock is None else clock
-        self.poll_backoff = limits.POLL_BACKOFF if backoff is None else tuple(backoff)
-        self.verify_backoff = limits.VERIFY_BACKOFF if backoff is None else tuple(backoff)
+        self.schedule = ObservationSchedule(self.clock, backoff)
         baseline = record.baseline if isinstance(record.baseline, Baseline) else None
         cursor = (cursor_from_baseline(baseline) if baseline is not None
                   else TranscriptCursor(record.conversation_id))
@@ -232,13 +241,6 @@ class Observation:
             except Exception:
                 pass
         self.event_gap = False
-        self.retries_done = 0
-        self.retry_at: float | None = None
-        self.last_stamp = None
-        self.poll_count = 0
-        self.observed_version = None
-        self.check_at = self.clock()
-        self.recheck = None
         self._source_error = False
 
     # ---------- 异步读取封装 ----------
@@ -468,34 +470,62 @@ class Observation:
             changed = changed or transition.changed
         return changed, max_invalidation
 
-    def _needs_conversation(self, cand: ObservationState, version: int) -> bool:
-        now = self.clock()
-        # 外部回执和活动都会改变版本，普通 status / wait 只唤醒。
-        if (version != self.observed_version
-                or now >= self.check_at
-                or (self.retry_at is not None and now >= self.retry_at)):
-            return True
-        if self.record.state != "running":
-            return cand != self.state
-        before, after = self.state.evidence, cand.evidence
-        # 已确认运行中的普通工具进展只更新本地事实。
-        return (after.latest_input_step != before.latest_input_step
-                or cand.canceled_background != self.state.canceled_background
-                or after.last_notice_step != before.last_notice_step
-                or after.last_canceled_step != before.last_canceled_step
-                or (after.reply_step is not None and after.reply_step != before.reply_step)
-                or after.result_incomplete != before.result_incomplete
-                or cand.partial_line != self.state.partial_line
-                or cand.transcript_missing != self.state.transcript_missing)
+    async def _check_conversation(self, cycle: ReadCycle) -> None:
+        cand = cycle.candidate
+        cycle.checked = self.schedule.needs_conversation(
+            self.state, cand, cycle.version, self.record.state)
+        if not cycle.checked:
+            cycle.run_state = self.record.run_state
+            return
+        try:
+            conversation = await self._getter_call()
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if code in ("target_unavailable", "target_unverified"):
+                cycle.target_error = code
+            else:
+                cycle.stale = True
+            return
+        if conversation is None:
+            return
+        cycle.run_state = getattr(conversation, "run_state", None)
+        conv_cid = getattr(conversation, "conversation_id", None)
+        conv_project = getattr(conversation, "project_id", None)
+        conv_env = getattr(conversation, "environment_id", None)
+        expected_project = self.record.project_id
+        expected_env = self.record.environment_id
+        unverified_start = self.record.project_id is None and self.record.op == "start"
+        if unverified_start:
+            expected_project = self.record.requested_project_id
+            expected_env = self.record.requested_environment_id
+        mismatch = (conv_cid != self.record.conversation_id
+                    or (expected_project is not None
+                        and (conv_project != expected_project
+                             or conv_env != expected_env)))
+        if mismatch:
+            cand.target_mismatch = True
+            self._target_conflict = True
+        elif unverified_start:
+            cycle.verified_target = (conv_project, conv_env)
+        if cycle.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
+            if cand.observed_idle and cand.tool_after_stop and cand.stops:
+                self._invalidate_stops(cand)
+        if cycle.fresh_idle:
+            cand.observed_idle = True
 
-    async def _read_cycle(self, version: int):
-        index_snapshot = self.reader.fulltext.capture_full_index()
-        self.reader.fulltext.reset_full_witnesses()
+    async def _cursor_stable(self, cand: ObservationState) -> bool:
+        try:
+            return await self._reader_call(self.reader.verify_cursor, cand.cursor)
+        except Exception:
+            return False
+
+    async def _read_cycle(self, version: int) -> ReadCycle | None:
+        fulltext = self.reader.fulltext
         cand = self.state.copy()
-        base_step = self.state.last_step
+        cycle = ReadCycle(cand, version, fulltext.capture_full_index())
+        fulltext.reset_full_witnesses()
         self._incorporate_staged_stops(cand, explicit=True)
-        rows_new = False
-        cycle_rows: list[dict] = []
+        rows: list[dict] = []
         row_invalidation: tuple[int | None, bool] = (None, False)
         try:
             result = await self._reader_call(self.reader.refresh, self.state.cursor)
@@ -508,96 +538,40 @@ class Observation:
         except Exception:
             cand.history_changed = True
             result = None
+        has_cursor = result is not None and not result.missing
         if result is not None:
             cand.transcript_missing = result.missing
-            complete = result.complete
-            cand.partial_line = not complete and not cand.transcript_missing
-            if not cand.transcript_missing:
-                cand.cursor = result.cursor
-                rows = list(result.rows)
-                cycle_rows = rows
-                rows_new = bool(rows)
-                row_invalidation = await self._apply_rows(cand, rows)
-                cand.evidence.advance_boundary(cand.cursor.last_step)
-                resolved, resolved_invalidation = await self._resolve_pending(cand)
-                rows_new = rows_new or resolved
-                if resolved_invalidation is not None:
-                    max_invalidation, unbounded = row_invalidation
-                    if max_invalidation is None or resolved_invalidation > max_invalidation:
-                        max_invalidation = resolved_invalidation
-                    row_invalidation = (max_invalidation, unbounded)
-                try:
-                    verified = await self._reader_call(
-                        self.reader.verify_cursor, cand.cursor)
-                except Exception:
-                    verified = False
-                if not verified:
-                    self.reader.fulltext.restore_full_index(index_snapshot)
-                    return None
-        else:
-            cand.partial_line = False
+        cand.partial_line = has_cursor and not result.complete
+        if has_cursor:
+            cand.cursor = result.cursor
+            rows = list(result.rows)
+            row_invalidation = await self._apply_rows(cand, rows)
+            cand.evidence.advance_boundary(cand.cursor.last_step)
+            resolved, invalidated = await self._resolve_pending(cand)
+            cycle.rows_new = bool(rows) or resolved
+            previous, unbounded = row_invalidation
+            if invalidated is not None and (previous is None or invalidated > previous):
+                row_invalidation = (invalidated, unbounded)
+            if not await self._cursor_stable(cand):
+                fulltext.restore_full_index(cycle.index_snapshot)
+                return None
 
         pending = cand.evidence.pending
         cand.canceled_background = (
             await self._reader_call(self.reader.background_cancellations, pending)
             if pending else frozenset())
         new_cancel = cand.canceled_background - self.state.canceled_background
-        conversation = None
-        stale = False
-        target_error = None
-        checked = self._needs_conversation(cand, version)
-        run_state = None if checked else self.record.run_state
-        fresh_idle = False
-        verified_target = None
-        if checked:
-            try:
-                conversation = await self._getter_call()
-            except Exception as exc:
-                code = getattr(exc, "code", None)
-                if code in ("target_unavailable", "target_unverified"):
-                    target_error = code
-                else:
-                    stale = True
-        if conversation is not None:
-            run_state = getattr(conversation, "run_state", None)
-            fresh_idle = run_state == "RUN_STATE_IDLE"
-            conv_cid = getattr(conversation, "conversation_id", None)
-            conv_project = getattr(conversation, "project_id", None)
-            conv_env = getattr(conversation, "environment_id", None)
-            expected_project = self.record.project_id
-            expected_env = self.record.environment_id
-            unverified_start = self.record.project_id is None and self.record.op == "start"
-            if unverified_start:
-                expected_project = self.record.requested_project_id
-                expected_env = self.record.requested_environment_id
-            mismatch = (conv_cid != self.record.conversation_id
-                        or (expected_project is not None
-                            and (conv_project != expected_project
-                                 or conv_env != expected_env)))
-            if mismatch:
-                cand.target_mismatch = True
-                self._target_conflict = True
-            elif unverified_start:
-                verified_target = (conv_project, conv_env)
-        if checked and run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
-            if cand.observed_idle and cand.tool_after_stop and cand.stops:
-                self._invalidate_stops(cand)
-        if fresh_idle:
-            cand.observed_idle = True
-        self._incorporate_staged_stops(
-            cand, explicit=False, after_rows=True,
-            rows=cycle_rows, base_step=base_step,
-            row_invalidation=row_invalidation)
-        self._incorporate_staged_stops(
-            cand, explicit=True, after_rows=True,
-            rows=cycle_rows, base_step=base_step,
-            row_invalidation=row_invalidation)
+        await self._check_conversation(cycle)
+        for explicit in (False, True):
+            self._incorporate_staged_stops(
+                cand, explicit=explicit, after_rows=True, rows=rows,
+                base_step=self.state.last_step, row_invalidation=row_invalidation)
         if new_cancel:
             # 同批读到的回复也可能是取消前的进度，迟到的普通 Stop 同样受此边界约束。
             cand.cancel_boundary = cand.last_step
         if cand.cancel_boundary is not None:
             cand.stops = [s for s in cand.stops if cand.keep_after_cancel(s)]
-        current_witnesses = tuple(self.reader.fulltext.full_witnesses())
+        current_witnesses = fulltext.full_witnesses()
         if current_witnesses:
             merged = list(cand.full_witnesses)
             for witness in current_witnesses:
@@ -607,37 +581,19 @@ class Observation:
         if not await self._verify_full_witnesses(
                 current_witnesses, tuple(cand.full_witnesses)):
             self._discard_full_candidate(cand)
-            self.reader.fulltext.restore_full_index(index_snapshot)
-        if checked and cand.canceled_background:
+            fulltext.restore_full_index(cycle.index_snapshot)
+        if cycle.checked and cand.canceled_background:
             confirmed = await self._reader_call(
                 self.reader.background_cancellations, cand.evidence.pending)
             if confirmed != cand.canceled_background:
-                self.reader.fulltext.restore_full_index(index_snapshot)
+                fulltext.restore_full_index(cycle.index_snapshot)
                 return None
-        if result is not None and not cand.transcript_missing:
-            try:
-                verified = await self._reader_call(
-                    self.reader.verify_cursor, cand.cursor)
-            except Exception:
-                verified = False
-            if not verified:
-                self.reader.fulltext.restore_full_index(index_snapshot)
-                return None
-        return {
-            "candidate": cand,
-            "run_state": run_state,
-            "fresh_idle": fresh_idle,
-            "stale": stale,
-            "target_error": target_error,
-            "rows_new": rows_new,
-            "checked": checked,
-            "verified_target": verified_target,
-            "version": version,
-            "full_witnesses": tuple(cand.full_witnesses),
-            "index_snapshot": index_snapshot,
-        }
+        if has_cursor and not await self._cursor_stable(cand):
+            fulltext.restore_full_index(cycle.index_snapshot)
+            return None
+        return cycle
 
-    # ---------- 证据与调度 ----------
+    # ---------- 决策输入与同步提交 ----------
 
     def _observed_models(self, cand: ObservationState) -> list[str]:
         facts = cand.evidence
@@ -649,10 +605,9 @@ class Observation:
                 models.append(model)
         return models
 
-    def _evidence(self, cand: ObservationState, *, run_state: str | None,
-                  fresh_idle: bool, budget_failed: bool,
-                  target_error: str | None, stale: bool,
-                  target_mismatch: bool, history_changed: bool) -> Evidence:
+    def _evidence(self, cycle: ReadCycle, *, budget_failed: bool,
+                  observed_mismatch: bool) -> Evidence:
+        cand = cycle.candidate
         record = self.record
         facts = cand.evidence
         terminal = record.state in TERMINAL_TASK_STATES
@@ -668,20 +623,20 @@ class Observation:
             current_state=record.state,
             delivery=record.delivery,
             reason=record.reason,
-            target_mismatch=target_mismatch,
-            target_error=target_error,
-            stale=stale,
+            target_mismatch=observed_mismatch or record.reason == "target_mismatch",
+            target_error=cycle.target_error,
+            stale=cycle.stale,
             ambiguous_input=facts.ambiguous_input,
             ambiguous_closed=(
                 not facts.ambiguous_input
                 or (facts.last_ambiguous_step is not None
                     and cand.last_step > facts.last_ambiguous_step)),
-            history_changed=history_changed,
+            history_changed=cand.history_changed or facts.history_changed,
             event_gap=self.event_gap,
             input_step=facts.input_step,
             input_unverified=facts.input_unverified,
-            run_state=run_state,
-            fresh_idle=fresh_idle,
+            run_state=cycle.run_state,
+            fresh_idle=cycle.fresh_idle,
             pending_background=len(cand.pending),
             background_canceled=cand.canceled_at_tail,
             background_unknown=facts.background_unknown,
@@ -700,64 +655,144 @@ class Observation:
             sensitive_result=facts.sensitive_result,
         )
 
-    def _stamp(self, cand: ObservationState, run_state: str | None,
-               budget_failed: bool, *,
-               observed_mismatch: bool, history_invalid: bool) -> tuple:
+    def _model_fields(self, cand: ObservationState, *, allowed: bool, stale: bool):
         facts = cand.evidence
-        return (
-            cand.last_step,
-            tuple((item.fully_idle, item.reason, item.step, item.generation)
-                  for item in cand.stops),
-            cand.execution_generation,
-            cand.observed_idle,
-            cand.tool_after_stop,
-            self.event_gap,
-            facts.input_step,
-            facts.input_first_seen,
-            facts.input_unverified,
-            facts.ambiguous_input,
-            facts.last_ambiguous_step,
-            facts.first_input_mismatch,
-            observed_mismatch,
-            history_invalid,
-            cand.transcript_missing,
-            cand.partial_line,
-            facts.background_unknown,
-            tuple(sorted(facts.pending)),
-            cand.canceled_background,
-            cand.cancel_boundary,
-            facts.last_notice_step,
-            tuple(sorted(facts.notice_unresolved)),
-            tuple(sorted(facts.background_unresolved)),
-            tuple(sorted(facts.input_unresolved)),
-            tuple(sorted(facts.reply_unresolved)),
-            facts.reply_step,
-            facts.reply_model,
-            facts.sensitive_result,
-            facts.resource_limit,
-            facts.notice_limit,
-            facts.result_incomplete,
-            facts.last_canceled_step,
-            facts.after_canceled_activity,
-            run_state,
-            budget_failed,
-            facts.history_changed,
+        if stale:
+            observed_models = list(self.record.observed_models)
+        else:
+            observed_models = (
+                self._observed_models(cand) if allowed else [])
+        actual_model = self.record.actual_model if stale else None
+        if (allowed and not stale
+                and facts.reply_step is not None
+                and facts.input_step is not None
+                and facts.reply_step == cand.last_step
+                and not facts.ambiguous_input):
+            actual_model = facts.reply_model
+        warnings = [w for w in self.record.warnings if w != "model_mismatch"]
+        if (actual_model is not None and self.record.requested_model
+                and actual_model != self.record.requested_model):
+            warnings.append("model_mismatch")
+
+        return actual_model, observed_models, warnings
+
+    def _build_commit(self, cycle: ReadCycle, evidence: Evidence,
+                      decision: Decision) -> ObservationCommit | None:
+        cand = cycle.candidate
+        facts = cand.evidence
+        terminal = evidence.terminal_state is not None
+        receipt_pending = evidence.delivery is None and not terminal
+        target_blocked = evidence.target_mismatch or bool(
+            cycle.target_error and not receipt_pending and not cycle.stale and not terminal)
+        actual_model, observed_models, warnings = self._model_fields(
+            cand, allowed=not (receipt_pending or target_blocked or evidence.history_changed),
+            stale=cycle.stale)
+        verified_target = None if cycle.stale else cycle.verified_target
+        result_text = None
+        reply_step = None
+        if decision.state == "completed":
+            if (decision.candidate_reply_step is not None
+                    and decision.candidate_reply_step == facts.reply_step
+                    and facts.reply_text is not None):
+                result_text = facts.reply_text
+                reply_step = decision.candidate_reply_step
+        release = bool(decision.release_slot)
+        pending = cand.pending
+        published_input_step = (None if (
+            target_blocked or facts.ambiguous_input or evidence.history_changed)
+            else facts.input_step)
+        needs_commit = (
+            release
+            or decision.state != self.record.state
+            or decision.reason != self.record.reason
+            or decision.delivery != self.record.delivery
+            or (published_input_step is not None
+                and self.record.input_step != published_input_step)
+            or (target_blocked
+                and not terminal
+                and self.record.input_step is not None)
+            or actual_model != self.record.actual_model
+            or observed_models != self.record.observed_models
+            or warnings != self.record.warnings
+            or self.record.pending_background != len(pending)
+            or (verified_target is not None and self.record.project_id is None)
+            or self.slot.background != pending
+            or self.slot.last_notice_step != facts.last_notice_step
+            or self.slot.activity != decision.activity
+            or self.record.run_state != cycle.run_state
+            or self.record.stale != cycle.stale
+            or self.state.execution_generation != cand.execution_generation
+            or tuple(self.state.stops) != tuple(cand.stops)
+            or cycle.rows_new
         )
+        if not needs_commit:
+            return None
+        clear_boundary = None
+        if (release and decision.activity == "clear"
+                and isinstance(cand.cursor, TranscriptCursor)):
+            clear_boundary = ClearWitness(
+                conversation_id=self.record.conversation_id,
+                project_id=self.record.project_id,
+                environment_id=self.record.environment_id,
+                cursor=cand.cursor,
+                full_witnesses=cand.full_witnesses,
+                ending=decision.reason or decision.state,
+            )
+        actual_field = (
+            actual_model if (
+                actual_model is not None
+                or decision.state in ("completed", "canceled", "failed",
+                                      "uncertain"))
+            else KEEP)
+        if target_blocked:
+            commit_input_step = None
+        elif published_input_step is not None:
+            commit_input_step = published_input_step
+        else:
+            commit_input_step = KEEP
+        return ObservationCommit(
+            state=decision.state,
+            reason=decision.reason,
+            activity=decision.activity,
+            delivery=decision.delivery,
+            input_step=commit_input_step,
+            reply_step=reply_step if reply_step is not None else KEEP,
+            result_text=result_text if result_text is not None else KEEP,
+            observed_models=tuple(observed_models),
+            actual_model=actual_field,
+            warnings=tuple(warnings),
+            pending_background=len(pending),
+            verified_target=(verified_target
+                             if verified_target is not None else KEEP),
+            background=frozenset(pending),
+            last_notice_step=facts.last_notice_step,
+            run_state=(cycle.run_state if cycle.run_state is not None else KEEP),
+            stale=cycle.stale,
+            release=release,
+            clear_witness=(clear_boundary
+                           if clear_boundary is not None else KEEP),
+            slot_version=cycle.version,
+        )
+
+    def _discard_superseded(self, cycle: ReadCycle | None) -> None:
+        boundary = self.state.last_step
+        if cycle is not None:
+            self.reader.fulltext.restore_full_index(cycle.index_snapshot)
+            boundary = cycle.candidate.last_step
+        self._staged_stops = [
+            (item, boundary if step is None else step)
+            for item, step in self._staged_stops
+        ]
+        self._drain_activities(explicit_boundary=boundary)
+
+    def _active(self) -> bool:
+        return (not self.manager.closing
+                and self.manager.slots.get(self.record.conversation_id) is self.slot)
 
     async def _wait_change(self, deadline_clock: float) -> str:
         if self.slot.wake.is_set():
             return "event"
         return await wait_for_deadline(self.clock, deadline_clock, self.slot.wake)
-
-    async def _wait_next(self) -> None:
-        index = (-1 if self.recheck == RECHECK_UNKNOWN
-                 else min(self.poll_count, len(self.poll_backoff) - 1))
-        deadline = (self.retry_at if self.retry_at is not None
-                    else self.clock() + self.poll_backoff[index])
-        # 连续本地进展也不能推迟上游状态核验。
-        outcome = await self._wait_change(min(deadline, self.check_at))
-        if outcome == "time" and self.retry_at is None:
-            self.poll_count += 1
 
     async def _pump_source(self) -> None:
         try:
@@ -775,222 +810,48 @@ class Observation:
             self.slot.wake.set()
 
     async def _loop(self) -> None:
-        while True:
-            if self.manager.closing:
-                return
-            if self.manager.slots.get(self.record.conversation_id) is not self.slot:
-                return
+        while self._active():
             self.slot.wake.clear()
             self._drain_activities()
             version = self.slot.version
-            result = await self._read_cycle(version)
-            if self.manager.closing:
-                return
-            if self.manager.slots.get(self.record.conversation_id) is not self.slot:
+            cycle = await self._read_cycle(version)
+            if not self._active():
                 return
             if self._source_error:
                 raise RuntimeError("activity source failed")
             if self.slot.version != version:
-                if isinstance(result, dict):
-                    snapshot = result.get("index_snapshot")
-                    if snapshot is not None:
-                        self.reader.fulltext.restore_full_index(snapshot)
-                boundary = self.state.last_step
-                if isinstance(result, dict):
-                    candidate = result.get("candidate")
-                    if isinstance(candidate, ObservationState):
-                        boundary = candidate.last_step
-                if self._staged_stops:
-                    self._staged_stops = [
-                        (item, boundary if item_boundary is None else item_boundary)
-                        for item, item_boundary in self._staged_stops
-                    ]
-                self._drain_activities(explicit_boundary=boundary)
+                self._discard_superseded(cycle)
                 continue
-            if result is None:
+            if cycle is None:
                 continue
-            cand: ObservationState = result["candidate"]
-            if not result["checked"] and cand == self.state:
-                # 没有新事实，保留上次决策和原复查期限，绝不用旧 IDLE 重新结算。
-                await self._wait_next()
-                continue
-            run_state = result["run_state"]
-            fresh_idle = result["fresh_idle"]
-            stale = result["stale"]
-            target_error = result.get("target_error")
-            rows_new = result["rows_new"]
-            verified_target = result.get("verified_target")
-            witness_snapshot = result.get("full_witnesses", ())
-            if stale:
-                verified_target = None
 
-            facts = cand.evidence
-            receipt_pending = (self.record.delivery is None
-                               and self.record.state not in TERMINAL_TASK_STATES)
-            history_invalid = bool(cand.history_changed or facts.history_changed)
-            observed_mismatch = bool(cand.target_mismatch or self._target_conflict)
-            target_mismatch = bool(
-                observed_mismatch or self.record.reason == "target_mismatch")
-            confirmed_target_failure = bool(
-                target_error and not receipt_pending and not stale
-                and self.record.state not in TERMINAL_TASK_STATES)
-            target_blocked = bool(target_mismatch or confirmed_target_failure)
-            budget_failed = bool(
-                facts.reply_step is not None and facts.reply_text is not None
-                and not self.manager.result_budget_ok(
-                    self.record.task_id,
-                    len(facts.reply_text.encode("utf-8"))))
-            stamp = self._stamp(
-                cand, run_state, budget_failed,
-                observed_mismatch=observed_mismatch,
-                history_invalid=history_invalid)
-            if (stamp, self.record.delivery) != self.last_stamp:
-                self.retries_done = 0
-                self.retry_at = None
-                self.poll_count = 0
-            if self.retry_at is not None and self.clock() >= self.retry_at:
-                self.retries_done += 1
-                self.retry_at = None
+            # 没有新事实时保留原复查期限，绝不用旧 IDLE 重新结算。
+            cand = cycle.candidate
+            if cycle.checked or cand != self.state:
+                facts = cand.evidence
+                observed_mismatch = cand.target_mismatch or self._target_conflict
+                budget_failed = (
+                    facts.reply_step is not None and facts.reply_text is not None
+                    and not self.manager.result_budget_ok(
+                        self.record.task_id, len(facts.reply_text.encode("utf-8"))))
+                evidence = self._evidence(cycle, budget_failed=budget_failed,
+                                          observed_mismatch=observed_mismatch)
+                policy = self.schedule.policy(
+                    cand, evidence, observed_mismatch=observed_mismatch,
+                    budget_failed=budget_failed)
+                decision = decide(evidence, policy)
+                commit = self._build_commit(cycle, evidence, decision)
+                self.state = cand
+                self._staged_stops = []
+                if commit is not None:
+                    self.manager.commit_observation(self.record, self.slot, commit)
+                if decision.release_slot:
+                    return
+                self.schedule.update(decision, version=self.slot.version,
+                                     checked=cycle.checked, stale=cycle.stale)
 
-            policy = DecisionPolicy(
-                retry_budget_exhausted=self.retries_done >= MAX_MISSING_CHECKS,
-                cancel_confirmed=self.retries_done >= 1,
-                needs_input=False,
-            )
-            base_evidence = self._evidence(
-                cand, run_state=run_state, fresh_idle=fresh_idle,
-                budget_failed=budget_failed, target_error=target_error,
-                stale=stale, target_mismatch=target_mismatch,
-                history_changed=history_invalid)
-            decision = decide(base_evidence, policy)
-            # 本轮确认输入也会更新 delivery，只有外部回执应重置下一轮计时。
-            self.last_stamp = (stamp, decision.delivery)
-
-            models_allowed = not (
-                receipt_pending or target_blocked or history_invalid)
-            if stale:
-                observed_models = list(self.record.observed_models)
-            else:
-                observed_models = (
-                    self._observed_models(cand) if models_allowed else [])
-            actual_model = self.record.actual_model if stale else None
-            if (models_allowed and not stale
-                    and facts.reply_step is not None
-                    and facts.input_step is not None
-                    and facts.reply_step == cand.last_step
-                    and not facts.ambiguous_input):
-                actual_model = facts.reply_model
-            warnings = [w for w in self.record.warnings if w != "model_mismatch"]
-            if (actual_model is not None and self.record.requested_model
-                    and actual_model != self.record.requested_model):
-                warnings.append("model_mismatch")
-
-            result_text = None
-            reply_step = None
-            if decision.state == "completed":
-                if (decision.candidate_reply_step is not None
-                        and decision.candidate_reply_step == facts.reply_step
-                        and facts.reply_text is not None):
-                    result_text = facts.reply_text
-                    reply_step = decision.candidate_reply_step
-            release = bool(decision.release_slot)
-            pending = cand.pending
-            published_input_step = (None if (
-                target_blocked or facts.ambiguous_input or history_invalid)
-                else facts.input_step)
-            needs_commit = (
-                release
-                or decision.state != self.record.state
-                or decision.reason != self.record.reason
-                or decision.delivery != self.record.delivery
-                or (published_input_step is not None
-                    and self.record.input_step != published_input_step)
-                or (target_blocked
-                    and self.record.state not in TERMINAL_TASK_STATES
-                    and self.record.input_step is not None)
-                or actual_model != self.record.actual_model
-                or observed_models != self.record.observed_models
-                or warnings != self.record.warnings
-                or self.record.pending_background != len(pending)
-                or (verified_target is not None and self.record.project_id is None)
-                or self.slot.background != pending
-                or self.slot.last_notice_step != facts.last_notice_step
-                or self.slot.activity != decision.activity
-                or self.record.run_state != run_state
-                or self.record.stale != stale
-                or self.state.execution_generation != cand.execution_generation
-                or tuple(self.state.stops) != tuple(cand.stops)
-                or rows_new
-            )
-            self.state = cand
-            self._staged_stops = []
-            clear_boundary = None
-            if (release and decision.activity == "clear"
-                    and isinstance(cand.cursor, TranscriptCursor)):
-                clear_boundary = ClearWitness(
-                    conversation_id=self.record.conversation_id,
-                    project_id=self.record.project_id,
-                    environment_id=self.record.environment_id,
-                    cursor=cand.cursor,
-                    full_witnesses=tuple(witness_snapshot or ()),
-                    ending=decision.reason or decision.state,
-                )
-            if needs_commit:
-                actual_field = (
-                    actual_model if (
-                        actual_model is not None
-                        or decision.state in ("completed", "canceled", "failed",
-                                              "uncertain"))
-                    else KEEP)
-                if target_blocked:
-                    commit_input_step = None
-                elif published_input_step is not None:
-                    commit_input_step = published_input_step
-                else:
-                    commit_input_step = KEEP
-                commit = ObservationCommit(
-                    state=decision.state,
-                    reason=decision.reason,
-                    activity=decision.activity,
-                    delivery=decision.delivery,
-                    input_step=commit_input_step,
-                    reply_step=reply_step if reply_step is not None else KEEP,
-                    result_text=result_text if result_text is not None else KEEP,
-                    observed_models=tuple(observed_models),
-                    actual_model=actual_field,
-                    warnings=tuple(warnings),
-                    pending_background=len(pending),
-                    verified_target=(verified_target
-                                     if verified_target is not None else KEEP),
-                    background=frozenset(pending),
-                    last_notice_step=facts.last_notice_step,
-                    run_state=(run_state if run_state is not None else KEEP),
-                    stale=bool(stale),
-                    release=release,
-                    clear_witness=(clear_boundary
-                                   if clear_boundary is not None else KEEP),
-                    slot_version=version,
-                )
-                self.manager.commit_observation(self.record, self.slot, commit)
-            if release:
-                return
-
-            now = self.clock()
-            # 终态快照冻结后占位仍可能存活，失联轮次不能视为已核验。
-            self.observed_version = None if stale else self.slot.version
-            if result["checked"]:
-                self.check_at = now + self.poll_backoff[-1]
-            self.recheck = decision.recheck
-            if decision.recheck == RECHECK_MISSING:
-                if self.retry_at is None:
-                    index = min(self.retries_done, len(self.verify_backoff) - 1)
-                    self.retry_at = now + self.verify_backoff[index]
-            elif decision.recheck == RECHECK_CANCEL:
-                if self.retry_at is None:
-                    self.retry_at = now + self.verify_backoff[0]
-            else:
-                self.retry_at = None
-            await self._wait_next()
+            outcome = await self._wait_change(self.schedule.deadline())
+            self.schedule.on_wake(outcome)
 
     async def run(self) -> None:
         pump = asyncio.create_task(

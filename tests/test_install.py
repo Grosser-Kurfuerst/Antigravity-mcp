@@ -16,7 +16,8 @@ from helpers import (MockUpstream, ROOT, ensure_runtime_dir, make_env,
 
 SCRIPT = ROOT / "scripts" / "install.sh"
 M1_FILES = ("fulltext.py", "records.py")
-NEW_FILES = M1_FILES
+M2_FILES = ("scheduling.py",)
+NEW_FILES = M1_FILES + M2_FILES
 
 
 def run_install(home: Path, action: str, cwd: Path | None = None):
@@ -623,7 +624,7 @@ class InstallTests(unittest.TestCase):
         return plugin
 
     def test_modular_layouts_upgrade_and_uninstall(self):
-        for omitted in (NEW_FILES,):
+        for omitted in (NEW_FILES, M2_FILES):
             for action in ("install", "uninstall"):
                 with self.subTest(omitted=omitted, action=action), tempfile.TemporaryDirectory() as td:
                     home = Path(td)

@@ -799,7 +799,7 @@ class ReplayHarness:
             self.wait_records.append({
                 "seq": self.wait_seq,
                 "refresh_started": self.obs_refresh_started,
-                "retries": obs.retries_done,
+                "retries": obs.schedule.retries_done,
                 "deadline": deadline,
             })
             self._notify()
@@ -952,24 +952,24 @@ class ReplayHarness:
     async def advance_retry(self, task_id: str, *, timeout: float = 5.0) -> None:
         def ready():
             obs = self.current_obs
-            if (obs is None or not self.obs_waiting or obs.retry_at is None
+            if (obs is None or not self.obs_waiting or obs.schedule.retry_at is None
                     or self._slot_for(task_id) is None):
                 return None
             return obs
 
         obs = await self.wait_until(
             ready, f"等待复查截止点 task={task_id}", timeout)
-        target = obs.retry_at
-        before = obs.retries_done
+        target = obs.schedule.retry_at
+        before = obs.schedule.retries_done
         self.clock.set_at_least(target)
         await self.sync(task_id, timeout=timeout)
 
         def advanced():
             if self._slot_for(task_id) is None:
                 return True
-            if obs.retries_done > before:
+            if obs.schedule.retries_done > before:
                 return True
-            if obs.retry_at is not None and obs.retry_at > target:
+            if obs.schedule.retry_at is not None and obs.schedule.retry_at > target:
                 return True
             return False
 

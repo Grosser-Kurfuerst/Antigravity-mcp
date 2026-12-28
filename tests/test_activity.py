@@ -5,12 +5,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from helpers import (ReplayHarness, append_full_rows, append_main_rows, append_rows,
+from helpers import (ControlledClock, ReplayHarness, append_full_rows, append_main_rows, append_rows,
                      isolated_env, make_background_finish, make_background_start,
                      make_canceled_tool, make_reply, make_tool_planner,
                      make_truncated_row, make_user_input)
 import tasks
-from decision import Activity
+from decision import Activity, Decision, Evidence, RECHECK_MISSING
+from evidence import EvidenceState
+from observer import ObservationState
+from scheduling import ObservationSchedule
 
 
 async def start_task(h: ReplayHarness, prompt: str = "观察任务") -> str:
@@ -33,6 +36,35 @@ class QueueSource:
         self.queue.put_nowait(activity)
 
 
+class ScheduleTests(unittest.TestCase):
+    def test_only_external_receipt_resets_verification(self):
+        clock = ControlledClock()
+        schedule = ObservationSchedule(clock)
+        state = ObservationState(EvidenceState("c1"))
+
+        def observe(delivery):
+            policy = schedule.policy(state, Evidence(delivery=delivery),
+                                     observed_mismatch=False, budget_failed=False)
+            schedule.update(Decision("verifying", None, "accepted", "unknown",
+                                     recheck=RECHECK_MISSING),
+                            version=2, checked=True, stale=False)
+            return policy
+
+        # 本轮将投递状态由 unknown 升级到 accepted，核验期限不应随查询唤醒而推迟。
+        observe("unknown")
+        clock.advance(0.125)
+        self.assertFalse(schedule.needs_conversation(state, state, 2, "verifying"))
+        self.assertTrue(schedule.needs_conversation(state, state, 3, "verifying"))
+        self.assertFalse(observe("accepted").cancel_confirmed)
+        self.assertEqual(schedule.deadline() - clock(), 0.125)
+        clock.advance(0.125)
+        self.assertTrue(schedule.needs_conversation(state, state, 2, "verifying"))
+        self.assertTrue(observe("accepted").cancel_confirmed)
+        self.assertEqual(schedule.deadline() - clock(), 0.5)
+        self.assertFalse(observe("unknown").cancel_confirmed)
+        self.assertEqual(schedule.deadline() - clock(), 0.25)
+
+
 class ActivityAndCloseTests(unittest.IsolatedAsyncioTestCase):
     async def tick(self, h, seconds):
         self.assertEqual(h.wait_records[-1]["deadline"] - h.clock(), seconds)
@@ -47,7 +79,7 @@ class ActivityAndCloseTests(unittest.IsolatedAsyncioTestCase):
                                      initial_rows=[make_user_input(0, "观察任务")]) as h:
                 task_id = await start_task(h)
                 await h.wait_until(lambda: h.obs_waiting, "首次检查未完成")
-                self.assertEqual(h.current_obs.poll_backoff, (1, 2, 4, 8, 32))
+                self.assertEqual(h.current_obs.schedule.poll_backoff, (1, 2, 4, 8, 32))
                 for seconds in (1, 2, 4, 8):
                     await self.tick(h, seconds)
                 self.assertEqual(len(h.get_calls), 1)
@@ -209,7 +241,7 @@ class ActivityAndCloseTests(unittest.IsolatedAsyncioTestCase):
                     obs = await h.wait_until(
                         lambda: (h.current_obs
                                  if h.current_obs is not None
-                                 and h.current_obs.retry_at is not None
+                                 and h.current_obs.schedule.retry_at is not None
                                  and h.obs_waiting else None),
                         "观察器未进入退避等待")
                     snapshot_before = await h.wait_now(task_id)
@@ -233,7 +265,7 @@ class ActivityAndCloseTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(h.wait_seq, base_seq)
                     self.assertEqual(h.clock.subscribe_calls, base_subscribe)
                     self.assertEqual(h.clock.listener_count(), base_listeners)
-                    self.assertEqual(obs.retry_at is not None, True)
+                    self.assertEqual(obs.schedule.retry_at is not None, True)
 
                     # 同一个显式时钟推进直接触发超时，不依赖真实 30 秒等待。
                     waiter = asyncio.create_task(
