@@ -501,6 +501,10 @@ class Observation:
         return changed, max_invalidation
 
     async def _read_cycle(self, version: int):
+        capture_index = getattr(self.reader, "capture_full_index", None)
+        restore_index = getattr(self.reader, "restore_full_index", None)
+        index_snapshot = capture_index() if callable(capture_index) else None
+        can_restore = callable(restore_index) and index_snapshot is not None
         self._reset_full_witnesses()
         cand = self.state.copy()
         base_step = self.state.last_step
@@ -547,6 +551,8 @@ class Observation:
                     except Exception:
                         verified = False
                     if not verified:
+                        if can_restore:
+                            restore_index(index_snapshot)
                         return None
         else:
             cand.partial_line = False
@@ -610,6 +616,8 @@ class Observation:
         if not await self._verify_full_witnesses(
                 current_witnesses, tuple(cand.full_witnesses)):
             self._discard_full_candidate(cand)
+            if can_restore:
+                restore_index(index_snapshot)
         if (result is not None and not cand.transcript_missing
                 and isinstance(cand.cursor, TranscriptCursor)
                 and getattr(self.reader, "verify_cursor", None) is not None):
@@ -618,6 +626,8 @@ class Observation:
             except Exception:
                 verified = False
             if not verified:
+                if can_restore:
+                    restore_index(index_snapshot)
                 return None
         return {
             "candidate": cand,
@@ -630,6 +640,7 @@ class Observation:
             "verified_target": verified_target,
             "version": version,
             "full_witnesses": tuple(cand.full_witnesses),
+            "index_snapshot": index_snapshot if can_restore else None,
         }
 
     # ---------- 证据与调度 ----------
@@ -777,6 +788,11 @@ class Observation:
             if self._source_error:
                 raise RuntimeError("activity source failed")
             if self.slot.version != version:
+                if isinstance(result, dict):
+                    snapshot = result.get("index_snapshot")
+                    restore_index = getattr(self.reader, "restore_full_index", None)
+                    if snapshot is not None and callable(restore_index):
+                        restore_index(snapshot)
                 boundary = self.state.last_step
                 if isinstance(result, dict):
                     candidate = result.get("candidate")

@@ -430,6 +430,15 @@ class TranscriptReader:
         return (info.st_size == cursor.size
                 and info.st_mtime_ns == cursor.mtime_ns)
 
+    def capture_full_index(self):
+        """返回当前全文索引快照；观察版本未确认时可回滚候选索引。"""
+        return (self._full_index, self._last_prefix_verify)
+
+    def restore_full_index(self, snapshot) -> None:
+        if (isinstance(snapshot, tuple) and len(snapshot) == 2
+                and (snapshot[0] is None or isinstance(snapshot[0], _FullIndex))):
+            self._full_index, self._last_prefix_verify = snapshot
+
     def reset_full_witnesses(self) -> None:
         self._full_witnesses = []
         self._last_full_witness = None
