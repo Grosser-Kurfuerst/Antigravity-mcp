@@ -52,6 +52,7 @@ WHITELIST_PLUGIN = [
     "cli.py",
     "conversations.py",
     "decision.py",
+    "dispatch.py",
     "evidence.py",
     "files.py",
     "hook.py",
@@ -59,6 +60,7 @@ WHITELIST_PLUGIN = [
     "limits.py",
     "observer.py",
     "privacy.py",
+    "protocol.py",
     "sidecar.py",
     "targets.py",
     "tasks.py",
@@ -110,9 +112,33 @@ WHITELIST_R2 = frozenset({
     "tasks.py",
     "transcript.py",
 })
+WHITELIST_R3 = frozenset({
+    "__main__.py",
+    "agentapi.py",
+    "cli.py",
+    "conversations.py",
+    "decision.py",
+    "dispatch.py",
+    "evidence.py",
+    "files.py",
+    "hook.py",
+    "hooks.json",
+    "ipc.py",
+    "limits.py",
+    "observer.py",
+    "plugin.json",
+    "privacy.py",
+    "protocol.py",
+    "sidecar.py",
+    "sidecars/bridge/sidecar.json",
+    "targets.py",
+    "tasks.py",
+    "transcript.py",
+})
 KNOWN_LAYOUTS = {
     "baseline": WHITELIST_BASELINE,
     "r2": WHITELIST_R2,
+    "r3": WHITELIST_R3,
 }
 MANIFESTS = ("plugin.json", "hooks.json", "sidecars/bridge/sidecar.json")
 
@@ -708,25 +734,37 @@ def install() -> int:
                 installed_new_wrapper = True
                 stage_wrapper = None
             except BaseException:
+                restore_failures: list[str] = []
                 if installed_new_wrapper and lstat_or_none(wrapper) is not None:
                     try:
                         wrapper.unlink()
                     except OSError:
-                        pass
+                        restore_failures.append("移除新入口")
                 if installed_new_plugin and lstat_or_none(plugin_dir) is not None:
-                    shutil.rmtree(plugin_dir, ignore_errors=True)
+                    try:
+                        shutil.rmtree(plugin_dir)
+                    except OSError:
+                        restore_failures.append("移除新插件")
                 if (moved_old_wrapper and backup_wrapper is not None
                         and lstat_or_none(backup_wrapper) is not None):
                     try:
                         os.rename(backup_wrapper, wrapper)
+                        moved_old_wrapper = False
                     except OSError:
-                        pass
+                        restore_failures.append("恢复旧入口")
                 if (moved_old_plugin and backup_plugin is not None
                         and lstat_or_none(backup_plugin) is not None):
                     try:
                         os.rename(backup_plugin, plugin_dir)
+                        moved_old_plugin = False
                     except OSError:
-                        pass
+                        restore_failures.append("恢复旧插件")
+                if restore_failures:
+                    sys.stderr.write(
+                        "错误: 安装失败，且恢复原版本未完成（"
+                        + "、".join(dict.fromkeys(restore_failures))
+                        + "）；已保留原版本的可恢复副本。\n")
+                    raise SystemExit(1)
                 raise
             if backup_plugin is not None and lstat_or_none(backup_plugin) is not None:
                 shutil.rmtree(backup_plugin, ignore_errors=True)

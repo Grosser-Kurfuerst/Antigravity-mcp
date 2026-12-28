@@ -606,23 +606,38 @@ class InstallTests(unittest.TestCase):
                         ".agy-bridge-stage-", ".antigravity-bridge.bak.",
                         ".agy-bridge.bak.")))
 
+    def _write_manifest(self, plugin: Path, manifest: dict) -> None:
+        (plugin / ".agy-bridge-files").write_text(
+            json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8")
+
     def _downgrade_to_baseline_layout(self, home: Path) -> Path:
         """在临时 HOME 中构造旧版 18 文件布局快照，不依赖 Git 历史。"""
         plugin = plugin_dir(home)
-        for name in ("decision.py", "evidence.py"):
+        for name in ("decision.py", "evidence.py", "dispatch.py", "protocol.py"):
             (plugin / name).unlink()
         observation = plugin / "observation.py"
         observation.write_text("# baseline observation snapshot\n", encoding="utf-8")
         manifest_path = plugin / ".agy-bridge-files"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         files = manifest["files"]
-        files.pop("decision.py")
-        files.pop("evidence.py")
+        for name in ("decision.py", "evidence.py", "dispatch.py", "protocol.py"):
+            files.pop(name)
         files["observation.py"] = hashlib.sha256(
             observation.read_bytes()).hexdigest()
-        manifest_path.write_text(
-            json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
-            encoding="utf-8")
+        self._write_manifest(plugin, manifest)
+        return plugin
+
+    def _downgrade_to_r2_layout(self, home: Path) -> Path:
+        """在临时 HOME 中构造 R2 的 19 文件布局快照，不依赖 Git 历史。"""
+        plugin = plugin_dir(home)
+        for name in ("dispatch.py", "protocol.py"):
+            (plugin / name).unlink()
+        manifest_path = plugin / ".agy-bridge-files"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for name in ("dispatch.py", "protocol.py"):
+            manifest["files"].pop(name)
+        self._write_manifest(plugin, manifest)
         return plugin
 
     def test_baseline_layout_upgrade_replaces_tree_and_installed_commands_run(self):
@@ -643,8 +658,10 @@ class InstallTests(unittest.TestCase):
                 (plugin / ".agy-bridge-files").read_text(encoding="utf-8"))
             self.assertIn("decision.py", manifest["files"])
             self.assertIn("evidence.py", manifest["files"])
+            self.assertIn("dispatch.py", manifest["files"])
+            self.assertIn("protocol.py", manifest["files"])
             self.assertNotIn("observation.py", manifest["files"])
-            self.assertEqual(len(manifest["files"]), 19)
+            self.assertEqual(len(manifest["files"]), 21)
             self.assertEqual(
                 json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))["disabled"],
                 True)
@@ -739,6 +756,132 @@ class InstallTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue((plugin / "linked").is_symlink())
             self.assertEqual(list(target.iterdir()), [])
+
+
+    def test_r2_layout_upgrade_and_direct_uninstall_preserve_contract(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            plugin = self._downgrade_to_r2_layout(home)
+            self.assertFalse((plugin / "dispatch.py").exists())
+            self.assertFalse((plugin / "protocol.py").exists())
+            upgraded = run_install(home, "install")
+            self.assertEqual(upgraded.returncode, 0, upgraded.stderr.decode())
+            self.assertTrue((plugin / "dispatch.py").is_file())
+            self.assertTrue((plugin / "protocol.py").is_file())
+            manifest = json.loads(
+                (plugin / ".agy-bridge-files").read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["files"]), 21)
+            self.assertEqual(
+                json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))["disabled"],
+                True)
+            again = run_install(home, "install")
+            self.assertEqual(again.returncode, 0, again.stderr.decode())
+            help_result = subprocess.run(
+                [str(wrapper_path(home)), "--help"], cwd=str(home),
+                env=make_env(home), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(help_result.returncode, 0, help_result.stderr)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            plugin = self._downgrade_to_r2_layout(home)
+            (plugin / ".agy-bridge-stage-lock").write_text("user", encoding="utf-8")
+            rejected = run_install(home, "install")
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertTrue((plugin / "dispatch.py").exists() is False)
+            (plugin / ".agy-bridge-stage-lock").unlink()
+            removed = run_install(home, "uninstall")
+            self.assertEqual(removed.returncode, 0, removed.stderr.decode())
+            self.assertFalse(plugin.exists())
+            self.assertFalse(wrapper_path(home).exists())
+
+    def test_r3_install_requires_all_modules_and_rejects_manifest_mixed_layout(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            plugin = plugin_dir(home)
+            for missing in ("dispatch.py", "protocol.py"):
+                with self.subTest(missing=missing):
+                    self.assertEqual(run_install(home, "install").returncode, 0)
+                    (plugin / missing).unlink()
+                    rejected = run_install(home, "install")
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertTrue((plugin / ".agy-bridge-install").is_file())
+                    self.assertTrue((plugin / "cli.py").is_file())
+                    cleaned = run_install(home, "uninstall")
+                    self.assertEqual(cleaned.returncode, 0, cleaned.stderr.decode())
+                    self.assertFalse(plugin.exists())
+            # 混合布局：清单集合不等于任一完整已知布局，升级与卸载都必须拒绝。
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            manifest_path = plugin / ".agy-bridge-files"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["files"].pop("protocol.py")
+            manifest["files"]["observation.py"] = hashlib.sha256(b"x").hexdigest()
+            self._write_manifest(plugin, manifest)
+            before = regular_files_snapshot(plugin)
+            for action in ("install", "uninstall"):
+                result = run_install(home, action)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(plugin.is_dir())
+                self.assertEqual(regular_files_snapshot(plugin), before)
+
+    def test_rollback_failure_reports_explicitly_and_keeps_recoverable_backups(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home"
+            home.mkdir()
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            plugin = plugin_dir(home)
+            wrapper = wrapper_path(home)
+            repo = base / "repo"
+            shutil.copytree(ROOT / "plugin", repo / "plugin",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            (repo / "bin").mkdir(parents=True)
+            shutil.copy2(ROOT / "bin" / "agy-bridge", repo / "bin" / "agy-bridge")
+            (repo / "scripts").mkdir(parents=True)
+            copied_script = repo / "scripts" / "install.sh"
+            shutil.copy2(SCRIPT, copied_script)
+            script_text = copied_script.read_text(encoding="utf-8")
+            # 入口替换后注入失败，且让旧入口恢复也失败，验证保留可恢复副本。
+            anchor = (
+                '                os.replace(stage_wrapper, wrapper)\n'
+                '                installed_new_wrapper = True\n'
+            )
+            self.assertIn(anchor, script_text)
+            injected = anchor + '                raise OSError("injected wrapper replace failure")\n'
+            script_text = script_text.replace(anchor, injected, 1)
+            restore_anchor = (
+                '                if (moved_old_wrapper and backup_wrapper is not None\n'
+                '                        and lstat_or_none(backup_wrapper) is not None):\n'
+                '                    try:\n'
+                '                        os.rename(backup_wrapper, wrapper)\n'
+            )
+            self.assertIn(restore_anchor, script_text)
+            script_text = script_text.replace(
+                restore_anchor,
+                restore_anchor.replace(
+                    '                        os.rename(backup_wrapper, wrapper)\n',
+                    '                        raise OSError("injected restore failure")\n',
+                ),
+                1)
+            copied_script.write_text(script_text, encoding="utf-8")
+            failed = subprocess.run(
+                ["bash", str(copied_script), "install"],
+                cwd=str(repo), env=make_env(home),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+            self.assertNotEqual(failed.returncode, 0)
+            stderr = failed.stderr.decode()
+            self.assertIn("恢复原版本未完成", stderr)
+            self.assertNotIn("Traceback", stderr)
+            self.assertTrue(plugin.is_dir())
+            self.assertTrue((plugin / "cli.py").is_file())
+            self.assertFalse(wrapper.exists())
+            wrapper_backups = list((home / ".local" / "bin").glob(
+                ".agy-bridge.bak.*"))
+            self.assertEqual(len(wrapper_backups), 1)
+            self.assertTrue(wrapper_backups[0].is_file())
 
 
 if __name__ == "__main__":

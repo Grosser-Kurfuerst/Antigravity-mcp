@@ -1,4 +1,4 @@
-"""常驻 Sidecar：单实例本机控制通道、P1 派发状态机与 Stop 通知接收。"""
+"""常驻 Sidecar：组装依赖、控制通道、帧路由与 Stop 通知接收。"""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import targets
 import transcript
 from agentapi import send_message as agentapi_send_message
 from conversations import Conversation, ConversationError, ConversationPage, WriteReceipt
+from dispatch import Dispatcher
 from hook import Stop
 from ipc import (
     CONTROL_LIMIT,
@@ -29,51 +30,15 @@ from ipc import (
     write_frame,
 )
 from observer import Observation, StopInbox
-from tasks import (
-    Limits,
-    TaskError,
-    TaskManager,
-    snapshot,
-    wait_task,
-)
-from transcript import Baseline, ClearWitness, TranscriptCursor, TranscriptError
+from tasks import Limits, TaskError, TaskManager
 
 PROTOCOL_VERSION = protocol.PROTOCOL_VERSION
-MAX_PROMPT_BYTES = protocol.MAX_PROMPT_BYTES
-MAX_TITLE_BYTES = protocol.MAX_TITLE_BYTES
-MAX_CURSOR_BYTES = protocol.MAX_CURSOR_BYTES
-MAX_INT = protocol.MAX_INT
-ID_RE = protocol.ID_RE
-TASK_RE = protocol.TASK_RE
-REQUEST_RE = protocol.REQUEST_RE
-MODEL_RE = protocol.MODEL_RE
-MODEL_ALIASES = protocol.MODEL_ALIASES
-
-MESSAGES = {
-    "invalid_request": "请求格式或参数无效。",
-    "not_implemented": "当前阶段尚未实现该操作。",
-    "protocol_mismatch": "协议版本或实例不匹配，请同时更新 CLI 与插件。",
-    "target_unavailable": "目标会话不存在或不可用。",
-    "target_unverified": "无法核实目标会话。",
-    "target_mismatch": "目标与预期不一致。",
-    "upstream_unavailable": conversations.UPSTREAM_MESSAGE,
-    "unavailable": "本机服务不可用。",
-    "busy": "会话仍在执行。",
-    "activity_unknown": "无法确认会话当前活动。",
-    "binding_conflict": "目标会话已被其他任务占用。",
-    "request_conflict": "相同请求 ID 的参数不一致。",
-    "invalid_cursor": "游标无效或已失效，请从第一页重新查询。",
-    "invalid_offset": "正文偏移超出范围。",
-    "task_unavailable": "任务不存在或已不在当前实例。",
-    "resource_limit": "资源限制已满，请稍后重试。",
-    "permission_denied": "当前用户无权访问。",
-    "transport_error": "本机连接中断。",
-}
+MESSAGES = protocol.MESSAGES
 
 
 class SidecarError(TaskError):
     def __init__(self, code: str, message: str | None = None, *, extra: dict | None = None):
-        text = message or MESSAGES.get(code, "请求失败。")
+        text = protocol.error_message(code, message)
         super().__init__(code, text, extra=extra)
 
 
@@ -85,31 +50,11 @@ def _log(text: str) -> None:
         pass
 
 
-def _error(code: str, message: str | None = None, *, extra: dict | None = None) -> SidecarError:
-    return SidecarError(code, message, extra=extra)
-
-
-def _valid_id(value) -> bool:
-    return protocol.valid_id(value)
-
-
-def _valid_task(value) -> bool:
-    return protocol.valid_task_id(value)
-
-
-def _valid_int(value, low: int, high: int) -> bool:
-    return protocol.valid_int(value, low, high)
-
-
 def _validate_args(op, args) -> None:
     try:
         protocol.validate_args(op, args)
     except protocol.ProtocolError as exc:
         raise SidecarError(exc.code, exc.message) from None
-
-
-def _expand_model(model: str | None) -> str | None:
-    return protocol.expand_model(model)
 
 
 class Sidecar:
@@ -144,6 +89,15 @@ class Sidecar:
             mark_known=self.manager.mark_known,
         )
         self._read_semaphore = asyncio.Semaphore(limits_cfg.MAX_FILE_READS)
+        self.dispatcher = Dispatcher(
+            manager=self.manager,
+            targets=self.targets,
+            get_conversation=self._get,
+            create_conversation=lambda *args, **kwargs: self._create(*args, **kwargs),
+            send_message=lambda *args, **kwargs: self._send(*args, **kwargs),
+            reader_factory=self._reader_factory,
+            read_semaphore=self._read_semaphore,
+        )
         self._active_controls = 0
 
     def _start_observation(self, record, slot, inbox):
@@ -244,12 +198,8 @@ class Sidecar:
             return WriteReceipt("unknown", conversation_id, "invalid_response", True)
         return receipt
 
-    def _receipt_error(self, reason: str | None) -> SidecarError:
-        if reason == "upstream_unavailable":
-            return SidecarError("upstream_unavailable")
-        if reason in MESSAGES:
-            return SidecarError(reason)
-        return SidecarError("invalid_request")
+    def shutdown(self) -> None:
+        self.manager.shutdown()
 
     async def dispatch(self, op: str, args: dict, request_id: str) -> dict:
         _validate_args(op, args)
@@ -270,418 +220,9 @@ class Sidecar:
             raise SidecarError(exc.code, exc.message,
                                extra=getattr(exc, "extra", None)) from None
 
-    async def _execute(self, op: str, args: dict, request_id: str, task_id: str) -> dict:
-        if op == "projects":
-            return await self._execute_projects(args)
-        if op == "sessions":
-            return await self._execute_sessions(args)
-        if op == "start":
-            return await self._execute_start(args, request_id, task_id)
-        if op == "send":
-            return await self._execute_send(args, request_id, task_id)
-        if op == "status":
-            if "conversation_id" in args:
-                return await self._execute_status_session(args)
-            return self._execute_status_task(args)
-        if op == "wait":
-            return await self._execute_wait(args)
-        raise _error("not_implemented")
-
-    async def _execute_projects(self, args: dict) -> dict:
-        return await self.targets.projects(args)
-
-    async def _execute_sessions(self, args: dict) -> dict:
-        return await self.targets.sessions(args)
-
-    def _reserve(self, conversation_id: str, request_id: str):
-        try:
-            return self.manager.reserve(conversation_id, request_id)
-        except TaskError as exc:
-            raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
-
-    def _ensure_reservation(self, reservation) -> None:
-        if not self.manager.reservation_valid(reservation):
-            raise SidecarError("busy")
-
-    def _assert_expected(self, conversation_id: str, conversation: Conversation,
-                         expected_project_id: str | None, expected_env_present: bool,
-                         expected_environment_id: str | None) -> None:
-        if expected_project_id is not None and conversation.project_id != expected_project_id:
-            raise SidecarError("target_mismatch", extra={"conversation_id": conversation_id})
-        if expected_env_present and conversation.environment_id != expected_environment_id:
-            raise SidecarError("target_mismatch", extra={"conversation_id": conversation_id})
-
-    @staticmethod
-    def _create_windows_block(manager: TaskManager, conversation_id: str,
-                              project_id: str) -> None:
-        for window in manager.active_windows_for_project(project_id):
-            if not manager.known_before(conversation_id, window.opened_ns):
-                raise SidecarError("busy")
-
-    def _ensure_write_upstream(self) -> None:
-        if self.manager.stale_active():
-            raise SidecarError("upstream_unavailable")
-
-    @staticmethod
-    def _normalize_clear_witness(witness, conversation: Conversation):
-        if isinstance(witness, ClearWitness):
-            return witness
-        if isinstance(witness, TranscriptCursor):
-            return ClearWitness(
-                conversation_id=conversation.conversation_id,
-                project_id=conversation.project_id,
-                environment_id=conversation.environment_id,
-                cursor=witness,
-            )
-        return None
-
-    @staticmethod
-    def _clear_witness_matches(witness: ClearWitness,
-                               conversation: Conversation) -> bool:
-        return (witness.conversation_id == conversation.conversation_id
-                and witness.project_id == conversation.project_id
-                and witness.environment_id == conversation.environment_id)
-
-    def _drop_clear_witness(self, conversation_id: str) -> None:
-        self.manager.drop_clear_witness(conversation_id)
-
-    @staticmethod
-    def _supports_clear_baseline(reader) -> bool:
-        method = getattr(reader, "baseline", None)
-        if not callable(method):
-            return False
-        try:
-            return "clear_witness" in inspect.signature(method).parameters
-        except (TypeError, ValueError):
-            return False
-
-    def shutdown(self) -> None:
-        self.manager.shutdown()
-
-    async def _execute_start(self, args: dict, request_id: str, task_id: str) -> dict:
-        project_id = args["project_id"]
-        prompt = args["prompt"]
-        environment_id = args.get("environment_id")
-        title = args.get("title")
-        model = _expand_model(args.get("model"))
-        self._ensure_write_upstream()
-        await self.targets.resolve_project(
-            project_id, environment_id, need_environment=True)
-        # await 期间其它任务可能已确认全局失联；在创建窗口和任务登记前再次复核。
-        self._ensure_write_upstream()
-        if self.manager.active_task_count() >= self.manager.limits.max_active_tasks:
-            raise SidecarError("resource_limit")
-        try:
-            self.manager.ensure_result_capacity()
-        except TaskError as exc:
-            raise SidecarError(exc.code, exc.message) from None
-        record = None
-        window = None
-        try:
-            window = self.manager.open_create_window(task_id, project_id)
-            record = self.manager.create_task(
-                task_id, "start", request_id, project_id, environment_id, model, prompt)
-            receipt = await self._create(
-                project_id, prompt, environment_id=environment_id, title=title, model=model)
-        except asyncio.CancelledError:
-            if window is not None:
-                self.manager.close_create_window(task_id)
-            if record is not None:
-                self.manager.release_result(task_id)
-            raise
-        except TaskError:
-            if window is not None:
-                self.manager.close_create_window(task_id)
-            self.manager.release_result(task_id)
-            raise
-        except Exception:
-            if window is not None:
-                self.manager.close_create_window(task_id)
-            if record is None:
-                self.manager.release_result(task_id)
-                raise SidecarError("resource_limit") from None
-            return self.manager.settle_unbound_start(
-                record, receipt_kind="unknown", reason="transport_error")
-        if receipt.kind == "not_sent":
-            self.manager.close_create_window(task_id)
-            self.manager.discard_unbound_start(record)
-            error = self._receipt_error(receipt.reason)
-            self.manager.cache_request_error(request_id, error)
-            raise error
-        cid = receipt.conversation_id
-        if not isinstance(cid, str) or not ID_RE.fullmatch(cid):
-            self.manager.close_create_window(task_id)
-            return self.manager.settle_unbound_start(
-                record, receipt_kind=receipt.kind, reason=receipt.reason)
-        window = self.manager.close_create_window(task_id)
-        baseline = Baseline.empty(cid)
-        started_ns = window.opened_ns if window is not None else self.manager.now_ns()
-        inbox = StopInbox(cid, started_ns=started_ns)
-        try:
-            slot = self.manager.bind_start_conversation(
-                record, cid, baseline=baseline, inbox=inbox,
-                started_ns=started_ns)
-        except TaskError as exc:
-            raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
-        if window is not None:
-            if window.overflow:
-                inbox.report_gap()
-            else:
-                for stop in window.stops:
-                    if stop.conversation == cid and stop.started_ns > window.opened_ns:
-                        inbox.receive(stop)
-        # 先保护目标并保留窗口内通知，再核实归属。
-        target_verified = False
-        conversation: Conversation | None = receipt.conversation
-        verification_error: str | None = None
-        if conversation is None and receipt.target_verified:
-            conversation = Conversation(cid, project_id, environment_id, None)
-        if conversation is None:
-            try:
-                conversation = await self._get(cid)
-            except SidecarError as exc:
-                verification_error = exc.code
-            except Exception:
-                verification_error = "upstream_unavailable"
-        if conversation is not None:
-            if not self.manager.verify_start_target(
-                    record, slot,
-                    project_id=conversation.project_id,
-                    environment_id=conversation.environment_id,
-                    run_state=conversation.run_state):
-                return snapshot(record)
-            target_verified = True
-        if not target_verified:
-            return self.manager.settle_start_receipt(
-                record, slot, target_verified=False,
-                receipt_kind=receipt.kind, receipt_reason=receipt.reason,
-                verification_error=verification_error)
-        return self.manager.settle_start_receipt(
-            record, slot, target_verified=True,
-            receipt_kind=receipt.kind, receipt_reason=receipt.reason,
-            verification_error=None)
-
-    async def _execute_send(self, args: dict, request_id: str, task_id: str) -> dict:
-        conversation_id = args["conversation_id"]
-        prompt = args["prompt"]
-        if prompt.startswith("-"):
-            raise SidecarError("invalid_request", "正文不能以连字符开头。")
-        self._ensure_write_upstream()
-        model = _expand_model(args.get("model"))
-        expected_project_id = args.get("expected_project_id")
-        expected_env_present = "expected_environment_id" in args
-        expected_environment_id = args.get("expected_environment_id")
-        reservation = None
-        upgraded = False
-        try:
-            reservation = self._reserve(conversation_id, request_id)
-            conversation = await self._get(conversation_id)
-            self._ensure_reservation(reservation)
-            self.manager.mark_known(conversation_id)
-            self._assert_expected(
-                conversation_id, conversation, expected_project_id,
-                expected_env_present, expected_environment_id)
-            await self.targets.conversation_exists_allowed(
-                conversation.project_id, conversation.environment_id)
-            self._create_windows_block(self.manager, conversation_id,
-                                       conversation.project_id)
-            if conversation.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
-                raise SidecarError("busy")
-            if conversation.run_state != "RUN_STATE_IDLE":
-                raise SidecarError("activity_unknown")
-            raw_witness = self.manager.session_clear_witness.get(conversation_id)
-            witness = self._normalize_clear_witness(raw_witness, conversation)
-            if raw_witness is not None and witness is None:
-                self._drop_clear_witness(conversation_id)
-                raise SidecarError("activity_unknown")
-            if witness is not None and not self._clear_witness_matches(
-                    witness, conversation):
-                self._drop_clear_witness(conversation_id)
-                raise SidecarError("target_mismatch", extra={
-                    "conversation_id": conversation_id})
-            reader = self._reader_factory(conversation_id)
-            use_witness = witness is not None and self._supports_clear_baseline(reader)
-            try:
-                async with self._read_semaphore:
-                    if use_witness:
-                        baseline = await asyncio.to_thread(
-                            reader.baseline, clear_witness=witness)
-                    else:
-                        baseline = await asyncio.to_thread(reader.baseline)
-            except TranscriptError as exc:
-                if use_witness:
-                    self._drop_clear_witness(conversation_id)
-                raise SidecarError("activity_unknown", exc.message) from None
-            except Exception:
-                if use_witness:
-                    self._drop_clear_witness(conversation_id)
-                raise SidecarError("activity_unknown") from None
-            self._ensure_reservation(reservation)
-            if baseline.pending:
-                raise SidecarError("busy")
-            latest = await self._get(conversation_id)
-            self._ensure_reservation(reservation)
-            if (latest.conversation_id != conversation.conversation_id
-                    or latest.project_id != conversation.project_id
-                    or latest.environment_id != conversation.environment_id):
-                raise SidecarError("target_mismatch", extra={"conversation_id": conversation_id})
-            self._assert_expected(
-                conversation_id, latest, expected_project_id,
-                expected_env_present, expected_environment_id)
-            await self.targets.conversation_exists_allowed(
-                latest.project_id, latest.environment_id)
-            if use_witness and not self._clear_witness_matches(witness, latest):
-                self._drop_clear_witness(conversation_id)
-                raise SidecarError("target_mismatch", extra={
-                    "conversation_id": conversation_id})
-            if latest.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
-                raise SidecarError("busy")
-            if latest.run_state != "RUN_STATE_IDLE":
-                raise SidecarError("activity_unknown")
-            try:
-                async with self._read_semaphore:
-                    await asyncio.to_thread(reader.verify_unchanged, baseline)
-            except TranscriptError as exc:
-                if use_witness:
-                    self._drop_clear_witness(conversation_id)
-                raise SidecarError("activity_unknown", exc.message) from None
-            except Exception:
-                if use_witness:
-                    self._drop_clear_witness(conversation_id)
-                raise SidecarError("activity_unknown") from None
-            self._ensure_reservation(reservation)
-            # 以下为无 await 的最终提交段：再次复核全局 stale 后才登记任务/占位。
-            self._ensure_reservation(reservation)
-            self._ensure_write_upstream()
-            if conversation_id in self.manager.slots:
-                existing = self.manager.slots[conversation_id]
-                if existing.activity == "unknown":
-                    raise SidecarError("activity_unknown")
-                raise SidecarError("busy")
-            self._create_windows_block(self.manager, conversation_id,
-                                       latest.project_id)
-            if self.manager.active_task_count() >= self.manager.limits.max_active_tasks:
-                raise SidecarError("resource_limit")
-            started_ns = self.manager.now_ns()
-            inbox = StopInbox(conversation_id, started_ns=started_ns)
-            try:
-                record, slot = self.manager.register_send_task(
-                    task_id, request_id,
-                    conversation_id=conversation_id,
-                    project_id=latest.project_id,
-                    environment_id=latest.environment_id,
-                    run_state=latest.run_state,
-                    model=model, prompt=prompt, baseline=baseline,
-                    inbox=inbox, started_ns=started_ns,
-                    reservation=reservation)
-            except TaskError as exc:
-                raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
-            upgraded = True
-            reservation = None
-        finally:
-            if reservation is not None and not upgraded:
-                self.manager.release_reservation(reservation)
-        receipt = await self._send(conversation_id, prompt, model=model)
-        if receipt.kind == "not_sent":
-            if self.manager.rollback_send_not_sent(
-                    record, slot, conversation_id=conversation_id):
-                error = self._receipt_error(receipt.reason)
-                self.manager.cache_request_error(request_id, error)
-                raise error
-            return snapshot(record)
-        return self.manager.apply_send_receipt(
-            record, slot,
-            conversation_id=conversation_id,
-            receipt_kind=receipt.kind,
-            receipt_conversation_id=receipt.conversation_id,
-            receipt_reason=receipt.reason,
-            target_verified=receipt.target_verified is True)
-
-    async def _execute_wait(self, args: dict) -> dict:
-        timeout_seconds = args.get("timeout_seconds", 30)
-        try:
-            return await wait_task(
-                self.manager, args["task_id"], timeout_seconds)
-        except TaskError as exc:
-            raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
-
-    def _execute_status_task(self, args: dict) -> dict:
-        try:
-            record = self.manager.get_task(args["task_id"])
-            self.manager.request_recheck(record.task_id)
-            return snapshot(record, offset=args.get("offset", 0),
-                            limit=args.get("limit", 4096))
-        except TaskError as exc:
-            raise SidecarError(exc.code, exc.message, extra=exc.extra) from None
-
-    async def _session_clear_witness_valid(self, conversation: Conversation) -> bool:
-        conversation_id = conversation.conversation_id
-        raw_witness = self.manager.session_clear_witness.get(conversation_id)
-        witness = self._normalize_clear_witness(raw_witness, conversation)
-        if witness is None or not self._clear_witness_matches(witness, conversation):
-            return False
-        try:
-            reader = self._reader_factory(conversation_id)
-        except Exception:
-            return False
-        verify = getattr(reader, "verify_cursor", None)
-        if not callable(verify):
-            return False
-        try:
-            result = verify(witness.cursor)
-            if inspect.isawaitable(result):
-                result = await result
-            if result is not True:
-                return False
-            if witness.full_witnesses:
-                verify_full = getattr(reader, "verify_full_witness", None)
-                if not callable(verify_full):
-                    return False
-                for item in witness.full_witnesses:
-                    value = verify_full(item)
-                    if inspect.isawaitable(value):
-                        value = await value
-                    if value is not True:
-                        return False
-            return True
-        except Exception:
-            return False
-
-    async def _execute_status_session(self, args: dict) -> dict:
-        conversation = await self._get(args["conversation_id"])
-        data = conversation.status_data()
-        slot = self.manager.slots.get(args["conversation_id"])
-        if slot is not None:
-            data["active_task_id"] = slot.task_id
-            self.manager.request_recheck(slot.task_id)
-            if conversation.activity == "busy" or slot.activity == "busy":
-                data["activity"] = "busy"
-            else:
-                data["activity"] = (slot.activity
-                                    if slot.activity in ("busy", "clear", "unknown")
-                                    else "unknown")
-        else:
-            remembered = self.manager.session_activity.get(args["conversation_id"])
-            if conversation.activity == "busy":
-                data["activity"] = "busy"
-            elif remembered == "clear":
-                # 旧 clear 仅在目标、主记录边界及全文指纹未变化时复用；不扫描全量历史。
-                # 文件追加或状态变化只影响本次展示，不丢弃边界证明，交给 send 路径核验旧前缀。
-                raw_witness = self.manager.session_clear_witness.get(
-                    args["conversation_id"])
-                witness = self._normalize_clear_witness(raw_witness, conversation)
-                if raw_witness is not None and (
-                        witness is None
-                        or not self._clear_witness_matches(witness, conversation)):
-                    self._drop_clear_witness(args["conversation_id"])
-                if conversation.run_state != "RUN_STATE_IDLE":
-                    data["activity"] = "unknown"
-                else:
-                    valid = await self._session_clear_witness_valid(conversation)
-                    data["activity"] = "clear" if valid else "unknown"
-            elif remembered in ("busy", "unknown"):
-                data["activity"] = remembered
-        return data
+    async def _execute(self, op: str, args: dict, request_id: str,
+                       task_id: str) -> dict:
+        return await self.dispatcher.execute(op, args, request_id, task_id)
 
     async def handle_control(self, reader: asyncio.StreamReader,
                              writer: asyncio.StreamWriter) -> None:
@@ -762,7 +303,7 @@ class Sidecar:
         if not isinstance(request["instance_id"], str) or request["instance_id"] != self.instance_id:
             return error("protocol_mismatch")
         request_id = request["request_id"]
-        if not isinstance(request_id, str) or not REQUEST_RE.fullmatch(request_id):
+        if not protocol.valid_request_id(request_id):
             return error("invalid_request")
         op = request["op"]
         args = request["args"]
