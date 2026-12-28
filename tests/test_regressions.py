@@ -48,6 +48,7 @@ from helpers import (
     write_agentapi_script,
     write_project_config,
     write_transcript,
+    write_transcript_parts,
     BIN,
 )
 import agentapi
@@ -1122,6 +1123,301 @@ class R1AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual((final["state"], final["reason"]),
                                              ("uncertain", "ambiguous_input"))
                             self.assert_no_reply_fields(final)
+
+    async def test_f2_stored_full_witness_appended_conflict_and_positive_tails(self):
+        full_text = "存储全文开头__" + "文" * 80 + "__存储全文结尾"
+        for mode in ("duplicate", "unrelated", "conflict"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                with isolated_env(home), backoff():
+                    async with ReplayHarness(home) as h:
+                        task_id = await self._start_task(h, "存储全文冲突")
+                        user = [make_user_input(0, "存储全文冲突")]
+                        append_main_rows(home, "c1", user)
+                        append_full_rows(home, "c1", user)
+                        await h.sync(task_id)
+                        main_reply = make_truncated_row(make_reply(1, full_text), 12)
+                        full_reply = make_reply(1, full_text)
+                        append_main_rows(home, "c1", [main_reply])
+                        append_full_rows(home, "c1", [full_reply])
+                        await h.sync(task_id)
+                        before = await h.status(task_id)
+                        self.assertEqual(before["state"], "verifying")
+                        self.assertEqual(before["input_step"], 0)
+                        if mode == "duplicate":
+                            append_full_rows(home, "c1", [make_reply(1, full_text)])
+                        elif mode == "unrelated":
+                            append_full_rows(home, "c1", [
+                                make_reply(2, "无关合法追加__" + "后" * 40 + "__尾部")])
+                        else:
+                            append_full_rows(home, "c1", [
+                                make_reply(1, "冲突旧正文__" + "旧" * 80 + "__冲突结尾")])
+                        await h.stop(fully_idle=True)
+                        await h.sync(task_id)
+                        if mode in ("duplicate", "unrelated"):
+                            done = await h.status(task_id)
+                            self.assertEqual(
+                                (done["state"], done["result"]["text"]),
+                                ("completed", full_text), f"{mode} 不得误伤: {done}")
+                            self.assertEqual(done["reply_step"], 1)
+                            self.assertNotIn("c1", h.app.manager.slots)
+                            self.assertEqual(h.agentapi_calls(), [])
+                        else:
+                            blocked = await h.finish_budget(task_id)
+                            self.assertEqual(
+                                (blocked["state"], blocked["reason"]),
+                                ("uncertain", "result_incomplete"),
+                                f"追加冲突副本不得交付: {blocked}")
+                            self.assert_no_reply_fields(blocked)
+                            self.assertIn("c1", h.app.manager.slots)
+                            self.assertNotEqual(
+                                (await h.session_status("c1"))["activity"], "clear")
+                            self.assertEqual(
+                                [c for c in h.commits if c["task_id"] == task_id
+                                 and c.get("state") == "completed"], [])
+                            # 恢复完整记录后可按原步骤重新核实并完成。
+                            write_transcript_parts(
+                                home, "c1",
+                                user + [main_reply], user + [full_reply])
+                            await h.sync(task_id)
+                            recovered = await h.finish_budget(task_id)
+                            self.assertEqual(
+                                (recovered["state"], recovered["result"]["text"]),
+                                ("completed", full_text))
+                            self.assertNotIn("c1", h.app.manager.slots)
+
+    async def test_f7_invalidated_full_notice_restores_pending_and_never_revives(self):
+        full_finish = make_background_finish(3, "c1", 2)
+        main_finish = make_truncated_row(full_finish, 12)
+        prompt = "通知全文失效"
+        main_rows = [make_user_input(0, prompt), make_tool_planner(1),
+                     make_background_start("c1", 2), main_finish,
+                     make_reply(4, "通知失效后的回复")]
+        full_rows = [main_rows[0], main_rows[1], main_rows[2], full_finish,
+                     main_rows[4]]
+        mutated = dict(full_finish)
+        mutated["content"] = full_finish["content"].replace(
+            "finished with result:", "unverified notification:")
+        self.assertTrue(mutated["content"].startswith(full_finish["content"][:12]))
+        self.assertTrue(mutated["content"].endswith(full_finish["content"][-12:]))
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            with isolated_env(home), backoff():
+                async with ReplayHarness(home) as h:
+                    task_id = await self._start_task(h, prompt)
+                    append_main_rows(home, "c1", main_rows)
+                    append_full_rows(home, "c1", full_rows)
+                    await h.sync(task_id)
+                    record = h.app.manager.tasks[task_id]
+                    await h.wait_until(
+                        lambda: record.state == "verifying"
+                        and record.pending_background == 0
+                        and record.input_step == 0,
+                        "未进入已采信通知后的 verifying 状态")
+                    # 把完整记录中已采信的通知改为非完成通知。
+                    write_transcript_parts(
+                        home, "c1", main_rows,
+                        [full_rows[0], full_rows[1], full_rows[2], mutated,
+                         full_rows[4]])
+                    await h.stop(fully_idle=True)
+                    await h.sync(task_id)
+                    immediately = await h.status(task_id)
+                    self.assertEqual(immediately["pending_background"], 1)
+                    self.assert_no_reply_fields(immediately)
+                    self.assertEqual(
+                        [c for c in h.commits if c["task_id"] == task_id
+                         and c.get("state") == "completed"], [])
+                    # 下一次轮询按原步骤重读失效通知，仍不得复活旧 completed 结论。
+                    await h.sync(task_id)
+                    later = await h.status(task_id)
+                    self.assertNotEqual(later["state"], "completed")
+                    self.assertEqual(later["pending_background"], 1)
+                    self.assert_no_reply_fields(later)
+                    self.assertIn("c1", h.app.manager.slots)
+                    self.assertNotEqual(
+                        (await h.session_status("c1"))["activity"], "clear")
+                    # 恢复有效通知后按原步骤重新核实，后台清零并正常交付。
+                    write_transcript_parts(home, "c1", main_rows, full_rows)
+                    await h.sync(task_id)
+                    await h.sync(task_id)
+                    recovered = await h.status(task_id)
+                    self.assertEqual(
+                        (recovered["state"], recovered["result"]["text"],
+                         recovered["reply_step"]),
+                        ("completed", "通知失效后的回复", 4))
+                    self.assertEqual(recovered["pending_background"], 0)
+                    self.assertNotIn("c1", h.app.manager.slots)
+
+    async def test_f7_invalidated_full_background_start_requires_revalidation(self):
+        prompt = "后台全文失效"
+        full_start = make_background_start("c1", 2)
+        main_start = make_truncated_row(full_start, 12)
+        finish = make_background_finish(3, "c1", 2)
+        reply = make_reply(4, "后台失效后的回复")
+        main_rows = [make_user_input(0, prompt), make_tool_planner(1),
+                     main_start, finish, reply]
+        full_rows = [main_rows[0], main_rows[1], full_start, finish, reply]
+        mutated = dict(full_start)
+        mutated["content"] = full_start["content"].replace(
+            "c1/task-2", "c1/task-99")
+        self.assertTrue(mutated["content"].startswith(full_start["content"][:12]))
+        self.assertTrue(mutated["content"].endswith(full_start["content"][-12:]))
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            with isolated_env(home), backoff():
+                async with ReplayHarness(home) as h:
+                    task_id = await self._start_task(h, prompt)
+                    append_main_rows(home, "c1", main_rows)
+                    append_full_rows(home, "c1", full_rows)
+                    await h.sync(task_id)
+                    record = h.app.manager.tasks[task_id]
+                    await h.wait_until(
+                        lambda: record.state == "verifying"
+                        and record.pending_background == 0,
+                        "未进入已采信后台启动后的 verifying 状态")
+                    write_transcript_parts(
+                        home, "c1", main_rows,
+                        [full_rows[0], full_rows[1], mutated, finish, reply])
+                    await h.stop(fully_idle=True)
+                    await h.sync(task_id)
+                    await h.sync(task_id)
+                    blocked = await h.status(task_id)
+                    self.assertEqual(
+                        (blocked["state"], blocked["reason"]),
+                        ("uncertain", "activity_unknown"),
+                        f"后台启动全文失效必须进入未知: {blocked}")
+                    self.assert_no_reply_fields(blocked)
+                    self.assertIn("c1", h.app.manager.slots)
+                    await h.sync(task_id)
+                    later = await h.status(task_id)
+                    self.assertNotEqual(later["state"], "completed")
+                    self.assert_no_reply_fields(later)
+
+    async def test_f1_f6_late_first_matching_input_keeps_early_stop(self):
+        for mode in ("send", "start"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                with isolated_env(home), backoff():
+                    initial = simple_history("c1") if mode == "send" else []
+                    if mode == "start":
+                        # 空文件已存在时 Stop 会记录文件身份，覆盖迟写首输入的豁免分支。
+                        write_transcript(home, "c1", [])
+                    async with ReplayHarness(home, initial_rows=initial) as h:
+                        if mode == "send":
+                            def fake_send(cid, prompt, *, model):
+                                return conversations.WriteReceipt(
+                                    "accepted", cid, None, True)
+                            h.app._send_message = fake_send
+                            prompt = "续发迟输入"
+                            started = await h.app.dispatch("send", {
+                                "conversation_id": "c1", "prompt": prompt,
+                            }, h.next_req())
+                            task_id = started["task_id"]
+                            self.assertEqual(started["delivery"], "accepted")
+                            rows = [make_user_input(2, prompt),
+                                    make_reply(3, "续发迟输入结果")]
+                        else:
+                            prompt = "新建迟输入"
+                            started = await h.app.dispatch("start", {
+                                "project_id": "p1", "environment_id": "w1",
+                                "prompt": prompt,
+                            }, h.next_req())
+                            task_id = started["task_id"]
+                            rows = [make_user_input(0, prompt),
+                                    make_reply(1, "新建迟输入结果")]
+                        from hook import Stop
+                        inbox = h.app.inboxes["c1"]
+                        deadline = time.monotonic() + 2.0
+                        while time.monotonic_ns() <= inbox.started_ns:
+                            if time.monotonic() > deadline:
+                                self.fail("无法生成晚于窗口的 Stop 时间")
+                        now = time.monotonic_ns()
+                        self.assertTrue(h.app.receive_stop(Stop(
+                            "c1", "", True, "NO_TOOL_CALL", now,
+                            secrets.token_hex(16))))
+                        # 停止信号和首个匹配输入/回复在同一同步段追加，随后才让出循环。
+                        append_main_rows(home, "c1", rows)
+                        append_full_rows(home, "c1", rows)
+                        await h.sync(task_id)
+                        done = await h.status(task_id)
+                        self.assertEqual(
+                            (done["state"], done["reply_step"],
+                             done["result"]["text"]),
+                            ("completed", rows[-1]["step_index"],
+                             rows[-1]["content"]), f"{mode} 不得丢失首输入迟写 Stop")
+                        self.assertNotIn("c1", h.app.manager.slots)
+                        self.assertEqual(len(h.create_log_calls()),
+                                         1 if mode == "start" else 0)
+                        if mode == "send":
+                            self.assertEqual(len(h.agentapi_calls()), 0)
+
+    async def test_f1_f6_late_first_input_stop_rejected_by_new_conflicts(self):
+        for mode in ("second_input", "tool", "background"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                home = Path(td)
+                with isolated_env(home), backoff():
+                    async with ReplayHarness(
+                        home, initial_rows=simple_history("c1")
+                    ) as h:
+                        def fake_send(cid, prompt, *, model):
+                            return conversations.WriteReceipt(
+                                "accepted", cid, None, True)
+                        h.app._send_message = fake_send
+                        prompt = f"冲突{mode}"
+                        started = await h.app.dispatch("send", {
+                            "conversation_id": "c1", "prompt": prompt,
+                        }, h.next_req())
+                        task_id = started["task_id"]
+                        from hook import Stop
+                        inbox = h.app.inboxes["c1"]
+                        deadline = time.monotonic() + 2.0
+                        while time.monotonic_ns() <= inbox.started_ns:
+                            if time.monotonic() > deadline:
+                                self.fail("无法生成晚于窗口的 Stop 时间")
+                        now = time.monotonic_ns()
+                        self.assertTrue(h.app.receive_stop(Stop(
+                            "c1", "", True, "NO_TOOL_CALL", now,
+                            secrets.token_hex(16))))
+                        if mode == "second_input":
+                            rows = [make_user_input(2, prompt),
+                                    make_user_input(3, "第二用户输入"),
+                                    make_reply(4, "不应交付")]
+                        elif mode == "tool":
+                            rows = [make_user_input(2, prompt),
+                                    make_tool_planner(3),
+                                    make_reply(4, "不应交付")]
+                        else:
+                            rows = [make_user_input(2, prompt),
+                                    make_background_start("c1", 3),
+                                    make_reply(4, "不应交付")]
+                        append_main_rows(home, "c1", rows)
+                        append_full_rows(home, "c1", rows)
+                        await h.sync(task_id)
+                        if mode == "second_input":
+                            result = await h.finish_budget(task_id)
+                            self.assertEqual(
+                                (result["state"], result["reason"]),
+                                ("uncertain", "ambiguous_input"))
+                            self.assert_no_reply_fields(result)
+                            self.assertIn("c1", h.app.manager.slots)
+                            self.assertNotEqual(
+                                (await h.session_status("c1"))["activity"], "clear")
+                        elif mode == "tool":
+                            result = await h.finish_budget(task_id)
+                            self.assertEqual(
+                                (result["state"], result["reason"]),
+                                ("uncertain", "missing_stop"))
+                            self.assert_no_reply_fields(result)
+                            self.assertIn("c1", h.app.manager.slots)
+                        else:
+                            result = await h.status(task_id)
+                            self.assertEqual(result["state"], "running")
+                            self.assertEqual(result["pending_background"], 1)
+                            self.assert_no_reply_fields(result)
+                            self.assertIn("c1", h.app.manager.slots)
+                        self.assertEqual(
+                            [c for c in h.commits if c["task_id"] == task_id
+                             and c.get("state") == "completed"], [])
 
     # ---------- §3.1 F2 全文对齐扩展 ----------
     async def test_f2_fulltext_alignment_acceptance_matrix(self):

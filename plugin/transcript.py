@@ -185,6 +185,8 @@ class FileWitness:
     size: int
     mtime_ns: int
     digest: str = ""
+    # 仅保存已读步骤行的规范摘要，用于发现追加的同号冲突副本，不保留全文。
+    step_digests: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -578,12 +580,23 @@ class TranscriptReader:
             except OSError:
                 pass
 
-    def verify_full_prefix(self, witness: FileWitness | None) -> bool:
-        """确认旧边界时的全文前缀未变；允许边界之后纯追加。"""
+    def verify_full_prefix(self, witness: FileWitness | None,
+                           trusted: dict[int, str] | None = None) -> bool:
+        """确认旧边界前缀未变，并检查纯追加中已采信步骤是否出现冲突副本。"""
         if (not isinstance(witness, FileWitness)
                 or witness.file_name != self.full_path.name
                 or not witness.digest):
             return False
+        expected: dict[int, str] = {}
+        if isinstance(witness.step_digests, tuple):
+            for item in witness.step_digests:
+                if (isinstance(item, tuple) and len(item) == 2
+                        and type(item[0]) is int and isinstance(item[1], str)):
+                    expected[item[0]] = item[1]
+        if isinstance(trusted, dict):
+            for step, digest in trusted.items():
+                if type(step) is int and isinstance(digest, str):
+                    expected[step] = digest
         fd = files.open_relative(self.full_path, self.root, directory=False)
         if fd is None:
             return False
@@ -602,7 +615,43 @@ class TranscriptReader:
                 digest.update(chunk)
                 offset += len(chunk)
                 remaining -= len(chunk)
-            return digest.hexdigest() == witness.digest
+            if digest.hexdigest() != witness.digest:
+                return False
+            appended_size = info.st_size - witness.size
+            if appended_size <= 0:
+                return True
+            if appended_size > MAX_BYTES:
+                return False
+            appended = bytearray()
+            offset = witness.size
+            while len(appended) < appended_size:
+                chunk = os.pread(fd, min(65536, appended_size - len(appended)),
+                                 offset)
+                if not chunk:
+                    return False
+                appended.extend(chunk)
+                offset += len(chunk)
+            if not appended or appended[-1:] != b"\n":
+                return False
+            try:
+                rows = self._parse_complete_rows(
+                    bytes(appended[:-1]).split(b"\n"), "result_incomplete")
+            except TranscriptError:
+                return False
+            for row in rows:
+                idx = row.get("step_index")
+                if type(idx) is not int or idx < 0:
+                    return False
+                expected_digest = expected.get(idx)
+                if expected_digest is None:
+                    continue
+                try:
+                    row_digest = _canonical_row_digest(row)
+                except (TypeError, ValueError, RecursionError):
+                    return False
+                if row_digest != expected_digest:
+                    return False
+            return True
         except (AttributeError, OSError):
             return False
         finally:
@@ -712,6 +761,10 @@ class TranscriptReader:
                 same = False
             if not same:
                 raise TranscriptError("result_incomplete", "完整正文存在冲突。")
+        try:
+            row_digest = _canonical_row_digest(matches[0])
+        except (TypeError, ValueError, RecursionError):
+            raise TranscriptError("result_incomplete", "完整正文无法规范化。") from None
         aligned = self._align_full_row(matches[0], main_row)
         witness = FileWitness(
             file_name=self.full_path.name,
@@ -720,6 +773,7 @@ class TranscriptReader:
             size=info.st_size,
             mtime_ns=info.st_mtime_ns,
             digest=hashlib.sha256(raw).hexdigest(),
+            step_digests=((step_index, row_digest),),
         )
         self._last_full_witness = witness
         self._full_witnesses.append(witness)

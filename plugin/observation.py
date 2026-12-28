@@ -72,6 +72,8 @@ class ObservationState:
     reply_unresolved_row: dict | None = None
     reply_source_row: dict | None = None
     notice_unresolved: dict[int, dict] = field(default_factory=dict)
+    background_unresolved: dict[int, dict] = field(default_factory=dict)
+    full_undo: list[dict] = field(default_factory=list)
     stops: list[Activity] = field(default_factory=list)
     observed_idle: bool = False
     tool_after_stop: bool = False
@@ -84,7 +86,16 @@ class ObservationState:
             pending=set(self.pending),
             model_steps=list(self.model_steps),
             stops=list(self.stops),
-            notice_unresolved=dict(self.notice_unresolved),
+            notice_unresolved={key: dict(value)
+                               for key, value in self.notice_unresolved.items()},
+            background_unresolved={key: dict(value)
+                                   for key, value in self.background_unresolved.items()},
+            full_undo=[
+                {key: (dict(value) if key == "row" and isinstance(value, dict)
+                       else value)
+                 for key, value in operation.items()}
+                for operation in self.full_undo
+            ],
             input_source_row=(dict(self.input_source_row)
                               if self.input_source_row is not None else None),
             reply_source_row=(dict(self.reply_source_row)
@@ -197,11 +208,32 @@ class Observation:
             if value is not True:
                 return False
         prefix = getattr(self.reader, "verify_full_prefix", None)
+        if not callable(prefix):
+            return True
+        trusted: dict[int, str] = {}
         for witness in stored:
-            if witness in exact or not callable(prefix):
+            pairs = getattr(witness, "step_digests", ()) or ()
+            if not isinstance(pairs, tuple):
+                continue
+            for item in pairs:
+                if (isinstance(item, tuple) and len(item) == 2
+                        and type(item[0]) is int and isinstance(item[1], str)):
+                    trusted[item[0]] = item[1]
+        accepts_trusted = True
+        try:
+            params = list(inspect.signature(prefix).parameters.values())
+            accepts_trusted = len(params) >= 2
+        except (TypeError, ValueError):
+            accepts_trusted = True
+        for witness in stored:
+            if witness in exact:
                 continue
             try:
-                value = await self._reader_call("verify_full_prefix", witness)
+                if accepts_trusted:
+                    value = await self._reader_call(
+                        "verify_full_prefix", witness, trusted)
+                else:
+                    value = await self._reader_call("verify_full_prefix", witness)
             except Exception:
                 return False
             if value is not True:
@@ -210,8 +242,34 @@ class Observation:
 
     @staticmethod
     def _discard_full_candidate(cand: ObservationState) -> None:
-        """全文文件指纹失效时丢弃本轮基于全文的输入/回复候选，等待重新核实。"""
+        """全文文件指纹失效时丢弃本轮基于全文的输入/回复/通知/后台候选，等待重新核实。"""
         cand.full_witnesses = ()
+        for operation in reversed(cand.full_undo):
+            if not isinstance(operation, dict):
+                continue
+            kind = operation.get("kind")
+            step = operation.get("step")
+            row = operation.get("row")
+            if kind == "notice":
+                if type(step) is int and isinstance(row, dict):
+                    cand.notice_unresolved[step] = dict(row)
+                if operation.get("removed"):
+                    task_id = operation.get("task_id")
+                    if isinstance(task_id, str):
+                        cand.pending.add(task_id)
+                if cand.last_notice_step == step:
+                    cand.last_notice_step = operation.get("previous_last_notice_step")
+            elif kind == "background_added":
+                task_id = operation.get("task_id")
+                if isinstance(task_id, str):
+                    cand.pending.discard(task_id)
+                if type(step) is int and isinstance(row, dict):
+                    cand.background_unresolved[step] = dict(row)
+            elif kind == "background_unknown":
+                cand.background_unknown = bool(operation.get("previous_unknown", False))
+                if type(step) is int and isinstance(row, dict):
+                    cand.background_unresolved[step] = dict(row)
+        cand.full_undo = []
         if cand.reply_source_row is not None:
             cand.reply_unresolved_row = dict(cand.reply_source_row)
             cand.reply_source_row = None
@@ -298,7 +356,8 @@ class Observation:
             cand.tool_after_stop = False
 
     @staticmethod
-    def _rows_invalidate_stop_after(rows: list[dict], boundary: int | None) -> bool:
+    def _rows_invalidate_stop_after(rows: list[dict], boundary: int | None,
+                                    *, input_step: int | None = None) -> bool:
         if not isinstance(boundary, int):
             return bool(rows)
         for row in rows:
@@ -309,7 +368,14 @@ class Observation:
                 continue
             kind = row.get("type")
             status = row.get("status")
-            if kind == "USER_INPUT" or status == "CANCELED":
+            if kind == "USER_INPUT":
+                # 首个同轮匹配输入的迟写不撤销同轮早到的 Stop；后续输入仍使 Stop 失效。
+                if (input_step is not None and idx == input_step
+                        and row.get("source") == "USER_EXPLICIT"
+                        and status == "DONE"):
+                    continue
+                return True
+            if status == "CANCELED":
                 return True
             if kind == "GENERIC" and status == "RUNNING":
                 return True
@@ -342,7 +408,8 @@ class Observation:
                     # 新记录无法使更早的 Stop 失效。
                     old_step = (base_step if base_step is not None
                                 else (boundary if explicit else cand.last_step))
-                    if self._rows_invalidate_stop_after(rows or [], old_step):
+                    if self._rows_invalidate_stop_after(
+                            rows or [], old_step, input_step=cand.input_step):
                         continue
             else:
                 step = boundary if explicit else cand.last_step
@@ -358,6 +425,33 @@ class Observation:
                 if item.reason == "NO_TOOL_CALL":
                     cand.tool_after_stop = False
             cand.stops.append(item)
+
+    @staticmethod
+    def _record_background_start(cand: ObservationState, row: dict, idx: int,
+                                 content: str, *, cid: str,
+                                 from_full: bool) -> bool:
+        starts = list(__import__("transcript").START.finditer(content))
+        expected = f"{cid}/task-{idx}"
+        if len(starts) != 1 or starts[0].group(1) != expected:
+            previous = cand.background_unknown
+            cand.background_unknown = True
+            if from_full:
+                cand.full_undo.append({
+                    "kind": "background_unknown",
+                    "step": idx,
+                    "row": dict(row),
+                    "previous_unknown": previous,
+                })
+            return False
+        cand.pending.add(expected)
+        if from_full:
+            cand.full_undo.append({
+                "kind": "background_added",
+                "step": idx,
+                "row": dict(row),
+                "task_id": expected,
+            })
+        return True
 
     async def _process_row(self, cand: ObservationState, row: dict, idx: int) -> None:
         if cand.reply_step is not None and idx > cand.reply_step:
@@ -443,21 +537,29 @@ class Observation:
             return
 
         if kind == "GENERIC" and status == "RUNNING":
+            resolved_via_full = False
             starts = list(__import__("transcript").START.finditer(content))
             if not starts and "content" in truncated:
                 resolved, error = await self._resolve_content(row)
                 if error is None:
                     content = resolved.get("content", "")
+                    resolved_via_full = True
                     starts = list(__import__("transcript").START.finditer(content))
             expected = f"{self.record.conversation_id}/task-{idx}"
             if len(starts) != 1 or starts[0].group(1) != expected:
-                cand.background_unknown = True
+                self._record_background_start(
+                    cand, row, idx, "", cid=self.record.conversation_id,
+                    from_full=resolved_via_full)
             else:
-                cand.pending.add(expected)
-                self._invalidate_stops(cand, before_step=idx)
+                if self._record_background_start(
+                        cand, row, idx, content,
+                        cid=self.record.conversation_id,
+                        from_full=resolved_via_full):
+                    self._invalidate_stops(cand, before_step=idx)
             return
 
         if kind == "SYSTEM_MESSAGE" and source == "SYSTEM" and status == "DONE":
+            from_full = "content" in truncated
             resolved, error = await self._resolve_content(row)
             if error is not None:
                 if error == "resource_limit":
@@ -466,10 +568,22 @@ class Observation:
                 return
             from transcript import _finished_task_id
             task_id = _finished_task_id(resolved.get("content", ""))
+            previous_last = cand.last_notice_step
+            removed = False
             if task_id is not None and task_id in cand.pending:
                 cand.pending.discard(task_id)
+                removed = True
                 if cand.last_notice_step is None or idx > cand.last_notice_step:
                     cand.last_notice_step = idx
+            if from_full:
+                cand.full_undo.append({
+                    "kind": "notice",
+                    "step": idx,
+                    "row": dict(row),
+                    "task_id": task_id if removed else None,
+                    "removed": removed,
+                    "previous_last_notice_step": previous_last,
+                })
             return
 
         if kind == "PLANNER_RESPONSE" and source == "MODEL" and status == "DONE":
@@ -642,6 +756,20 @@ class Observation:
                 cand.sensitive_result = False
                 cand.resource_limit = False
                 changed = True
+        if cand.background_unresolved:
+            for idx, row in sorted(list(cand.background_unresolved.items())):
+                resolved, error = await self._resolve_content(row)
+                if error is not None:
+                    if error == "resource_limit":
+                        cand.resource_limit = True
+                    continue
+                cand.background_unresolved.pop(idx, None)
+                content = resolved.get("content", "")
+                if self._record_background_start(
+                        cand, row, idx, content,
+                        cid=self.record.conversation_id, from_full=True):
+                    self._invalidate_stops(cand, before_step=idx)
+                changed = True
         if cand.notice_unresolved:
             for idx, row in sorted(list(cand.notice_unresolved.items())):
                 resolved, error = await self._resolve_content(row)
@@ -652,10 +780,21 @@ class Observation:
                 from transcript import _finished_task_id
                 task_id = _finished_task_id(resolved.get("content", ""))
                 cand.notice_unresolved.pop(idx, None)
+                previous_last = cand.last_notice_step
+                removed = False
                 if task_id is not None and task_id in cand.pending:
                     cand.pending.discard(task_id)
+                    removed = True
                     if cand.last_notice_step is None or idx > cand.last_notice_step:
                         cand.last_notice_step = idx
+                cand.full_undo.append({
+                    "kind": "notice",
+                    "step": idx,
+                    "row": dict(row),
+                    "task_id": task_id if removed else None,
+                    "removed": removed,
+                    "previous_last_notice_step": previous_last,
+                })
                 changed = True
         return changed
 
@@ -836,7 +975,9 @@ class Observation:
             cancel_confirmed=cancel_confirmed,
             partial_line=cand.partial_line,
             transcript_missing=cand.transcript_missing,
-            result_incomplete=(cand.result_incomplete or bool(cand.notice_unresolved)),
+            result_incomplete=(cand.result_incomplete
+                               or bool(cand.notice_unresolved)
+                               or bool(cand.background_unresolved)),
             resource_limit=(cand.resource_limit or cand.notice_limit),
             sensitive_result=cand.sensitive_result,
             retry_budget_exhausted=retry_exhausted,
@@ -869,6 +1010,7 @@ class Observation:
             tuple(sorted(cand.pending)),
             cand.last_notice_step,
             tuple(sorted(cand.notice_unresolved)),
+            tuple(sorted(cand.background_unresolved)),
             cand.reply_step,
             cand.reply_model,
             cand.sensitive_result,
