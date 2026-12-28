@@ -460,6 +460,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                         active = await app.dispatch("send", {
                             "conversation_id": "c2", "prompt": "活跃任务"}, req(1))
                         self.assertEqual(active["delivery"], "accepted")
+                        reserved_before = app.manager.reserved_result_bytes()
+                        self.assertEqual(reserved_before, app.manager.limits.max_result_bytes)
                         blocked = asyncio.create_task(app.dispatch("send", {
                             "conversation_id": "c1", "prompt": "被拦续发"}, req(2)))
                         await asyncio.wait_for(entered.wait(), 2)
@@ -477,8 +479,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn("c1", app.manager.slots)
                         self.assertNotIn("c1", app.manager.reservations)
                         self.assertNotIn("a" * 32 + "." + req(2), app.manager.tasks)
-                        self.assertEqual(app.manager.reserved_result_bytes(),
-                                         app.manager._reservation_size())
+                        self.assertEqual(app.manager.reserved_result_bytes(), reserved_before)
 
                         fail_c2[0] = False
                         app.manager.request_recheck(active["task_id"])

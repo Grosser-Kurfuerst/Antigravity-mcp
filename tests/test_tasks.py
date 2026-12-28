@@ -177,6 +177,84 @@ class ManagerReceiptOwnershipTests(unittest.IsolatedAsyncioTestCase):
             cid, task_id, started_ns=0, baseline=baseline, inbox=inbox)
         return record, slot
 
+    def test_failed_bind_and_old_reservation_cannot_disturb_next_send(self):
+        original = StopInbox("c1", started_ns=0)
+        inboxes = {"c1": original}
+        manager = tasks.TaskManager("a" * 32, inboxes=inboxes)
+        old = manager.reserve("c1", req(1))
+        with self.assertRaises(tasks.TaskError) as error:
+            manager.register_send_task(
+                manager.task_id(req(1)), req(1), conversation_id="c1",
+                project_id="p1", environment_id="w1", run_state="RUN_STATE_IDLE",
+                model=None, prompt="x", baseline=Baseline.empty("c1"),
+                inbox=StopInbox("c1", started_ns=0), started_ns=0, reservation=old)
+        self.assertEqual(error.exception.code, "busy")
+        self.assertIs(inboxes["c1"], original)
+        self.assertFalse(manager.tasks)
+        self.assertFalse(manager.slots)
+        self.assertEqual(manager.reserved_result_bytes(), 0)
+        self.assertTrue(manager.reservation_valid(old))
+        manager.release_reservation(old)
+        del inboxes["c1"]
+        current = manager.reserve("c1", req(2))
+        manager.release_reservation(old)
+        self.assertTrue(manager.reservation_valid(current))
+        record, slot = manager.register_send_task(
+            manager.task_id(req(2)), req(2), conversation_id="c1",
+            project_id="p1", environment_id="w1", run_state="RUN_STATE_IDLE",
+            model=None, prompt="y", baseline=Baseline.empty("c1"),
+            inbox=StopInbox("c1", started_ns=0), started_ns=0, reservation=current)
+        manager.release_slot("c1", manager.task_id(req(1)))
+        self.assertIs(manager.slots["c1"], slot)
+        self.assertIs(inboxes["c1"], slot.inbox)
+        self.assertGreater(manager.reserved_result_bytes(), 0)
+        self.assertTrue(manager.rollback_send_not_sent(record, slot, conversation_id="c1"))
+        self.assertFalse(inboxes)
+        self.assertEqual(manager.reserved_result_bytes(), 0)
+
+    def test_known_time_must_precede_every_creation_in_same_project(self):
+        manager = tasks.TaskManager("a" * 32, inboxes={})
+        window = manager.open_create_window("t1", "p1")
+        manager.mark_known("c1", window.opened_ns)
+        self.assertTrue(manager.creation_blocks_send("c1", "p1"))
+        self.assertFalse(manager.creation_blocks_send("c1", "p2"))
+        manager.open_create_window("t2", "p1")
+        self.assertTrue(manager.creation_blocks_send("c1", "p1"))
+        manager.mark_known("c1", window.opened_ns - 1)
+        manager.mark_known("c1", window.opened_ns + 1)
+        self.assertFalse(manager.creation_blocks_send("c1", "p1"))
+        self.assertTrue(manager.creation_blocks_send("other", "p1"))
+        manager.close_create_window("t1")
+        self.assertTrue(manager.creation_blocks_send("other", "p1"))
+        manager.close_create_window("t2")
+        self.assertFalse(manager.creation_blocks_send("other", "p1"))
+
+    def test_frozen_result_charged_once_while_other_slot_reserves_capacity(self):
+        manager = tasks.TaskManager("a" * 32, inboxes={},
+                                    limits=tasks.Limits(max_result_bytes=6, max_total_result_bytes=12))
+        first, slot = self._send_record(manager)
+        other, _ = self._send_record(manager, 2, "c2")
+        self.assertEqual(manager.reserved_result_bytes(), 12)
+        self.assertTrue(manager.result_budget_ok(first.task_id, 6))
+        self.assertFalse(manager.result_budget_ok("third", 1))
+        self.assertTrue(manager.commit_observation(first, slot, tasks.ObservationCommit(
+            state="completed", reason="NO_TOOL_CALL", activity="busy",
+            result_text="你ok", reply_step=2, slot_version=slot.version)))
+        self.assertEqual(manager.result_bytes_used, 5)
+        self.assertEqual(manager.reserved_result_bytes(), 6)
+        self.assertTrue(manager.commit_observation(first, slot, tasks.ObservationCommit(
+            state="completed", reason="NO_TOOL_CALL", activity="clear",
+            result_text="迟到", reply_step=4, slot_version=slot.version, release=True)))
+        self.assertEqual((first.result_text, first.reply_step), ("你ok", 2))
+        self.assertEqual(manager.result_bytes_used, 5)
+        self.assertEqual(manager.reserved_result_bytes(), 6)
+        self.assertEqual(manager.active_task_count(), 1)
+        self.assertTrue(manager.result_budget_ok(other.task_id, 6))
+        self.assertFalse(manager.result_budget_ok("third", 2))
+        manager.release_slot("c2", other.task_id)
+        self.assertEqual(manager.reserved_result_bytes(), 0)
+        self.assertEqual(manager.result_bytes_used, 5)
+
     async def test_send_receipt_late_after_terminal_or_internal_error_is_ignored(self):
         manager = tasks.TaskManager("a" * 32, inboxes={})
         record, slot = self._send_record(manager)

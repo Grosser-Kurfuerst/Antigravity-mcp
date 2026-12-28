@@ -80,13 +80,6 @@ class Dispatcher:
             raise self._error("target_mismatch",
                               extra={"conversation_id": conversation_id})
 
-    @staticmethod
-    def _create_windows_block(manager: TaskManager, conversation_id: str,
-                              project_id: str) -> None:
-        for window in manager.active_windows_for_project(project_id):
-            if not manager.known_before(conversation_id, window.opened_ns):
-                raise Dispatcher._error("busy")
-
     def _ensure_write_upstream(self) -> None:
         if self.manager.stale_active():
             raise self._error("upstream_unavailable")
@@ -227,8 +220,8 @@ class Dispatcher:
             await self.targets.conversation_exists_allowed(
                 conversation.project_id, conversation.environment_id)
             self._ensure_reservation(reservation)
-            self._create_windows_block(self.manager, conversation_id,
-                                       conversation.project_id)
+            if self.manager.creation_blocks_send(conversation_id, conversation.project_id):
+                raise self._error("busy")
             if conversation.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
                 raise self._error("busy")
             if conversation.run_state != "RUN_STATE_IDLE":
@@ -304,8 +297,8 @@ class Dispatcher:
                 if existing.activity == "unknown":
                     raise self._error("activity_unknown")
                 raise self._error("busy")
-            self._create_windows_block(self.manager, conversation_id,
-                                       latest.project_id)
+            if self.manager.creation_blocks_send(conversation_id, latest.project_id):
+                raise self._error("busy")
             if self.manager.active_task_count() >= self.manager.limits.max_active_tasks:
                 raise self._error("resource_limit")
             started_ns = self.manager.now_ns()

@@ -64,6 +64,7 @@ WHITELIST_PLUGIN = [
     "protocol.py",
     "records.py",
     "scheduling.py",
+    "sessions.py",
     "sidecar.py",
     "targets.py",
     "tasks.py",
@@ -140,12 +141,14 @@ WHITELIST_R3 = frozenset({
 })
 WHITELIST_M1 = WHITELIST_R3 | {"fulltext.py", "records.py"}
 WHITELIST_M2 = WHITELIST_M1 | {"scheduling.py"}
+WHITELIST_M3 = WHITELIST_M2 | {"sessions.py"}
 KNOWN_LAYOUTS = {
     "baseline": WHITELIST_BASELINE,
     "r2": WHITELIST_R2,
     "r3": WHITELIST_R3,
     "m1": WHITELIST_M1,
     "m2": WHITELIST_M2,
+    "m3": WHITELIST_M3,
 }
 MANIFESTS = ("plugin.json", "hooks.json", "sidecars/bridge/sidecar.json")
 

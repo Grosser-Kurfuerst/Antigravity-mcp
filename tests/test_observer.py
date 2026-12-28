@@ -17,6 +17,7 @@ import conversations
 import sidecar
 import transcript
 from hook import Stop
+from observer import StopInbox
 from decision import Activity, Evidence, DecisionPolicy, decide
 
 
@@ -1157,8 +1158,16 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                             transcript_reader=lambda cid: GateReader(
                                 cid, entered, release, gate_enabled),
                             observer_factory=lambda *_: None)
-                        app.manager.session_activity["c1"] = "clear"
-                        app.manager.session_clear_witness["c1"] = witness
+
+                        def publish_clear(number, proof):
+                            task_id = app.manager.task_id(req(number))
+                            app.manager.bind_slot(
+                                "c1", task_id, started_ns=0, inbox=StopInbox("c1", started_ns=0),
+                                baseline=transcript.Baseline.empty("c1"))
+                            app.manager.release_slot(
+                                "c1", task_id, activity="clear", clear_witness=proof)
+
+                        publish_clear(2, witness)
                         status_task = None
                         try:
                             # 先确认同一份有效证明正常返回 clear，避免后续反例空转。
@@ -1188,9 +1197,9 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                             elif mode == "replace":
                                 replacement = transcript.ClearWitness(
                                     "c1", "p1", "w1", cursor)
-                                app.manager.session_clear_witness["c1"] = replacement
+                                publish_clear(3, replacement)
                             else:
-                                app.manager.session_clear_witness.pop("c1", None)
+                                publish_clear(3, None)
                             release.set()
                             session = await asyncio.wait_for(
                                 status_task, timeout=2)

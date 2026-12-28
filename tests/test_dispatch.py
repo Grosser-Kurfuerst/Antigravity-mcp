@@ -309,7 +309,7 @@ class StartAndDedupTests(BaseDispatchTest):
             self.assertEqual(data["state"], "uncertain")
             self.assertEqual(data["reason"], "timeout")
             self.assertNotIn("conversation_id", data)
-            self.assertEqual(app2.manager.active_windows_for_project("p1"), [])
+            self.assertEqual(app2.manager.create_windows, {})
 
             # initial_rejected 保留 ID 和占位，不补发。
             receipts.append(conversations.WriteReceipt(

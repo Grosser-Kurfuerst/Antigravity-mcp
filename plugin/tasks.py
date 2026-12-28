@@ -1,4 +1,4 @@
-"""任务登记、会话占位、创建窗口、游标与 P1 派发状态机。"""
+"""任务登记、请求去重、投递回执、观察提交与结果快照。"""
 
 from __future__ import annotations
 
@@ -9,16 +9,17 @@ import json
 import logging
 import secrets
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import limits
 import privacy
 from decision import Activity, EVENT_GAP
 from hook import Stop
-from transcript import Baseline, ClearWitness, TranscriptCursor
+from sessions import CreateWindow, Reservation, SessionRegistry, SessionSlot
+from transcript import Baseline, ClearWitness
 
 if TYPE_CHECKING:
     from observer import StopInbox
@@ -29,7 +30,6 @@ ACTIVE_TASK_STATES = frozenset({
     "dispatching", "accepted", "running", "needs_input", "verifying", "uncertain",
 })
 TERMINAL_TASK_STATES = frozenset({"completed", "canceled", "failed"})
-MAX_CREATE_WINDOW_STOPS = limits.MAX_CREATE_WINDOW_STOPS
 
 
 class TaskError(Exception):
@@ -49,6 +49,46 @@ class Limits:
     cursor_idle_seconds: float = limits.CURSOR_IDLE_SECONDS
     max_result_bytes: int = limits.MAX_RESULT_BYTES
     max_total_result_bytes: int = limits.MAX_TOTAL_RESULT_BYTES
+
+
+class ResultBudget:
+    """在途任务按单份上限预留空间，已发布快照按 UTF-8 实际字节占用空间。"""
+
+    def __init__(self, limits: Limits):
+        self.limits = limits
+        self.used = 0
+        self._reserved: dict[str, int] = {}
+
+    def has_reservation(self, task_id: str) -> bool:
+        return task_id in self._reserved
+
+    def reserved_bytes(self) -> int:
+        return sum(self._reserved.values())
+
+    def ensure_capacity(self) -> int:
+        size = min(self.limits.max_result_bytes, self.limits.max_total_result_bytes)
+        if self.used + self.reserved_bytes() + size > self.limits.max_total_result_bytes:
+            raise TaskError("resource_limit", "结果快照空间不足，请稍后重试。")
+        return size
+
+    def reserve(self, task_id: str) -> None:
+        self._reserved[task_id] = self.ensure_capacity()
+
+    def release(self, task_id: str) -> None:
+        self._reserved.pop(task_id, None)
+
+    def fits(self, task_id: str, size: int) -> bool:
+        if size < 0 or size > self.limits.max_result_bytes:
+            return False
+        others = self.reserved_bytes() - self._reserved.get(task_id, 0)
+        return self.used + others + size <= self.limits.max_total_result_bytes
+
+    def try_store(self, task_id: str, size: int) -> bool:
+        if not self.fits(task_id, size):
+            return False
+        self.release(task_id)
+        self.used += size
+        return True
 
 
 @dataclass
@@ -89,47 +129,6 @@ class TaskRecord:
     last_observed_at: str | None = None
     stale: bool = False
     pending_background: int | None = None
-
-
-@dataclass
-class Reservation:
-    conversation_id: str
-    request_id: str
-    generation: int
-
-
-@dataclass
-class SessionSlot:
-    conversation_id: str
-    task_id: str
-    version: int
-    activity: str
-    background: set[str] = field(default_factory=set)
-    inbox: StopInbox | None = None
-    observe: asyncio.Task | None = None
-    waiters: set = field(default_factory=set)
-    baseline: Baseline | None = None
-    last_notice_step: int | None = None
-    activities: deque = field(default_factory=deque)
-    wake: asyncio.Event = field(default_factory=asyncio.Event)
-
-
-@dataclass
-class CreateWindow:
-    task_id: str
-    project_id: str
-    opened_ns: int
-    stops: list[Stop] = field(default_factory=list)
-    overflow: bool = False
-
-    def add_stop(self, stop: Stop) -> None:
-        if self.overflow:
-            return
-        if len(self.stops) >= MAX_CREATE_WINDOW_STOPS:
-            self.overflow = True
-            self.stops.clear()
-            return
-        self.stops.append(stop)
 
 
 def snapshot(record: TaskRecord, *, offset: int = 0, limit: int = 4096) -> dict:
@@ -221,7 +220,6 @@ class TaskManager:
                  limits: Limits | None = None, clock=None, wall_clock=None,
                  observer_factory=None):
         self.instance_id = instance_id
-        self.inboxes = inboxes
         self.limits = limits or Limits()
         self.clock = time.monotonic if clock is None else clock
         self.wall_clock = (lambda: datetime.now(timezone.utc)) if wall_clock is None else wall_clock
@@ -229,18 +227,16 @@ class TaskManager:
         self._secret = secrets.token_bytes(32)
         self.requests: dict[str, RequestEntry] = {}
         self.tasks: dict[str, TaskRecord] = {}
-        self.reservations: dict[str, Reservation] = {}
-        self.slots: dict[str, SessionSlot] = {}
-        self.create_windows: dict[str, CreateWindow] = {}
-        self.known_conversations: dict[str, int] = {}
-        self.session_activity: dict[str, str] = {}
-        self.session_clear_witness: dict[str, ClearWitness] = {}
-        self.result_bytes_used = 0
-        self._result_reservations: dict[str, int] = {}
+        self._results = ResultBudget(self.limits)
+        self._sessions = SessionRegistry(inboxes)
+        # 只暴露实时只读映射，避免在管理器以外替换占位或续发证明。
+        self.slots = MappingProxyType(self._sessions.slots)
+        self.reservations = MappingProxyType(self._sessions.reservations)
+        self.create_windows = MappingProxyType(self._sessions.create_windows)
+        self.session_activity = MappingProxyType(self._sessions.session_activity)
+        self.session_clear_witness = MappingProxyType(self._sessions.session_clear_witness)
         self._orphan_waiters: dict[str, set] = {}
         self.closing = False
-        self._generation = 0
-        self._last_slot_version = 0
 
     def task_id(self, request_id: str) -> str:
         return f"{self.instance_id}.{request_id}"
@@ -275,28 +271,25 @@ class TaskManager:
         active.update(self.create_windows.keys())
         for task_id, record in self.tasks.items():
             if (record.state in ACTIVE_TASK_STATES
-                    and task_id in self._result_reservations):
+                    and self._results.has_reservation(task_id)):
                 active.add(task_id)
         return len(active)
 
-    def reserved_result_bytes(self) -> int:
-        return sum(self._result_reservations.values())
+    @property
+    def result_bytes_used(self) -> int:
+        return self._results.used
 
-    def _reservation_size(self) -> int:
-        return min(self.limits.max_result_bytes, self.limits.max_total_result_bytes)
+    def reserved_result_bytes(self) -> int:
+        return self._results.reserved_bytes()
 
     def ensure_result_capacity(self) -> None:
-        need = self._reservation_size()
-        if (self.result_bytes_used + self.reserved_result_bytes() + need
-                > self.limits.max_total_result_bytes):
-            raise TaskError("resource_limit", "结果快照空间不足，请稍后重试。")
+        self._results.ensure_capacity()
 
-    def _reserve_result(self, task_id: str) -> None:
-        self.ensure_result_capacity()
-        self._result_reservations[task_id] = self._reservation_size()
+    def release_result(self, task_id: str) -> None:
+        self._results.release(task_id)
 
-    def _release_result(self, task_id: str) -> None:
-        self._result_reservations.pop(task_id, None)
+    def result_budget_ok(self, task_id: str, size: int) -> bool:
+        return self._results.fits(task_id, size)
 
     @staticmethod
     def _drop_baseline(record: TaskRecord | None,
@@ -306,17 +299,6 @@ class TaskManager:
             record.baseline = None
         if slot is not None:
             slot.baseline = None
-
-    def release_result(self, task_id: str) -> None:
-        self._release_result(task_id)
-
-    def result_budget_ok(self, task_id: str, size: int) -> bool:
-        if size < 0 or size > self.limits.max_result_bytes:
-            return False
-        others = sum(value for key, value in self._result_reservations.items()
-                     if key != task_id)
-        return (self.result_bytes_used + others + size
-                <= self.limits.max_total_result_bytes)
 
     def stale_active(self) -> bool:
         for record in self.tasks.values():
@@ -409,7 +391,7 @@ class TaskManager:
                     project_id: str, environment_id: str | None,
                     model: str | None, prompt: str) -> TaskRecord:
         length, digest = self.digest_input(prompt)
-        self._reserve_result(task_id)
+        self._results.reserve(task_id)
         record = TaskRecord(
             task_id=task_id,
             op=op,
@@ -430,7 +412,7 @@ class TaskManager:
             self._drop_baseline(record)
         self._wake_waiters(task_id)
         self.tasks.pop(task_id, None)
-        self._release_result(task_id)
+        self.release_result(task_id)
 
     def _task_record_current(self, record: TaskRecord) -> bool:
         return (isinstance(record, TaskRecord)
@@ -467,7 +449,7 @@ class TaskManager:
             record.state = "uncertain"
             record.reason = reason or "missing_id"
         record.last_observed_at = self.timestamp()
-        self._release_result(record.task_id)
+        self.release_result(record.task_id)
         self._wake_waiters(record.task_id)
         return snapshot(record)
 
@@ -500,7 +482,7 @@ class TaskManager:
             record.state = "uncertain"
             record.reason = "binding_conflict"
             record.last_observed_at = self.timestamp()
-            self._release_result(record.task_id)
+            self.release_result(record.task_id)
             self._wake_waiters(record.task_id)
             raise TaskError("binding_conflict", "目标会话已被其他任务占用。",
                             extra={"task_id": record.task_id,
@@ -528,7 +510,7 @@ class TaskManager:
             record.state = "uncertain"
             record.reason = "target_mismatch"
             slot.activity = "unknown"
-            self._release_result(record.task_id)
+            self.release_result(record.task_id)
             self._wake_waiters(record.task_id)
             return False
         return True
@@ -551,7 +533,7 @@ class TaskManager:
                 record.state = "failed"
                 record.reason = receipt_reason or "initial_rejected"
                 self._drop_baseline(record, slot)
-                self._release_result(record.task_id)
+                self.release_result(record.task_id)
                 self._wake_waiters(record.task_id)
                 return snapshot(record)
             record.state = "uncertain"
@@ -566,7 +548,7 @@ class TaskManager:
                 # 单一目标已失效/不可核实：冻结为保守未知并释放占位，不影响其它会话。
                 self.release_slot(cid, record.task_id, activity="unknown")
             else:
-                self._release_result(record.task_id)
+                self.release_result(record.task_id)
             self._wake_waiters(record.task_id)
             return snapshot(record)
         if receipt_kind == "accepted":
@@ -580,7 +562,7 @@ class TaskManager:
             record.reason = receipt_reason or "initial_rejected"
             slot.activity = "unknown"
             self._drop_baseline(record, slot)
-            self._release_result(record.task_id)
+            self.release_result(record.task_id)
         else:
             record.delivery = "created_only"
             record.state = "uncertain"
@@ -662,7 +644,7 @@ class TaskManager:
             record.delivery = "unknown"
             record.state = "uncertain"
             record.reason = "target_mismatch"
-            self._release_result(record.task_id)
+            self.release_result(record.task_id)
             record.actual_model = None
             record.observed_models = []
             record.input_step = None
@@ -670,7 +652,7 @@ class TaskManager:
             record.result_text = None
             record.last_observed_at = self.timestamp()
             slot.activity = "unknown"
-            self.bump_slot(slot)
+            self._sessions.bump(slot)
             self._wake_waiters(record.task_id)
             return snapshot(record)
         record.last_observed_at = self.timestamp()
@@ -695,10 +677,10 @@ class TaskManager:
                 slot.activity = "busy"
             elif record.delivery in ("created_only", "unknown"):
                 record.delivery = "accepted"
-            self.bump_slot(slot)
+            self._sessions.bump(slot)
             return snapshot(record)
         if record.delivery == "accepted":
-            self.bump_slot(slot)
+            self._sessions.bump(slot)
             return snapshot(record)
         if record.input_step is not None and record.state == "dispatching":
             # 普通未知且无目标冲突：已有唯一匹配输入时据此恢复投递确认。
@@ -706,136 +688,80 @@ class TaskManager:
             record.state = "accepted"
             record.reason = None
             slot.activity = "busy"
-            self.bump_slot(slot)
+            self._sessions.bump(slot)
             self._wake_waiters(record.task_id)
             return snapshot(record)
         record.delivery = "unknown"
         record.state = "uncertain"
         record.reason = receipt_reason or "unknown"
         slot.activity = "unknown"
-        self.bump_slot(slot)
+        self._sessions.bump(slot)
         self._wake_waiters(record.task_id)
         return snapshot(record)
 
     def drop_clear_witness(self, conversation_id: str) -> None:
-        self.session_clear_witness.pop(conversation_id, None)
-        if self.session_activity.get(conversation_id) == "clear":
-            self.session_activity[conversation_id] = "unknown"
+        self._sessions.drop_clear_witness(conversation_id)
 
     def reserve(self, conversation_id: str, request_id: str) -> Reservation:
+        reservation = self._sessions.reserve(conversation_id, request_id)
+        if reservation is not None:
+            return reservation
         slot = self.slots.get(conversation_id)
-        if slot is not None:
-            if slot.activity == "unknown":
-                raise TaskError("activity_unknown",
-                                "无法确认会话当前活动，请在桌面核实后重试。")
-            raise TaskError("busy", "会话仍在执行。")
-        if conversation_id in self.reservations:
-            raise TaskError("busy", "会话仍在执行。")
-        self._generation += 1
-        reservation = Reservation(conversation_id, request_id, self._generation)
-        self.reservations[conversation_id] = reservation
-        return reservation
+        if slot is not None and slot.activity == "unknown":
+            raise TaskError("activity_unknown", "无法确认会话当前活动，请在桌面核实后重试。")
+        raise TaskError("busy", "会话仍在执行。")
 
     def reservation_valid(self, reservation: Reservation) -> bool:
-        return self.reservations.get(reservation.conversation_id) is reservation
+        return self._sessions.reservation_valid(reservation)
 
     def release_reservation(self, reservation: Reservation) -> None:
-        current = self.reservations.get(reservation.conversation_id)
-        if current is reservation:
-            self.reservations.pop(reservation.conversation_id, None)
+        self._sessions.release_reservation(reservation)
 
     def open_create_window(self, task_id: str, project_id: str) -> CreateWindow:
-        window = CreateWindow(task_id, project_id, time.monotonic_ns())
-        self.create_windows[task_id] = window
-        return window
+        return self._sessions.open_create_window(task_id, project_id)
 
     def close_create_window(self, task_id: str) -> CreateWindow | None:
-        return self.create_windows.pop(task_id, None)
+        return self._sessions.close_create_window(task_id)
 
-    def active_windows_for_project(self, project_id: str) -> list[CreateWindow]:
-        return [window for window in self.create_windows.values()
-                if window.project_id == project_id]
+    def creation_blocks_send(self, conversation_id: str, project_id: str) -> bool:
+        return self._sessions.blocks_send(conversation_id, project_id)
 
     def retain_early_stop(self, stop: Stop) -> bool:
-        windows = list(self.create_windows.values())
-        if not windows:
-            return False
-        for window in windows:
-            window.add_stop(stop)
-        return True
+        return self._sessions.retain_early_stop(stop)
 
     def mark_known(self, conversation_id: str, at_ns: int | None = None) -> None:
-        at = time.monotonic_ns() if at_ns is None else at_ns
-        previous = self.known_conversations.get(conversation_id)
-        if previous is None or at < previous:
-            self.known_conversations[conversation_id] = at
-
-    def known_before(self, conversation_id: str, at_ns: int) -> bool:
-        known = self.known_conversations.get(conversation_id)
-        return known is not None and known < at_ns
-
-    def _new_slot_version(self) -> int:
-        self._last_slot_version += 1
-        return self._last_slot_version
+        self._sessions.mark_known(conversation_id, at_ns)
 
     def bind_slot(self, conversation_id: str, task_id: str, *, started_ns: int,
                   baseline: Baseline, inbox: StopInbox, activity: str = "busy") -> SessionSlot:
-        if conversation_id in self.slots or (
-                conversation_id in self.inboxes
-                and self.inboxes.get(conversation_id) is not inbox):
+        slot = self._sessions.bind(conversation_id, task_id, baseline=baseline,
+                                   inbox=inbox, activity=activity)
+        if slot is None:
             raise TaskError("binding_conflict", "目标会话已被其他任务占用。",
                             extra={"task_id": task_id, "conversation_id": conversation_id})
-        self.reservations.pop(conversation_id, None)
-        slot = SessionSlot(
-            conversation_id=conversation_id,
-            task_id=task_id,
-            version=self._new_slot_version(),
-            activity=activity,
-            background=set(baseline.pending),
-            inbox=inbox,
-            baseline=baseline,
-        )
-        self.slots[conversation_id] = slot
-        self.session_clear_witness.pop(conversation_id, None)
-        if inbox is not None:
-            self.inboxes[conversation_id] = inbox
         return slot
 
     def release_slot(self, conversation_id: str, task_id: str, *,
                      activity: str | None = None,
                      clear_witness: ClearWitness | None = None) -> None:
-        slot = self.slots.get(conversation_id)
-        if slot is not None and slot.task_id == task_id:
-            self.slots.pop(conversation_id, None)
-            self._drop_baseline(self.tasks.get(task_id), slot)
-            self._release_result(task_id)
-            if slot.inbox is not None and self.inboxes.get(conversation_id) is slot.inbox:
-                self.inboxes.pop(conversation_id, None)
-            if activity is not None:
-                self.session_activity[conversation_id] = activity
-                if (activity == "clear"
-                        and isinstance(clear_witness, ClearWitness)
-                        and clear_witness.conversation_id == conversation_id
-                        and isinstance(clear_witness.cursor, TranscriptCursor)):
-                    self.session_clear_witness[conversation_id] = clear_witness
-                else:
-                    self.session_clear_witness.pop(conversation_id, None)
-            self._wake_waiters(task_id, extra_slot=slot)
-            observing = slot.observe
-            slot.observe = None
-            if observing is not None:
-                try:
-                    current = asyncio.current_task()
-                except RuntimeError:
-                    current = None
-                if observing is not current and not observing.done():
-                    observing.cancel()
-            slot.wake.set()
-            slot.waiters.clear()
-
-    def bump_slot(self, slot: SessionSlot) -> None:
-        slot.version = self._new_slot_version()
+        slot = self._sessions.release(conversation_id, task_id, activity=activity,
+                                      clear_witness=clear_witness)
+        if slot is None:
+            return
+        self._drop_baseline(self.tasks.get(task_id), slot)
+        self.release_result(task_id)
+        self._wake_waiters(task_id, extra_slot=slot)
+        observing = slot.observe
+        slot.observe = None
+        if observing is not None:
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if observing is not current and not observing.done():
+                observing.cancel()
         slot.wake.set()
+        slot.waiters.clear()
 
     def notify_stop(self, conversation_id: str, inbox: "StopInbox") -> None:
         slot = self.slots.get(conversation_id)
@@ -845,7 +771,7 @@ class TaskManager:
                 if item is None:
                     break
                 self._append_activity(slot, item)
-            self.bump_slot(slot)
+            self._sessions.bump(slot)
 
     def _append_activity(self, slot: SessionSlot, activity: Activity) -> None:
         if not isinstance(activity, Activity):
@@ -855,8 +781,7 @@ class TaskManager:
             slot.activities.append(Activity(False, EVENT_GAP))
         else:
             slot.activities.append(activity)
-        slot.version = self._new_slot_version()
-        slot.wake.set()
+        self._sessions.bump(slot)
 
     def record_activity(self, slot: SessionSlot, activity: Activity) -> bool:
         if self.slots.get(slot.conversation_id) is not slot:
@@ -925,12 +850,10 @@ class TaskManager:
             slot.background = set(commit.background or ())
         if commit.last_notice_step is not KEEP:
             slot.last_notice_step = commit.last_notice_step
-        slot.activity = commit.activity
-        if cid is not None:
-            self.session_activity[cid] = commit.activity
+        self._sessions.publish_activity(slot, commit.activity)
         if record.state in TERMINAL_TASK_STATES:
             self._drop_baseline(record, slot)
-            self._release_result(record.task_id)
+            self.release_result(record.task_id)
         else:
             if (commit.verified_target is not KEEP
                     and commit.verified_target is not None
@@ -941,10 +864,10 @@ class TaskManager:
             state = commit.state
             reason = commit.reason
             if state == "completed":
-                self._release_result(record.task_id)
                 result_text = None if commit.result_text is KEEP else commit.result_text
                 reply_step = None if commit.reply_step is KEEP else commit.reply_step
                 if result_text is None or reply_step is None:
+                    self.release_result(record.task_id)
                     state = "uncertain"
                     reason = "result_incomplete"
                 else:
@@ -952,11 +875,10 @@ class TaskManager:
                     if privacy.contains_secret(result_text):
                         state = "uncertain"
                         reason = "sensitive_result"
-                    elif not self.result_budget_ok(record.task_id, size):
+                    elif not self._results.try_store(record.task_id, size):
                         state = "uncertain"
                         reason = "resource_limit"
                     else:
-                        self.result_bytes_used += size
                         record.result_text = result_text
                         record.reply_step = reply_step
             if state != "completed":
@@ -971,7 +893,7 @@ class TaskManager:
                         "resource_limit", "sensitive_result", "target_mismatch",
                         "target_unavailable", "target_unverified",
                         "ambiguous_input", "history_changed", "event_gap")):
-                self._release_result(record.task_id)
+                self.release_result(record.task_id)
             if commit.input_step is not KEEP:
                 record.input_step = commit.input_step
             if commit.observed_models is not KEEP:
@@ -987,7 +909,7 @@ class TaskManager:
             record.last_observed_at = self.timestamp()
             if commit.pending_background is not KEEP:
                 record.pending_background = commit.pending_background
-        slot.version = self._new_slot_version()
+        self._sessions.bump(slot, wake=False)
         self._wake_waiters(record.task_id)
         if commit.release and cid is not None:
             witness = None if commit.clear_witness is KEEP else commit.clear_witness
@@ -1003,16 +925,15 @@ class TaskManager:
         if cid is None or self.slots.get(cid) is not slot:
             return
         self._drop_baseline(record, slot)
-        self._release_result(record.task_id)
+        self.release_result(record.task_id)
         record.state = "uncertain"
         record.reason = "internal_error"
         record.reply_step = None
         record.result_text = None
         record.actual_model = None
-        slot.activity = "unknown"
-        self.session_activity[cid] = "unknown"
+        self._sessions.publish_activity(slot, "unknown")
         record.last_observed_at = self.timestamp()
-        slot.version = self._new_slot_version()
+        self._sessions.bump(slot, wake=False)
         self._wake_waiters(record.task_id)
         slot.wake.set()
 
