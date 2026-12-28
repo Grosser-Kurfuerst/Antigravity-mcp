@@ -25,7 +25,7 @@
 
 P0～P3 与 R0～R3 已在仓库落地，运行代码为 `plugin/` 下 21 个文件。`protocol.py` 提供共享 v1 格式、校验和错误文案；`targets.py` 提供实例游标仓库与不阻塞事件循环的 `TargetService`；`sidecar.py` 只负责连接、生命周期、路由和依赖组装；`dispatch.py` 组合派发流程并调用 `tasks.TaskManager` 的同步登记、回执、回滚与占位方法；`evidence.py`/`decision.py`/`observer.py` 承担唯一事实解析、决策与观察循环；`transcript.py` 为每次读取维护全文增量索引，旧前缀验证结果按文件身份与证明集合有界复用并随候选回滚；终态任务释放历史基线全文见证；目标核实返回后立即复核写预占。`scripts/install.sh` 当前安装 21 文件，并允许精确识别 18/19/21 文件完整历史布局用于升级或卸载。
 
-离线验证命令为 `python3 -B -m unittest discover -s tests -v`（隔离环境 227 项通过）和 `bash -n scripts/install.sh`；F1～F10、性能和安装布局证据见[验证记录 §7](../validation.md#7-r0r3-缺陷修复与重构离线验收记录)。**真机 A1～A9 尚未执行，不能视为首版发布验收通过。**
+离线验证命令为 `python3 -B -m unittest discover -s tests -v`（隔离环境 228 项通过）和 `bash -n scripts/install.sh`；F1～F10、性能和安装布局证据见[验证记录 §7](../validation.md#7-r0r3-缺陷修复与重构离线验收记录)。**真机 A1～A9 尚未执行，不能视为首版发布验收通过。**
 
 ## 架构和不变量
 
