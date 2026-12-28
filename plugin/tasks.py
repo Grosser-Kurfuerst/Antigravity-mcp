@@ -601,13 +601,11 @@ class TaskManager:
     def notify_stop(self, conversation_id: str, inbox: "StopInbox") -> None:
         slot = self.slots.get(conversation_id)
         if slot is not None and slot.inbox is inbox:
-            pop = getattr(inbox, "pop_nowait", None)
-            if callable(pop):
-                while True:
-                    item = pop()
-                    if item is None:
-                        break
-                    self._append_activity(slot, item)
+            while True:
+                item = inbox.pop_nowait()
+                if item is None:
+                    break
+                self._append_activity(slot, item)
             self.bump_slot(slot)
 
     def _append_activity(self, slot: SessionSlot, activity: Activity) -> None:
@@ -821,6 +819,7 @@ async def wait_for_deadline(clock, deadline: float, *events):
             remaining = deadline - clock()
             if remaining <= 0:
                 return "time"
+            # 订阅式可控时钟由显式推进唤醒；生产 monotonic 时钟走带超时的等待。
             if token is not None:
                 if clock_event.is_set():
                     clock_event.clear()
@@ -839,13 +838,13 @@ async def wait_for_deadline(clock, deadline: float, *events):
             if clock() >= deadline:
                 return "time"
     finally:
+        if token is not None and callable(unsubscribe):
+            unsubscribe(token)
         for task in wait_tasks:
             if not task.done():
                 task.cancel()
         if wait_tasks:
             await asyncio.gather(*wait_tasks, return_exceptions=True)
-        if token is not None and callable(unsubscribe):
-            unsubscribe(token)
 
 
 async def wait_task(manager: TaskManager, task_id: str,

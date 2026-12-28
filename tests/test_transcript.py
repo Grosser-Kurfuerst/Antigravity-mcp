@@ -9,6 +9,7 @@ from helpers import simple_history, truncated_content, write_transcript
 
 import files
 import transcript
+from evidence import extract_user_request
 
 
 SAMPLE = [
@@ -272,12 +273,12 @@ class TranscriptTests(unittest.TestCase):
         content = ("<USER_REQUEST>\n" + body + "\n</USER_REQUEST>\n"
                    "<ADDITIONAL_METADATA>\n{\"a\": 1}\n</ADDITIONAL_METADATA>\n"
                    "<USER_SETTINGS_CHANGE>{\"b\": 2}</USER_SETTINGS_CHANGE>\n")
-        self.assertEqual(transcript.extract_user_request(content), body)
+        self.assertEqual(extract_user_request(content), body)
         self.assertEqual(
-            transcript.extract_user_request("<USER_REQUEST>\n  a  \n</USER_REQUEST>"),
+            extract_user_request("<USER_REQUEST>\n  a  \n</USER_REQUEST>"),
             "  a  ")
         self.assertEqual(
-            transcript.extract_user_request("<USER_REQUEST>\n\n</USER_REQUEST>"),
+            extract_user_request("<USER_REQUEST>\n\n</USER_REQUEST>"),
             "")
         for bad in (
             "  <USER_REQUEST>\n x\n</USER_REQUEST>",
@@ -288,7 +289,7 @@ class TranscriptTests(unittest.TestCase):
             "x <USER_REQUEST>\n x\n</USER_REQUEST>",
         ):
             with self.subTest(bad=bad):
-                self.assertIsNone(transcript.extract_user_request(bad))
+                self.assertIsNone(extract_user_request(bad))
 
     def test_refresh_incremental_partial_duplicate_and_history_errors(self):
         with tempfile.TemporaryDirectory() as td:

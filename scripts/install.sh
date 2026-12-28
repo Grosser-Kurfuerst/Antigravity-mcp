@@ -68,10 +68,48 @@ WHITELIST_PLUGIN = [
     "sidecars/bridge/sidecar.json",
 ]
 # 仅接受代码中显式列出的完整历史布局，不接受任意子集、并集或清单自报路径。
-WHITELIST_BASELINE = frozenset(
-    (set(WHITELIST_PLUGIN) - {"decision.py", "evidence.py"}) | {"observation.py"}
-)
-WHITELIST_R2 = frozenset(WHITELIST_PLUGIN)
+# 各布局独立写字面量，后续新增模块不得连带改写既有布局集合。
+WHITELIST_BASELINE = frozenset({
+    "__main__.py",
+    "agentapi.py",
+    "cli.py",
+    "conversations.py",
+    "files.py",
+    "hook.py",
+    "hooks.json",
+    "ipc.py",
+    "limits.py",
+    "observation.py",
+    "observer.py",
+    "plugin.json",
+    "privacy.py",
+    "sidecar.py",
+    "sidecars/bridge/sidecar.json",
+    "targets.py",
+    "tasks.py",
+    "transcript.py",
+})
+WHITELIST_R2 = frozenset({
+    "__main__.py",
+    "agentapi.py",
+    "cli.py",
+    "conversations.py",
+    "decision.py",
+    "evidence.py",
+    "files.py",
+    "hook.py",
+    "hooks.json",
+    "ipc.py",
+    "limits.py",
+    "observer.py",
+    "plugin.json",
+    "privacy.py",
+    "sidecar.py",
+    "sidecars/bridge/sidecar.json",
+    "targets.py",
+    "tasks.py",
+    "transcript.py",
+})
 KNOWN_LAYOUTS = {
     "baseline": WHITELIST_BASELINE,
     "r2": WHITELIST_R2,
@@ -91,7 +129,6 @@ def package_dirs() -> tuple[str, ...]:
 
 PACKAGE_DIRS_REMOVE = package_dirs()
 PACKAGE_DIRS = set(PACKAGE_DIRS_REMOVE)
-WHITELIST_SET = set(WHITELIST_PLUGIN)
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 

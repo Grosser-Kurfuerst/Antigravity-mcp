@@ -15,19 +15,7 @@ from ipc import IpcError, parse_json_object
 
 MAX_BYTES = limits.MAX_TRANSCRIPT_BYTES
 MAX_LINE_BYTES = limits.MAX_TRANSCRIPT_LINE_BYTES
-from evidence import (
-    START,
-    ENVELOPE_TOKEN,
-    NOTICE_HEADER,
-    USER_REQUEST_OPEN,
-    USER_REQUEST_CLOSE,
-    EXTERNAL_BLOCKS,
-    EvidenceState,
-    extract_user_request,
-    finished_task_id as _finished_task_id,
-    needs_full_row,
-    trusted_model as _trusted_model,
-)
+from evidence import EvidenceState, needs_full_row, trusted_model
 OMISSION_MARKER = "…"
 
 
@@ -189,11 +177,11 @@ def cursor_from_baseline(value: Baseline) -> TranscriptCursor:
     )
 
 
-def _baseline_evidence(self, evidence: EvidenceState, row: dict) -> None:
+def _baseline_evidence(reader: TranscriptReader, evidence: EvidenceState, row: dict) -> None:
     if needs_full_row(row):
         idx = row.get("step_index")
         try:
-            full = self.read_full(idx, row)
+            full = reader.read_full(idx, row)
         except TranscriptError as exc:
             raise TranscriptError("activity_unknown", exc.message) from None
         evidence.apply_row(row, resolved=full)
@@ -562,7 +550,7 @@ class TranscriptReader:
         full_tools = row.get("tool_calls")
         if full_tools is not None and not isinstance(full_tools, list):
             raise TranscriptError("result_incomplete", "工具调用信息无效。")
-        full_model = _trusted_model(row.get("model"))
+        full_model = trusted_model(row.get("model"))
         if main_row is None:
             aligned = dict(row)
             if full_model is None:
@@ -597,7 +585,7 @@ class TranscriptReader:
         if not align_content(main_content, row["content"],
                              truncated="content" in main_truncated):
             raise TranscriptError("result_incomplete", "完整正文与主记录内容冲突。")
-        main_model = _trusted_model(main_row.get("model"))
+        main_model = trusted_model(main_row.get("model"))
         if main_model is not None and full_model is not None and main_model != full_model:
             raise TranscriptError("result_incomplete", "完整正文与主记录模型冲突。")
         selected_model = full_model or main_model
@@ -703,7 +691,6 @@ class TranscriptReader:
                     and not last_row.get("tool_calls")
                     and evidence.reply_step == evidence.last_step
                     and evidence.input_step is not None
-                    and evidence.input_step != witness.cursor.last_step
                     and evidence.input_step > witness.cursor.last_step):
                 raise TranscriptError("activity_unknown", "边界后末轮不是完整的普通回复。")
             full_witnesses = self.full_witnesses()

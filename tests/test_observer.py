@@ -877,7 +877,9 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                     await self.stop(app)
                     inbox = app.inboxes["c1"]
                     deadline = time.monotonic() + 2
-                    while (inbox.has_signal() or not inbox._seen) and time.monotonic() < deadline:
+                    slot = app.manager.slots["c1"]
+                    while ((inbox.has_signal() or slot.activities)
+                           and time.monotonic() < deadline):
                         await asyncio.sleep(0.005)
                     await asyncio.sleep(0.02)
                     # 观测到旧 Stop 之后出现新的后台活动与完成通知，旧正常候选失效。

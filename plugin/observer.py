@@ -15,7 +15,6 @@ from decision import (
     EVENT_GAP,
     RECHECK_CANCEL,
     RECHECK_MISSING,
-    RECHECK_STOP,
     RECHECK_UNKNOWN,
     Activity,
     DecisionPolicy,
@@ -211,6 +210,7 @@ class Observation:
         )
         self.state = ObservationState(evidence=evidence, cursor=cursor)
         self._staged_stops: list[tuple[Activity, int | None]] = []
+        # 仅 StopInbox 暴露该可选具名扩展点；只实现 next_activity 的来源不依赖它。
         if hasattr(source, "probe"):
             try:
                 setattr(source, "probe", getattr(reader, "probe_identity", None))
@@ -352,36 +352,20 @@ class Observation:
 
     @staticmethod
     def _rows_invalidate_stop_after(rows: list[dict], boundary: int | None,
-                                    *, input_step: int | None = None) -> bool:
+                                    row_invalidation: tuple[int | None, bool] | None) -> bool:
+        max_step, unbounded = row_invalidation or (None, False)
+        if unbounded:
+            return True
         if not isinstance(boundary, int):
             return bool(rows)
-        for row in rows:
-            if not isinstance(row, dict):
-                return True
-            idx = row.get("step_index")
-            if type(idx) is not int or idx <= boundary:
-                continue
-            kind = row.get("type")
-            status = row.get("status")
-            if kind == "USER_INPUT":
-                if (input_step is not None and idx == input_step
-                        and row.get("source") == "USER_EXPLICIT"
-                        and status == "DONE"):
-                    continue
-                return True
-            if status == "CANCELED":
-                return True
-            if kind == "GENERIC" and status == "RUNNING":
-                return True
-            if kind == "PLANNER_RESPONSE" and row.get("tool_calls"):
-                return True
-        return False
+        return max_step is not None and max_step > boundary
 
     def _incorporate_staged_stops(self, cand: ObservationState, *,
                                   explicit: bool,
                                   after_rows: bool = False,
                                   rows: list[dict] | None = None,
-                                  base_step: int | None = None) -> None:
+                                  base_step: int | None = None,
+                                  row_invalidation: tuple[int | None, bool] | None = None) -> None:
         for item, boundary in self._staged_stops:
             if (boundary is not None) != explicit:
                 continue
@@ -399,8 +383,7 @@ class Observation:
                     old_step = (base_step if base_step is not None
                                 else (boundary if explicit else cand.last_step))
                     if self._rows_invalidate_stop_after(
-                            rows or [], old_step,
-                            input_step=cand.evidence.input_step):
+                            rows or [], old_step, row_invalidation):
                         continue
             else:
                 step = boundary if explicit else cand.last_step
@@ -435,16 +418,25 @@ class Observation:
                     if not cand.stops:
                         cand.tool_after_stop = True
 
-    async def _apply_rows(self, cand: ObservationState, rows: list[dict]) -> None:
+    async def _apply_rows(self, cand: ObservationState,
+                          rows: list[dict]) -> tuple[int | None, bool]:
         previous = self.state.last_step
+        max_invalidation: int | None = None
+        unbounded = False
+
+        def mark(step: int) -> None:
+            nonlocal max_invalidation
+            if max_invalidation is None or step > max_invalidation:
+                max_invalidation = step
+
         for row in rows:
             if not isinstance(row, dict):
                 cand.history_changed = True
-                return
+                return max_invalidation, True
             idx = row.get("step_index")
             if type(idx) is not int or idx != previous + 1:
                 cand.history_changed = True
-                return
+                return max_invalidation, True
             previous = idx
             if needs_full_row(row):
                 full, error = await self._read_full_row(row)
@@ -454,7 +446,13 @@ class Observation:
                     transition = cand.evidence.apply_row(row, resolved=full)
             else:
                 transition = cand.evidence.apply_row(row)
+            if transition.stop_invalidation_step is not None:
+                mark(transition.stop_invalidation_step)
+            event = transition.event
+            if event is not None and event.kind in ("reply_tool", "canceled"):
+                mark(idx)
             self._apply_transition(cand, transition)
+        return max_invalidation, unbounded
 
     @staticmethod
     def _pending_still(evidence: EvidenceState, kind: str, step: int) -> bool:
@@ -489,6 +487,7 @@ class Observation:
         self._incorporate_staged_stops(cand, explicit=True)
         rows_new = False
         cycle_rows: list[dict] = []
+        row_invalidation: tuple[int | None, bool] = (None, False)
         try:
             result = await self._reader_call("refresh", self.state.cursor)
         except TranscriptError as exc:
@@ -511,7 +510,7 @@ class Observation:
                 rows = list(getattr(result, "rows", getattr(result, "steps", [])) or [])
                 cycle_rows = rows
                 rows_new = bool(rows)
-                await self._apply_rows(cand, rows)
+                row_invalidation = await self._apply_rows(cand, rows)
                 if isinstance(cand.cursor, TranscriptCursor):
                     cand.evidence.advance_boundary(cand.cursor.last_step)
                 resolved = await self._resolve_pending(cand)
@@ -569,10 +568,12 @@ class Observation:
             cand.observed_idle = True
         self._incorporate_staged_stops(
             cand, explicit=False, after_rows=True,
-            rows=cycle_rows, base_step=base_step)
+            rows=cycle_rows, base_step=base_step,
+            row_invalidation=row_invalidation)
         self._incorporate_staged_stops(
             cand, explicit=True, after_rows=True,
-            rows=cycle_rows, base_step=base_step)
+            rows=cycle_rows, base_step=base_step,
+            row_invalidation=row_invalidation)
         current_witnesses = tuple(self._current_full_witnesses())
         if current_witnesses:
             merged = list(cand.full_witnesses)
@@ -908,8 +909,6 @@ class Observation:
                 )
                 self.manager.commit_observation(self.record, self.slot, commit)
             if release:
-                return
-            if decision.recheck == RECHECK_STOP:
                 return
 
             now = self.clock()
