@@ -1042,7 +1042,7 @@ class TranscriptReader:
                 or witness.cursor.conversation_id != self.cid):
             raise TranscriptError("activity_unknown", "旧会话边界证明无效。")
         self.reset_full_witnesses()
-        if any(not self.verify_full_prefix(item) for item in witness.full_witnesses):
+        if not self.verify_full_prefixes(witness.full_witnesses):
             raise TranscriptError("activity_unknown", "旧全文证明已变化。")
         try:
             result = self.refresh(witness.cursor)
