@@ -1,7 +1,7 @@
 # 文档索引
 
 - [安装与使用](../README.md) — 提供给 Agent 的安装提示词、插件与 Skill 手动安装步骤和委派示例。
-- [Antigravity 委派 Skill](../skills/delegate-to-antigravity/SKILL.md) — 说明会话选择、实施工作流选择、静默等待、结果回收和独立验收。
+- [Antigravity 委派 Skill](../skills/delegate-to-antigravity/SKILL.md) — 说明会话选择、分批派发、静默等待、结果回收和独立验收。
 - [Antigravity 桌面端任务委派需求](requirements.md) — 说明通过 CLI 委派开发任务的使用场景、首版范围、交互要求与验收标准。
 - [Antigravity Bridge 系统设计](design.md) — 说明 CLI 命令契约、插件分工、任务状态与故障恢复。
 - [Antigravity Bridge 实现手册](implementation/README.md) — 汇总插件目录与模块职责、共同契约、阶段文档和验收顺序。
