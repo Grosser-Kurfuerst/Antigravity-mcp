@@ -102,6 +102,24 @@ class ActivityAndCloseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await h.status(task_id))["result"]["text"], "完成")
                 self.assertEqual(len(h.get_calls), 5)
 
+    async def test_oversize_transcript_cannot_publish_previous_progress_on_stop(self):
+        with tempfile.TemporaryDirectory() as td, isolated_env(Path(td)):
+            async with ReplayHarness(Path(td), run_state="RUN_STATE_RUNNING", initial_rows=[
+                    make_user_input(0, "观察任务"), make_reply(1, "旧进度")]) as h:
+                task_id = await start_task(h)
+                await h.wait_until(lambda: h.obs_waiting, "首次检查未完成")
+                self.assertEqual(h.current_obs.state.evidence.reply_text, "旧进度")
+                with mock.patch("limits.MAX_TRANSCRIPT_BYTES", 1024):
+                    append_rows(h.home, h.cid, [make_reply(2, "x" * 1025)])
+                    h.run_state = "RUN_STATE_IDLE"
+                    await h.stop()
+                    await h.sync(task_id)
+                    snapshot = await h.status(task_id)
+                    self.assertEqual((snapshot["state"], snapshot["reason"]),
+                                     ("uncertain", "resource_limit"))
+                    self.assertNotIn("result", snapshot)
+                    self.assertIn(h.cid, h.app.manager.slots)
+
     async def test_task_queries_and_tool_updates_cannot_starve_remote_check(self):
         with tempfile.TemporaryDirectory() as td, isolated_env(Path(td)):
             async with ReplayHarness(Path(td), run_state="RUN_STATE_RUNNING",

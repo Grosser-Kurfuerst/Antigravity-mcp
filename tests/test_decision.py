@@ -374,6 +374,27 @@ class DecisionTableTests(unittest.TestCase):
                 self.assertEqual(dataclasses.asdict(evidence), before)
                 self.assertEqual(dataclasses.asdict(policy), before_policy)
 
+    def test_background_cancel_never_delivers_progress_or_masks_an_explicit_stop(self):
+        evidence = base(background_canceled=True, reply_step=2, last_step=2,
+                        run_state="RUN_STATE_IDLE", fresh_idle=True)
+        for reason, state, cause in (
+            (None, "uncertain", "background_canceled"),
+            ("NO_TOOL_CALL", "uncertain", "background_canceled"),
+            ("USER_CANCELED", "canceled", "USER_CANCELED"),
+            ("ERROR", "failed", "ERROR"),
+        ):
+            with self.subTest(reason=reason):
+                stops = () if reason is None else (Activity(True, reason, step=2),)
+                case = dataclasses.replace(evidence, stops=stops)
+                self.assertEqual(as_tuple(decide(case)),
+                                 (state, cause, "accepted", "clear", True, None, RECHECK_STOP))
+        first = decide(evidence, DecisionPolicy(cancel_confirmed=False))
+        self.assertEqual(as_tuple(first),
+                         ("verifying", None, "accepted", "busy", False, None, RECHECK_CANCEL))
+        canceled = dataclasses.replace(evidence, canceled_step=3, last_step=3, reply_step=None)
+        self.assertEqual(as_tuple(decide(canceled)),
+                         ("canceled", "canceled_step", "accepted", "clear", True, None, RECHECK_STOP))
+
     def test_type_checks_and_helpers(self):
         with self.assertRaises(TypeError):
             decide({"terminal_state": "completed"})

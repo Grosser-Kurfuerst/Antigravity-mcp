@@ -79,6 +79,18 @@ class Evidence:
     resource_limit: bool = False
     sensitive_result: bool = False
 
+    @property
+    def upstream_active(self) -> bool:
+        return self.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")
+
+    @property
+    def idle_confirmed(self) -> bool:
+        return self.fresh_idle and self.run_state == "RUN_STATE_IDLE"
+
+    @property
+    def transcript_incomplete(self) -> bool:
+        return self.partial_line or self.transcript_missing
+
 
 @dataclass(frozen=True)
 class DecisionPolicy:
@@ -115,111 +127,40 @@ def newer_evidence_after_stop(evidence: Evidence, stop: Activity) -> bool:
 
 def whole_session_clear(evidence: Evidence) -> bool:
     """整个会话已核实无活动且存在可信的完整结束证据。"""
-    if evidence.pending_background > 0:
-        return False
-    if evidence.background_unknown:
-        return False
-    if evidence.partial_line or evidence.transcript_missing:
-        return False
-    if evidence.run_state != "RUN_STATE_IDLE":
-        return False
-    if not evidence.fresh_idle:
+    if (evidence.pending_background > 0 or evidence.background_unknown
+            or evidence.transcript_incomplete or not evidence.idle_confirmed):
         return False
     latest = evidence.stops[-1] if evidence.stops else None
     if evidence.ambiguous_input:
-        if not evidence.ambiguous_closed:
-            return False
-        if latest is None:
+        if not evidence.ambiguous_closed or latest is None:
             return False
         if (isinstance(latest.step, int) and isinstance(evidence.last_step, int)
                 and latest.step < evidence.last_step):
             return False
     if latest is not None:
-        if not latest.fully_idle:
-            return False
-        return isinstance(latest.reason, str) and latest.reason in KNOWN_STOP_REASONS
-    if evidence.canceled_step is not None:
-        return (not evidence.canceled_continued
-                and evidence.reply_step is None)
-    return False
+        return (latest.fully_idle and isinstance(latest.reason, str)
+                and latest.reason in KNOWN_STOP_REASONS)
+    return (evidence.canceled_step is not None and not evidence.canceled_continued
+            and evidence.reply_step is None)
 
 
-def reply_ready(evidence: Evidence, last_step: int | None) -> bool:
-    if evidence.input_step is None or evidence.reply_step is None:
-        return False
-    if evidence.reply_step <= evidence.input_step:
-        return False
-    if (evidence.last_notice_step is not None
-            and evidence.reply_step <= evidence.last_notice_step):
-        return False
-    if last_step is not None and evidence.reply_step != last_step:
-        return False
-    if not evidence.reply_nonempty:
-        return False
-    if evidence.reply_has_tools:
-        return False
-    return True
+def reply_ready(evidence: Evidence) -> bool:
+    """只接受本轮输入和最后一次后台通知之后、位于记录末尾的普通回复。"""
+    step = evidence.reply_step
+    return (step is not None and evidence.input_step is not None
+            and step > evidence.input_step
+            and (evidence.last_notice_step is None or step > evidence.last_notice_step)
+            and (evidence.last_step is None or step == evidence.last_step)
+            and evidence.reply_nonempty and not evidence.reply_has_tools)
 
 
-def unresolved_notice_with_closed_tail(evidence: Evidence) -> bool:
-    """S+、IDLE、末尾回复均出现，但有通知补读未决时按缺失记录复查。"""
-    if not evidence.result_incomplete:
-        return False
-    if evidence.pending_background <= 0:
-        return False
-    if evidence.partial_line or evidence.transcript_missing:
-        return False
-    if evidence.run_state != "RUN_STATE_IDLE":
-        return False
-    if not evidence.fresh_idle:
-        return False
-    last_step = evidence.last_step if evidence.last_step is not None else evidence.reply_step
-    return reply_ready(evidence, last_step)
+def _rejection_clear(evidence: Evidence, reason: str | None) -> bool:
+    return (not evidence.stale and reason in REJECTION_REASONS
+            and evidence.fresh_idle and evidence.pending_background == 0
+            and not evidence.background_unknown and not evidence.transcript_incomplete)
 
 
-def end_candidate(evidence: Evidence) -> bool:
-    """已存在可结束的收尾候选，用于决定缺失证据是否按退避复查。"""
-    if (evidence.target_mismatch or evidence.target_error
-            or evidence.event_gap or evidence.history_changed
-            or evidence.ambiguous_input):
-        return False
-    if evidence.terminal_state is not None:
-        return False
-    if evidence.input_step is None:
-        if evidence.delivery not in ("accepted", "created_only", "unknown"):
-            return False
-        if evidence.input_unverified:
-            return True
-        return bool(evidence.fresh_idle or evidence.transcript_missing)
-    if evidence.background_unknown:
-        return False
-    stops = list(evidence.stops)
-    if stops and not stops[-1].fully_idle:
-        if not newer_evidence_after_stop(evidence, stops[-1]):
-            return False
-        stops = []
-    latest = stops[-1] if stops else None
-    if latest is not None and latest.fully_idle:
-        if latest.reason != "NO_TOOL_CALL":
-            return True
-        if (evidence.pending_background > 0
-                and not unresolved_notice_with_closed_tail(evidence)):
-            return False
-        return True
-    if evidence.pending_background > 0:
-        return False
-    return bool(evidence.fresh_idle or evidence.partial_line
-                or evidence.transcript_missing)
-
-
-def _activity_for_waiting(evidence: Evidence) -> str:
-    if (evidence.pending_background > 0
-            or evidence.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")):
-        return "busy"
-    return "unknown"
-
-
-def _decision(evidence: Evidence, *, state: str, reason: str | None,
+def _decision(evidence: Evidence, *, state: str, reason: str | None = None,
               activity: str, release: bool = False,
               candidate: int | None = None, recheck: str | None = None,
               blocked: bool = False) -> Decision:
@@ -232,61 +173,123 @@ def _decision(evidence: Evidence, *, state: str, reason: str | None,
     return Decision(state, reason, delivery, activity, release, candidate, recheck)
 
 
-def _missing_decision(evidence: Evidence, policy: DecisionPolicy,
-                      reason: str) -> Decision:
+def _uncertain(evidence: Evidence, reason: str | None, *, blocked: bool = False) -> Decision:
+    return _decision(evidence, state="uncertain", reason=reason, activity="unknown",
+                     recheck=RECHECK_UNKNOWN, blocked=blocked)
+
+
+def _missing_decision(evidence: Evidence, policy: DecisionPolicy, reason: str) -> Decision:
     if policy.retry_budget_exhausted:
-        return _decision(evidence, state="uncertain", reason=reason,
-                         activity="unknown", recheck=RECHECK_UNKNOWN)
-    return _decision(evidence, state="verifying", reason=None,
-                     activity="unknown", recheck=RECHECK_MISSING)
-
-
-def _activity_unknown(evidence: Evidence) -> Decision:
-    return _decision(evidence, state="uncertain", reason="activity_unknown",
-                     activity="unknown", recheck=RECHECK_UNKNOWN)
+        return _uncertain(evidence, reason)
+    return _decision(evidence, state="verifying", activity="unknown", recheck=RECHECK_MISSING)
 
 
 def _running(evidence: Evidence) -> Decision:
-    return _decision(evidence, state="running", reason=None,
-                     activity="busy", recheck=RECHECK_POLL)
-
-
-def _finish_stop(evidence: Evidence, policy: DecisionPolicy, *, state: str,
-                 reason: str, run_incomplete: bool) -> Decision:
-    if evidence.background_unknown:
-        return _activity_unknown(evidence)
-    if (run_incomplete or not evidence.fresh_idle
-            or evidence.partial_line or evidence.transcript_missing):
-        return _missing_decision(evidence, policy, "result_incomplete")
-    clear = whole_session_clear(evidence)
-    activity = "clear" if clear else (
-        "busy" if evidence.pending_background > 0 else "unknown")
-    return _decision(
-        evidence, state=state, reason=reason, activity=activity, release=clear,
-        recheck=RECHECK_STOP if clear else RECHECK_POLL)
+    return _decision(evidence, state="running", activity="busy")
 
 
 def _terminal_decision(evidence: Evidence) -> Decision:
     state = evidence.terminal_state
     reason = (evidence.terminal_reason
               if evidence.terminal_reason is not None else evidence.reason)
-    if whole_session_clear(evidence):
-        activity = "clear"
-    elif evidence.pending_background > 0 or evidence.background_unknown:
-        activity = "busy" if evidence.pending_background > 0 else "unknown"
-    else:
-        activity = "unknown"
-    release = bool(activity == "clear" and not evidence.stale)
-    if (not evidence.stale and state == "failed"
-            and reason in REJECTION_REASONS
-            and evidence.fresh_idle and evidence.pending_background == 0
-            and not evidence.background_unknown
-            and not evidence.partial_line and not evidence.transcript_missing):
-        activity = "clear"
-        release = True
-    recheck = RECHECK_STOP if release else RECHECK_POLL
-    return Decision(state, reason, evidence.delivery, activity,
-                    release, None, recheck)
+    clear = whole_session_clear(evidence) or (
+        state == "failed" and _rejection_clear(evidence, reason))
+    activity = "clear" if clear else ("busy" if evidence.pending_background > 0 else "unknown")
+    release = clear and not evidence.stale
+    return Decision(state, reason, evidence.delivery, activity, release,
+                    recheck=RECHECK_STOP if release else RECHECK_POLL)
+
+
+def _await_input(evidence: Evidence, policy: DecisionPolicy) -> Decision:
+    if evidence.input_unverified:
+        return _missing_decision(evidence, policy, "input_unverified")
+    if evidence.delivery not in ("accepted", "created_only", "unknown"):
+        return _uncertain(evidence, evidence.reason)
+    if policy.retry_budget_exhausted:
+        return _uncertain(evidence, "input_unverified")
+    retry = evidence.fresh_idle or evidence.transcript_missing
+    if evidence.delivery == "accepted":
+        return _decision(evidence, state="accepted", activity="busy",
+                         recheck=RECHECK_MISSING if retry else RECHECK_POLL)
+    retry = retry and evidence.terminal_state is None
+    return _decision(evidence, state="uncertain", reason=evidence.reason, activity="unknown",
+                     recheck=RECHECK_MISSING if retry else RECHECK_UNKNOWN)
+
+
+def _finish_stop(evidence: Evidence, policy: DecisionPolicy, reason: str | None) -> Decision:
+    """处理 fullyIdle 为真的 Stop。显式停止和执行失败可以先结算再等待会话释放。"""
+    if reason not in KNOWN_STOP_REASONS:
+        return _missing_decision(evidence, policy, "unknown_termination")
+    if evidence.background_unknown:
+        return _uncertain(evidence, "activity_unknown")
+    if reason != "NO_TOOL_CALL":
+        canceled = reason == "USER_CANCELED"
+        run_incomplete = (evidence.run_state != "RUN_STATE_IDLE" if canceled
+                          else evidence.upstream_active)
+        if run_incomplete or not evidence.fresh_idle or evidence.transcript_incomplete:
+            return _missing_decision(evidence, policy, "result_incomplete")
+        clear = whole_session_clear(evidence)
+        activity = "clear" if clear else ("busy" if evidence.pending_background > 0 else "unknown")
+        return _decision(evidence, state="canceled" if canceled else "failed",
+                         reason=reason, activity=activity, release=clear)
+
+    ready = reply_ready(evidence)
+    idle_tail = evidence.idle_confirmed and not evidence.transcript_incomplete
+    if evidence.pending_background > 0:
+        # 末尾已有回复但仍缺少通知全文时，按缺失记录复查，避免永久等待。
+        if not (idle_tail and ready and evidence.result_incomplete):
+            return _running(evidence)
+    if not idle_tail or not ready:
+        return _missing_decision(evidence, policy, "result_incomplete")
+    clear = whole_session_clear(evidence)
+    activity = "clear" if clear else "unknown"
+    if evidence.sensitive_result:
+        return _decision(evidence, state="uncertain", reason="sensitive_result",
+                         activity=activity, release=clear,
+                         recheck=RECHECK_STOP if clear else RECHECK_UNKNOWN)
+    if evidence.result_incomplete:
+        return _missing_decision(evidence, policy, "result_incomplete")
+    return _decision(evidence, state="completed", reason=reason, activity=activity,
+                     release=clear, candidate=evidence.reply_step)
+
+
+def _confirm_cancel(evidence: Evidence, policy: DecisionPolicy, *, background: bool) -> Decision:
+    if not policy.cancel_confirmed:
+        return _decision(evidence, state="verifying", activity="busy", recheck=RECHECK_CANCEL)
+    # 只停后台命令不能证明整轮取消，也不能把进度当作最终回复。
+    if background:
+        return _decision(evidence, state="uncertain", reason="background_canceled",
+                         activity="clear", release=True)
+    return _decision(evidence, state="canceled", reason="canceled_step",
+                     activity="clear", release=True)
+
+
+def _without_stop(evidence: Evidence, policy: DecisionPolicy) -> Decision:
+    """无可用 Stop 时只有明确的取消步骤可以结算，单凭空闲不能交付。"""
+    if evidence.background_unknown:
+        return _uncertain(evidence, "activity_unknown")
+    if evidence.pending_background > 0:
+        return _running(evidence)
+    canceled = (evidence.canceled_step is not None and evidence.input_step is not None
+                and evidence.canceled_step > evidence.input_step
+                and not evidence.canceled_continued)
+    if canceled and evidence.transcript_incomplete:
+        return _missing_decision(evidence, policy, "result_incomplete")
+    if evidence.upstream_active:
+        return _running(evidence)
+    if canceled:
+        if evidence.idle_confirmed:
+            return _confirm_cancel(evidence, policy, background=False)
+        if evidence.fresh_idle and evidence.terminal_state is None:
+            return _missing_decision(evidence, policy, "missing_stop")
+        return _decision(evidence, state="verifying", activity="unknown")
+    if evidence.idle_confirmed:
+        incomplete = (evidence.result_incomplete
+                      or (evidence.reply_step is not None and not reply_ready(evidence)))
+        reason = "result_incomplete" if incomplete else "missing_stop"
+        return _missing_decision(evidence, policy, reason)
+    return _decision(evidence, state="running",
+                     activity="busy" if evidence.delivery == "accepted" else "unknown")
 
 
 def decide(evidence: Evidence, policy: DecisionPolicy | None = None) -> Decision:
@@ -304,218 +307,69 @@ def decide(evidence: Evidence, policy: DecisionPolicy | None = None) -> Decision
 
     # 2. 未回执任务只积累证据，不提前结算或升级投递。
     if evidence.delivery is None or policy.receipt_pending:
-        return Decision("dispatching", evidence.reason, None, "busy",
-                        False, None, RECHECK_POLL)
+        return Decision("dispatching", evidence.reason, None, "busy")
 
     # 3. 明确拒绝。
     if evidence.delivery == "rejected":
         reason = evidence.reason or "rejected"
-        special_release = bool(
-            not evidence.stale and reason in REJECTION_REASONS
-            and evidence.fresh_idle and evidence.pending_background == 0
-            and not evidence.background_unknown
-            and not evidence.partial_line and not evidence.transcript_missing)
-        activity = "clear" if special_release else "unknown"
-        recheck = RECHECK_STOP if special_release else RECHECK_POLL
-        return Decision("failed", reason, evidence.delivery, activity,
-                        special_release, None, recheck)
+        clear = _rejection_clear(evidence, reason)
+        return Decision("failed", reason, evidence.delivery, "clear" if clear else "unknown",
+                        clear, recheck=RECHECK_STOP if clear else RECHECK_POLL)
 
     # 4. 失联：保留在途状态与既有快照，不升级、不释放。
     if evidence.stale:
         state = evidence.current_state or evidence.reason or "uncertain"
         activity = "busy" if state == "dispatching" else "unknown"
-        return Decision(state, evidence.reason, evidence.delivery,
-                        activity, False, None, RECHECK_POLL)
+        return Decision(state, evidence.reason, evidence.delivery, activity)
 
     # 5. 单一目标失效。
     if evidence.target_error:
-        return _decision(
-            evidence, state="uncertain", reason=evidence.target_error,
-            activity="unknown", release=True, recheck=RECHECK_STOP,
-            blocked=True)
+        return _decision(evidence, state="uncertain", reason=evidence.target_error,
+                         activity="unknown", release=True, blocked=True)
 
-    # 6. 目标冲突、事件缺口、历史与输入冲突、超限。
+    # 6. 目标冲突禁止升级投递。插话后只判断整个会话能否再次续发。
     if evidence.target_mismatch:
-        return _decision(
-            evidence, state="uncertain", reason="target_mismatch",
-            activity="unknown", recheck=RECHECK_UNKNOWN, blocked=True)
+        return _uncertain(evidence, "target_mismatch", blocked=True)
     if evidence.event_gap:
-        return _decision(
-            evidence, state="uncertain", reason="event_gap",
-            activity="unknown", recheck=RECHECK_UNKNOWN)
+        return _uncertain(evidence, "event_gap")
     if evidence.history_changed:
-        return _decision(
-            evidence, state="uncertain", reason="history_changed",
-            activity="unknown", recheck=RECHECK_UNKNOWN)
+        return _uncertain(evidence, "history_changed")
     if evidence.ambiguous_input:
         clear = whole_session_clear(evidence)
-        activity = "clear" if clear else _activity_for_waiting(evidence)
-        return _decision(
-            evidence, state="uncertain", reason="ambiguous_input",
-            activity=activity, release=clear,
-            recheck=RECHECK_STOP if clear else RECHECK_UNKNOWN)
+        busy = evidence.pending_background > 0 or evidence.upstream_active
+        return _decision(evidence, state="uncertain", reason="ambiguous_input",
+                         activity="clear" if clear else ("busy" if busy else "unknown"),
+                         release=clear, recheck=RECHECK_STOP if clear else RECHECK_UNKNOWN)
     if evidence.resource_limit:
-        return _decision(
-            evidence, state="uncertain", reason="resource_limit",
-            activity="unknown", recheck=RECHECK_UNKNOWN)
+        return _uncertain(evidence, "resource_limit")
 
     # 7. 输入尚未核实。
     if evidence.input_step is None:
-        if evidence.input_unverified:
-            return _missing_decision(evidence, policy, "input_unverified")
-        if evidence.delivery == "accepted":
-            if policy.retry_budget_exhausted:
-                return _decision(
-                    evidence, state="uncertain", reason="input_unverified",
-                    activity="unknown", recheck=RECHECK_UNKNOWN)
-            retry = bool(evidence.fresh_idle or evidence.transcript_missing)
-            return _decision(
-                evidence, state="accepted", reason=None, activity="busy",
-                recheck=RECHECK_MISSING if retry else RECHECK_POLL)
-        if evidence.delivery in ("created_only", "unknown"):
-            if policy.retry_budget_exhausted:
-                return _decision(
-                    evidence, state="uncertain", reason="input_unverified",
-                    activity="unknown", recheck=RECHECK_UNKNOWN)
-            recheck = (RECHECK_MISSING if end_candidate(evidence)
-                       else RECHECK_UNKNOWN)
-            return _decision(
-                evidence, state="uncertain", reason=evidence.reason,
-                activity="unknown", recheck=recheck)
-        return _decision(
-            evidence, state="uncertain", reason=evidence.reason,
-            activity="unknown", recheck=RECHECK_UNKNOWN)
+        return _await_input(evidence, policy)
 
     # 8. 需要用户输入。
     latest = evidence.stops[-1] if evidence.stops else None
-    latest_reason = latest.reason if latest is not None else None
-    if policy.needs_input or (
-            latest_reason is not None and latest_reason in NEEDS_INPUT_REASONS):
-        return _decision(evidence, state="needs_input", reason=None,
-                         activity="busy", recheck=RECHECK_POLL)
+    if policy.needs_input or (latest is not None and latest.reason in NEEDS_INPUT_REASONS):
+        return _decision(evidence, state="needs_input", activity="busy")
 
-    # 9. S−：无更新证据时保持运行，有更新证据时按无有效 S+ 重判。
+    # 9. 后台仍有任务的 Stop 只能证明当时尚未结束。收到更新的证据后重新判断。
     if latest is not None and not latest.fully_idle:
         if not newer_evidence_after_stop(evidence, latest):
             return _running(evidence)
         latest = None
 
-    # 后台命令被取消不能证明整轮取消，也不能把旧进度当作最终回复。
-    if (evidence.background_canceled and (latest is None or latest_reason == "NO_TOOL_CALL")
+    # 10. 后台取消优先于普通完成，显式取消和失败仍遵从 Stop。
+    if (evidence.background_canceled and (latest is None or latest.reason == "NO_TOOL_CALL")
             and (evidence.canceled_step is None or evidence.canceled_continued)):
         if evidence.background_unknown:
-            return _activity_unknown(evidence)
-        if (evidence.pending_background or evidence.run_state in
-                ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING")):
+            return _uncertain(evidence, "activity_unknown")
+        if evidence.pending_background or evidence.upstream_active:
             return _running(evidence)
-        if (not evidence.fresh_idle or evidence.run_state != "RUN_STATE_IDLE"
-                or evidence.partial_line or evidence.transcript_missing
+        if (not evidence.idle_confirmed or evidence.transcript_incomplete
                 or evidence.result_incomplete):
             return _missing_decision(evidence, policy, "activity_unknown")
-        if not policy.cancel_confirmed:
-            return _decision(evidence, state="verifying", reason=None,
-                             activity="busy", recheck=RECHECK_CANCEL)
-        return _decision(evidence, state="uncertain", reason="background_canceled",
-                         activity="clear", release=True)
+        return _confirm_cancel(evidence, policy, background=True)
 
-    # 10. 有效 S+。
-    if latest is not None and latest.fully_idle:
-        reason = latest.reason
-        if reason == "USER_CANCELED":
-            return _finish_stop(
-                evidence, policy, state="canceled", reason=reason,
-                run_incomplete=evidence.run_state != "RUN_STATE_IDLE")
-        if reason in FAILURE_REASONS:
-            return _finish_stop(
-                evidence, policy, state="failed", reason=reason,
-                run_incomplete=evidence.run_state in (
-                    "RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"))
-        if reason != "NO_TOOL_CALL":
-            return _missing_decision(evidence, policy, "unknown_termination")
-        if evidence.background_unknown:
-            return _activity_unknown(evidence)
-        if (evidence.pending_background > 0
-                and not unresolved_notice_with_closed_tail(evidence)):
-            return _running(evidence)
-        if (evidence.partial_line or evidence.transcript_missing
-                or not evidence.fresh_idle
-                or evidence.run_state != "RUN_STATE_IDLE"):
-            return _missing_decision(evidence, policy, "result_incomplete")
-
-        last_step = evidence.last_step
-        if last_step is None:
-            last_step = evidence.reply_step
-        ready = reply_ready(evidence, last_step)
-        if evidence.sensitive_result and ready:
-            clear = whole_session_clear(evidence)
-            activity = "clear" if clear else "unknown"
-            return _decision(
-                evidence, state="uncertain", reason="sensitive_result",
-                activity=activity, release=clear,
-                recheck=RECHECK_STOP if clear else RECHECK_UNKNOWN)
-        if evidence.result_incomplete or not ready:
-            return _missing_decision(evidence, policy, "result_incomplete")
-        clear = whole_session_clear(evidence)
-        activity = "clear" if clear else "unknown"
-        return _decision(
-            evidence, state="completed", reason="NO_TOOL_CALL",
-            activity=activity, release=clear,
-            candidate=evidence.reply_step,
-            recheck=RECHECK_STOP if clear else RECHECK_POLL)
-
-    # 11. 无有效 S+ 时的取消步骤。
-    canceled_step = evidence.canceled_step
-    if (canceled_step is not None
-            and canceled_step > evidence.input_step
-            and not evidence.canceled_continued):
-        if evidence.background_unknown:
-            return _activity_unknown(evidence)
-        if evidence.pending_background > 0:
-            return _running(evidence)
-        if evidence.partial_line or evidence.transcript_missing:
-            return _missing_decision(evidence, policy, "result_incomplete")
-        if evidence.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
-            return _running(evidence)
-        if not evidence.fresh_idle or evidence.run_state != "RUN_STATE_IDLE":
-            if not end_candidate(evidence):
-                return _decision(
-                    evidence, state="verifying", reason=None,
-                    activity="unknown", recheck=RECHECK_POLL)
-            return _missing_decision(evidence, policy, "missing_stop")
-        if not policy.cancel_confirmed:
-            return _decision(
-                evidence, state="verifying", reason=None,
-                activity="busy", recheck=RECHECK_CANCEL)
-        return _decision(
-            evidence, state="canceled", reason="canceled_step",
-            activity="clear", release=True, recheck=RECHECK_STOP)
-
-    # 12. 未结后台、运行中或仅缺 S+。
-    if evidence.background_unknown:
-        return _activity_unknown(evidence)
-    if evidence.pending_background > 0:
-        return _running(evidence)
-    if evidence.run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
-        return _running(evidence)
-
-    if evidence.fresh_idle and evidence.run_state == "RUN_STATE_IDLE":
-        last_step = evidence.last_step
-        if last_step is None:
-            last_step = evidence.reply_step
-        if (evidence.result_incomplete
-                or (evidence.reply_step is not None
-                    and not reply_ready(evidence, last_step))):
-            missing_reason = "result_incomplete"
-        else:
-            missing_reason = "missing_stop"
-        return _missing_decision(evidence, policy, missing_reason)
-
-    if evidence.delivery == "accepted":
-        return _running(evidence)
-    if evidence.delivery in ("created_only", "unknown"):
-        return _decision(
-            evidence, state="running", reason=None,
-            activity="unknown", recheck=RECHECK_POLL)
-    return _decision(
-        evidence, state="running", reason=None,
-        activity=_activity_for_waiting(evidence), recheck=RECHECK_POLL)
+    if latest is not None:
+        return _finish_stop(evidence, policy, latest.reason)
+    return _without_stop(evidence, policy)
