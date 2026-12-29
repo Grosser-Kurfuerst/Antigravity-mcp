@@ -10,10 +10,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-import files
 import limits
 import privacy
 from ipc import IpcError, parse_json_object
+from storage import files
 
 MAX_RESPONSE_BYTES = limits.MAX_HTTP_RESPONSE_BYTES
 MAX_CONFIG_BYTES = limits.MAX_CONFIG_BYTES

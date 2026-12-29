@@ -5,15 +5,15 @@ from __future__ import annotations
 import asyncio
 
 import protocol
-from conversations import Conversation, WriteReceipt
-from observer import StopInbox
-from tasks import (
+from observation.observer import StopInbox
+from runtime.tasks import (
     TaskError,
     TaskManager,
     snapshot,
     wait_task,
 )
-from transcript import Baseline, ClearWitness, TranscriptError
+from storage.transcript import Baseline, ClearWitness, TranscriptError
+from upstream.conversations import Conversation, WriteReceipt
 
 
 class Dispatcher:

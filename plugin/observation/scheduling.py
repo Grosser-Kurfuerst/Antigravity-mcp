@@ -5,12 +5,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Callable
 
 import limits
-from decision import (
+from observation.decision import (
     RECHECK_CANCEL, RECHECK_MISSING, RECHECK_UNKNOWN, Decision, DecisionPolicy, Evidence,
 )
 
 if TYPE_CHECKING:
-    from observer import ObservationState
+    from observation.observer import ObservationState
 
 MAX_MISSING_CHECKS = len(limits.VERIFY_BACKOFF)
 

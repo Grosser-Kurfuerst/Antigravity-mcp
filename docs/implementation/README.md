@@ -24,12 +24,16 @@
 
 ## 实施现状
 
-当前插件包含 25 个运行文件。`scripts/install.sh` 只接受完整的已知布局，支持从基线（18 个文件）、R2（19）、R3（21）、M1（23）和 M2（24）升级或直接卸载。
+M4 将 14 个业务模块移入四个 Python 包。插件根目录保留 `__main__.py`、`cli.py`、`sidecar.py`、`hook.py` 四个入口文件和 `ipc.py`、`protocol.py`、`limits.py`、`privacy.py` 四个共享模块。前面各阶段文档中的扁平路径对应当时版本，查阅当前实现时按下表定位。
 
-- **入口和派发**由 `sidecar.py` 处理连接、生命周期、路由及依赖组装。`protocol.py` 统一 v1 格式、校验和错误文案。`targets.py` 管理实例游标和目标查询。`dispatch.py` 在异步核实目标后复核写预占，再通过 `tasks.TaskManager` 同步登记、提交回执或回滚。
-- **M1 记录读取**由 `transcript.py` 负责主记录、后台取消通知与续发基线。`records.py` 解析消息格式。每个会话读取器独立持有 `fulltext.FullTextReader`，处理截断对齐、全文索引、前缀校验和候选回滚。
-- **M2 观察与调度**由 `scheduling.py` 计算本地轮询、上游核验和证据复查时机。`evidence.py` 累积事实，`decision.py` 判断终态。`observer.py` 读取候选，复核占位版本后同步提交。
-- **M3 会话与预算**由 `sessions.SessionRegistry` 管理写预占、创建窗口、会话占位、版本和续发证明。`tasks.ResultBudget` 管理在途预留和快照字节数。`TaskManager` 统一协调两者，发布任务状态，唤醒等待者，清理观察协程和历史基线。
+| 目录 | 主要职责 |
+| --- | --- |
+| [upstream/](../../plugin/upstream/) | `targets.py` 查找目标、核对归属和管理分页游标。`conversations.py` 调用会话服务，`agentapi.py` 以用户身份续发 |
+| [runtime/](../../plugin/runtime/) | `dispatch.py` 在异步核实目标后复核写预占。M3 的 `sessions.SessionRegistry` 维护会话占位与续发证明，`tasks.ResultBudget` 管理结果预算，`TaskManager` 统一提交状态并唤醒等待者 |
+| [observation/](../../plugin/observation/) | M2 的 `scheduling.py` 计算轮询与核验时机。`evidence.py` 累积事实，`decision.py` 判断终态，`observer.py` 读取候选、复核版本并同步提交 |
+| [storage/](../../plugin/storage/) | M1 的 `records.py` 解析记录，`fulltext.py` 按会话处理全文索引、截断对齐和回滚。`transcript.py` 负责主记录、后台取消通知与续发基线，`files.py` 提供文件访问 |
+
+安装包共 29 个文件，含 22 个原有 Python 模块、4 个仅含包说明的 `__init__.py` 和 3 个 JSON 清单。安装器支持从基线（18 个文件）、R2（19）、R3（21）、M1（23）、M2（24）和 M3（25）升级或直接卸载。详见 [M4 离线验收](../validation.md#10-m4-目录重组离线验收)。
 
 离线验证命令为 `python3 -B -m unittest discover -s tests -v`（R3 验收时在隔离环境通过 228 项）和 `bash -n scripts/install.sh`；F1～F10、性能和安装布局证据见[验证记录 §7](../validation.md#7-r0r3-缺陷修复与重构离线验收记录)。首轮真机验收发现的长回复回收、后台停止问题已通过专项复验。A1～A9 的逐项结论和复验范围见[验证记录 §9](../validation.md#9-cli-真机验收)。
 

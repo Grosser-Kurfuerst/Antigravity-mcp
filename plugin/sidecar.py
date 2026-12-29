@@ -9,15 +9,9 @@ import signal
 import sys
 import time
 
-import conversations
 import limits as limits_cfg
 import privacy
 import protocol
-import targets
-import transcript
-from agentapi import send_message as agentapi_send_message
-from conversations import Conversation, ConversationError, ConversationPage, WriteReceipt
-from dispatch import Dispatcher
 from hook import Stop
 from ipc import (
     CONTROL_LIMIT,
@@ -29,8 +23,13 @@ from ipc import (
     read_frame,
     write_frame,
 )
-from observer import Observation, StopInbox
-from tasks import Limits, TaskError, TaskManager
+from observation.observer import Observation, StopInbox
+from runtime.dispatch import Dispatcher
+from runtime.tasks import Limits, TaskError, TaskManager
+from storage import transcript
+from upstream import conversations, targets
+from upstream.agentapi import send_message as agentapi_send_message
+from upstream.conversations import Conversation, ConversationError, ConversationPage, WriteReceipt
 
 PROTOCOL_VERSION = protocol.PROTOCOL_VERSION
 MESSAGES = protocol.MESSAGES

@@ -97,7 +97,7 @@ with TemporaryDirectory() as directory:
     path = Path(directory) / "before.py"
     path.write_bytes(check_output(["git", "show", "127f736:plugin/decision.py"]))
     old = SimpleNamespace(**run_path(str(path)))
-new = SimpleNamespace(**run_path("plugin/decision.py"))
+new = SimpleNamespace(**run_path("plugin/observation/decision.py"))
 
 def outcome(module, stop, run, delivery, inputs, extra, exhausted, confirmed):
     events = () if stop is None else (module.Activity(*stop),)
@@ -145,7 +145,7 @@ PY
 ```bash
 python3 -B -m unittest discover -s tests -v
 bash -n scripts/install.sh
-wc -l plugin/*.py
+wc -l plugin/*.py plugin/*/*.py
 wc -l tests/*.py
 git diff --check
 git diff --cached --check

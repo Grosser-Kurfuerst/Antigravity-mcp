@@ -8,11 +8,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-import files
 import limits
 import privacy
 import protocol
 from ipc import IpcError, parse_json_object
+from storage import files
 
 MAX_CONFIG_BYTES = 1024 * 1024
 ID_RE = protocol.ID_RE

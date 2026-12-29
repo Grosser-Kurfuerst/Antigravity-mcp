@@ -9,11 +9,11 @@ from helpers import (ControlledClock, ReplayHarness, append_full_rows, append_ma
                      isolated_env, make_background_finish, make_background_start,
                      make_canceled_tool, make_reply, make_tool_planner,
                      make_truncated_row, make_user_input)
-import tasks
-from decision import Activity, Decision, Evidence, RECHECK_MISSING
-from evidence import EvidenceState
-from observer import ObservationState
-from scheduling import ObservationSchedule
+from observation.decision import Activity, Decision, Evidence, RECHECK_MISSING
+from observation.evidence import EvidenceState
+from observation.observer import ObservationState
+from observation.scheduling import ObservationSchedule
+from runtime import tasks
 
 
 async def start_task(h: ReplayHarness, prompt: str = "观察任务") -> str:
@@ -444,7 +444,7 @@ class ActivityAndCloseTests(unittest.IsolatedAsyncioTestCase):
                     # 另一会话可继续正常创建、观察与完成，不被异常会话阻塞。
                     async def create_other(project_id, prompt_text, *,
                                            environment_id, title, model):
-                        import conversations
+                        from upstream import conversations
                         return conversations.WriteReceipt(
                             "created", "c2", None, True,
                             conversations.Conversation(

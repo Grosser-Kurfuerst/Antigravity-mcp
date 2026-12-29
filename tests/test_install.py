@@ -18,7 +18,8 @@ SCRIPT = ROOT / "scripts" / "install.sh"
 M1_FILES = ("fulltext.py", "records.py")
 M2_FILES = ("scheduling.py",)
 M3_FILES = ("sessions.py",)
-NEW_FILES = M1_FILES + M2_FILES + M3_FILES
+M1_TO_M3_FILES = M1_FILES + M2_FILES + M3_FILES
+PACKAGES = ("upstream", "runtime", "observation", "storage")
 
 
 def run_install(home: Path, action: str, cwd: Path | None = None):
@@ -30,6 +31,17 @@ def run_install(home: Path, action: str, cwd: Path | None = None):
         stderr=subprocess.PIPE,
         timeout=20,
     )
+
+
+def copy_install_source(repo: Path) -> Path:
+    shutil.copytree(ROOT / "plugin", repo / "plugin",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    (repo / "bin").mkdir(parents=True)
+    shutil.copy2(ROOT / "bin" / "agy-bridge", repo / "bin" / "agy-bridge")
+    (repo / "scripts").mkdir(parents=True)
+    copied_script = repo / "scripts" / "install.sh"
+    shutil.copy2(SCRIPT, copied_script)
+    return copied_script
 
 
 def plugin_dir(home: Path) -> Path:
@@ -296,6 +308,22 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(empty_plugin.is_dir())
             self.assertEqual(list(empty_plugin.iterdir()), [])
 
+    def test_install_rejects_symlinked_source_package_before_writing(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            repo = home / "repo"
+            installer = copy_install_source(repo)
+            package = repo / "plugin" / "storage"
+            moved = package.rename(home / "outside")
+            package.symlink_to(moved, target_is_directory=True)
+            result = subprocess.run(
+                ["bash", str(installer), "install"], cwd=repo, env=make_env(home),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"storage", result.stderr)
+            self.assertFalse(plugin_dir(home).exists())
+            self.assertFalse(wrapper_path(home).exists())
+
     def test_upgrade_rejects_local_modification_extra_empty_dir_and_disabled(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -406,18 +434,17 @@ class InstallTests(unittest.TestCase):
                 sockets.append(path)
             (runtime / "user.txt").write_text("keep", encoding="utf-8")
 
-            (plugin / "files.py").write_text(
-                (plugin / "files.py").read_text(encoding="utf-8") + "\n# user modified\n",
-                encoding="utf-8")
+            modified = plugin / "storage" / "files.py"
+            modified.write_text(modified.read_text(encoding="utf-8") + "\n# user modified\n",
+                                encoding="utf-8")
             (plugin / "user-note.txt").write_text("user note", encoding="utf-8")
             user_empty = plugin / "user-empty" / "nested"
             user_empty.mkdir(parents=True)
 
             removed = run_install(home, "uninstall")
             self.assertEqual(removed.returncode, 0, removed.stderr.decode())
-            self.assertTrue((plugin / "files.py").is_file())
-            self.assertIn("# user modified",
-                          (plugin / "files.py").read_text(encoding="utf-8"))
+            self.assertTrue(modified.is_file())
+            self.assertIn("# user modified", modified.read_text(encoding="utf-8"))
             self.assertTrue((plugin / "user-note.txt").is_file())
             self.assertTrue(user_empty.is_dir())
             self.assertFalse((plugin / "cli.py").exists())
@@ -432,7 +459,7 @@ class InstallTests(unittest.TestCase):
 
             again = run_install(home, "uninstall")
             self.assertEqual(again.returncode, 0, again.stderr.decode())
-            self.assertTrue((plugin / "files.py").is_file())
+            self.assertTrue(modified.is_file())
             self.assertTrue((plugin / "user-note.txt").is_file())
             self.assertTrue(user_empty.is_dir())
             self.assertTrue((runtime / "user.txt").is_file())
@@ -543,13 +570,7 @@ class InstallTests(unittest.TestCase):
             # 在临时副本中改变新版本内容和入口内容，并只在测试副本中注入
             # 替换命令之后的失败，不向生产脚本添加环境变量故障开关。
             repo = base / "repo"
-            shutil.copytree(ROOT / "plugin", repo / "plugin",
-                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            (repo / "bin").mkdir(parents=True)
-            shutil.copy2(ROOT / "bin" / "agy-bridge", repo / "bin" / "agy-bridge")
-            (repo / "scripts").mkdir(parents=True)
-            copied_script = repo / "scripts" / "install.sh"
-            shutil.copy2(SCRIPT, copied_script)
+            copied_script = copy_install_source(repo)
             with open(repo / "plugin" / "__main__.py", "ab") as stream:
                 stream.write(b"\n# NEW VERSION\n")
             script_text = copied_script.read_text(encoding="utf-8")
@@ -615,35 +636,69 @@ class InstallTests(unittest.TestCase):
             json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
             encoding="utf-8")
 
-    def _remove_modules(self, home: Path, names: tuple[str, ...]) -> Path:
+    def _make_flat_layout(self, home: Path, omitted: tuple[str, ...] = ()) -> Path:
+        """还原 M3 的扁平路径，再按指定版本删减文件。"""
         plugin = plugin_dir(home)
         manifest = json.loads((plugin / ".agy-bridge-files").read_bytes())
-        for name in names:
+        files = manifest["files"]
+        for package in PACKAGES:
+            folder = plugin / package
+            for path in list(folder.iterdir()):
+                digest = files.pop(f"{package}/{path.name}")
+                if path.name == "__init__.py":
+                    path.unlink()
+                else:
+                    path.rename(plugin / path.name)
+                    files[path.name] = digest
+            folder.rmdir()
+        self.assertEqual(len(files), 25)
+        for name in omitted:
             (plugin / name).unlink()
-            manifest["files"].pop(name)
+            files.pop(name)
         self._write_manifest(plugin, manifest)
         return plugin
 
     def test_modular_layouts_upgrade_and_uninstall(self):
-        for omitted in (NEW_FILES, M2_FILES + M3_FILES, M3_FILES):
+        for omitted in (M1_TO_M3_FILES, M2_FILES + M3_FILES, M3_FILES, ()):
             for action in ("install", "uninstall"):
                 with self.subTest(omitted=omitted, action=action), tempfile.TemporaryDirectory() as td:
                     home = Path(td)
                     self.assertEqual(run_install(home, "install").returncode, 0)
-                    plugin = self._remove_modules(home, omitted)
+                    plugin = self._make_flat_layout(home, omitted)
                     result = run_install(home, action)
                     self.assertEqual(result.returncode, 0, result.stderr.decode())
                     if action == "install":
-                        for name in NEW_FILES:
-                            self.assertEqual((plugin / name).read_bytes(), (ROOT / "plugin" / name).read_bytes())
+                        files = json.loads((plugin / ".agy-bridge-files").read_bytes())["files"]
+                        self.assertEqual(len(files), 29)
+                        for package in PACKAGES:
+                            self.assertIn(f"{package}/__init__.py", files)
+                        for name in files:
+                            self.assertEqual((plugin / name).read_bytes(),
+                                             (ROOT / "plugin" / name).read_bytes())
+                            if name.endswith(".py") and "/" in name:
+                                self.assertFalse((plugin / Path(name).name).exists())
                     else:
                         self.assertFalse(plugin.exists())
                         self.assertFalse(wrapper_path(home).exists())
 
+    def test_m3_user_directory_named_like_new_package_is_not_owned(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(run_install(home, "install").returncode, 0)
+            plugin = self._make_flat_layout(home)
+            user_dir = plugin / "runtime"
+            user_dir.mkdir()
+            before = regular_files_snapshot(plugin)
+            self.assertNotEqual(run_install(home, "install").returncode, 0)
+            self.assertEqual(regular_files_snapshot(plugin), before)
+            self.assertEqual(run_install(home, "uninstall").returncode, 0)
+            self.assertEqual(list(plugin.iterdir()), [user_dir])
+            self.assertTrue(user_dir.is_dir())
+
     def _downgrade_to_baseline_layout(self, home: Path) -> Path:
         """在临时 HOME 中构造旧版 18 文件布局快照，不依赖 Git 历史。"""
-        plugin = self._remove_modules(
-            home, NEW_FILES + ("decision.py", "evidence.py", "dispatch.py", "protocol.py"))
+        plugin = self._make_flat_layout(
+            home, M1_TO_M3_FILES + ("decision.py", "evidence.py", "dispatch.py", "protocol.py"))
         observation = plugin / "observation.py"
         observation.write_text("# baseline observation snapshot\n", encoding="utf-8")
         manifest_path = plugin / ".agy-bridge-files"
@@ -656,7 +711,7 @@ class InstallTests(unittest.TestCase):
 
     def _downgrade_to_r2_layout(self, home: Path) -> Path:
         """在临时 HOME 中构造 R2 的 19 文件布局快照，不依赖 Git 历史。"""
-        return self._remove_modules(home, NEW_FILES + ("dispatch.py", "protocol.py"))
+        return self._make_flat_layout(home, M1_TO_M3_FILES + ("dispatch.py", "protocol.py"))
 
     def test_baseline_layout_upgrade_replaces_tree_and_installed_commands_run(self):
         with tempfile.TemporaryDirectory() as td:
@@ -670,16 +725,16 @@ class InstallTests(unittest.TestCase):
             upgraded = run_install(home, "install")
             self.assertEqual(upgraded.returncode, 0, upgraded.stderr.decode())
             self.assertFalse((plugin / "observation.py").exists())
-            self.assertTrue((plugin / "decision.py").is_file())
-            self.assertTrue((plugin / "evidence.py").is_file())
+            self.assertTrue((plugin / "observation/decision.py").is_file())
+            self.assertTrue((plugin / "observation/evidence.py").is_file())
             manifest = json.loads(
                 (plugin / ".agy-bridge-files").read_text(encoding="utf-8"))
-            self.assertIn("decision.py", manifest["files"])
-            self.assertIn("evidence.py", manifest["files"])
-            self.assertIn("dispatch.py", manifest["files"])
+            self.assertIn("observation/decision.py", manifest["files"])
+            self.assertIn("observation/evidence.py", manifest["files"])
+            self.assertIn("runtime/dispatch.py", manifest["files"])
             self.assertIn("protocol.py", manifest["files"])
             self.assertNotIn("observation.py", manifest["files"])
-            self.assertEqual(len(manifest["files"]), 21 + len(NEW_FILES))
+            self.assertEqual(len(manifest["files"]), 29)
             self.assertEqual(
                 json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))["disabled"],
                 True)
@@ -785,11 +840,11 @@ class InstallTests(unittest.TestCase):
             self.assertFalse((plugin / "protocol.py").exists())
             upgraded = run_install(home, "install")
             self.assertEqual(upgraded.returncode, 0, upgraded.stderr.decode())
-            self.assertTrue((plugin / "dispatch.py").is_file())
+            self.assertTrue((plugin / "runtime/dispatch.py").is_file())
             self.assertTrue((plugin / "protocol.py").is_file())
             manifest = json.loads(
                 (plugin / ".agy-bridge-files").read_text(encoding="utf-8"))
-            self.assertEqual(len(manifest["files"]), 21 + len(NEW_FILES))
+            self.assertEqual(len(manifest["files"]), 29)
             self.assertEqual(
                 json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))["disabled"],
                 True)
@@ -815,12 +870,14 @@ class InstallTests(unittest.TestCase):
             self.assertFalse(plugin.exists())
             self.assertFalse(wrapper_path(home).exists())
 
-    def test_r3_install_requires_all_modules_and_rejects_manifest_mixed_layout(self):
+    def test_install_requires_all_modules_and_rejects_manifest_mixed_layout(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             self.assertEqual(run_install(home, "install").returncode, 0)
             plugin = plugin_dir(home)
-            for missing in ("dispatch.py", "protocol.py") + NEW_FILES:
+            for missing in ("runtime/dispatch.py", "protocol.py", "storage/fulltext.py",
+                            "storage/records.py", "observation/scheduling.py",
+                            "runtime/sessions.py", "upstream/__init__.py"):
                 with self.subTest(missing=missing):
                     self.assertEqual(run_install(home, "install").returncode, 0)
                     (plugin / missing).unlink()
@@ -834,16 +891,17 @@ class InstallTests(unittest.TestCase):
             # 混合布局：清单集合不等于任一完整已知布局，升级与卸载都必须拒绝。
             self.assertEqual(run_install(home, "install").returncode, 0)
             manifest_path = plugin / ".agy-bridge-files"
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest["files"].pop("protocol.py")
-            manifest["files"]["observation.py"] = hashlib.sha256(b"x").hexdigest()
-            self._write_manifest(plugin, manifest)
-            before = regular_files_snapshot(plugin)
-            for action in ("install", "uninstall"):
-                result = run_install(home, action)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertTrue(plugin.is_dir())
-                self.assertEqual(regular_files_snapshot(plugin), before)
+            original = manifest_path.read_bytes()
+            for new, old in (("protocol.py", "observation.py"), ("runtime/tasks.py", "tasks.py")):
+                manifest = json.loads(original)
+                manifest["files"][old] = manifest["files"].pop(new)
+                self._write_manifest(plugin, manifest)
+                before = regular_files_snapshot(plugin)
+                for action in ("install", "uninstall"):
+                    with self.subTest(action=action, replaced=new):
+                        result = run_install(home, action)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(regular_files_snapshot(plugin), before)
 
     def test_rollback_failure_reports_explicitly_and_keeps_recoverable_backups(self):
         with tempfile.TemporaryDirectory() as td:
@@ -854,13 +912,7 @@ class InstallTests(unittest.TestCase):
             plugin = plugin_dir(home)
             wrapper = wrapper_path(home)
             repo = base / "repo"
-            shutil.copytree(ROOT / "plugin", repo / "plugin",
-                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            (repo / "bin").mkdir(parents=True)
-            shutil.copy2(ROOT / "bin" / "agy-bridge", repo / "bin" / "agy-bridge")
-            (repo / "scripts").mkdir(parents=True)
-            copied_script = repo / "scripts" / "install.sh"
-            shutil.copy2(SCRIPT, copied_script)
+            copied_script = copy_install_source(repo)
             script_text = copied_script.read_text(encoding="utf-8")
             # 入口替换后注入失败，且让旧入口恢复也失败，验证保留可恢复副本。
             anchor = (

@@ -12,14 +12,14 @@ from helpers import (fast_observation, MockControlServer, append_rows, isolated_
                      make_user_input, run_cli, simple_history, single_json,
                      write_project_config, write_transcript)
 
-import conversations
 import ipc
 import sidecar
-import tasks
-import transcript
 from hook import Stop
-from observer import StopInbox
-from transcript import Baseline, RefreshResult, TranscriptCursor, TranscriptReader
+from observation.observer import StopInbox
+from runtime import tasks
+from storage import transcript
+from storage.transcript import Baseline, RefreshResult, TranscriptCursor, TranscriptReader
+from upstream import conversations
 
 
 def req(number: int) -> str:

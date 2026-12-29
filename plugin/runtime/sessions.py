@@ -10,10 +10,10 @@ from typing import TYPE_CHECKING
 
 import limits
 from hook import Stop
-from transcript import Baseline, ClearWitness, TranscriptCursor
+from storage.transcript import Baseline, ClearWitness, TranscriptCursor
 
 if TYPE_CHECKING:
-    from observer import StopInbox
+    from observation.observer import StopInbox
 
 
 @dataclass

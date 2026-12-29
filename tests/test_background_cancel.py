@@ -10,10 +10,10 @@ from uuid import UUID
 from helpers import (ReplayHarness, append_rows, isolated_env, make_background_finish,
                      make_background_start, make_reply, make_tool_planner,
                      make_user_input, transcript_logs, write_transcript)
-import files
 import limits
-from records import canceled_task_id
-from transcript import TranscriptError, TranscriptReader
+from storage import files
+from storage.records import canceled_task_id
+from storage.transcript import TranscriptError, TranscriptReader
 
 
 def message(step=1):

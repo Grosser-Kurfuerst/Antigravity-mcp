@@ -23,12 +23,12 @@ from helpers import (
     write_capabilities,
 )
 
-import conversations
 import ipc
 import sidecar
 from hook import Stop
-from decision import Activity
-from observer import StopInbox
+from observation.decision import Activity
+from observation.observer import StopInbox
+from upstream import conversations
 
 
 def make_socket_file(path: Path, mode: int = 0o600) -> socket.socket:

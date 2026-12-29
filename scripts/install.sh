@@ -36,6 +36,7 @@ import stat
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 ACTION = sys.argv[1]
@@ -46,33 +47,6 @@ IDENTITY = "antigravity-bridge\n"
 MARKER_NAME = ".agy-bridge-install"
 MANIFEST_NAME = ".agy-bridge-files"
 
-WHITELIST_PLUGIN = [
-    "__main__.py",
-    "agentapi.py",
-    "cli.py",
-    "conversations.py",
-    "decision.py",
-    "dispatch.py",
-    "evidence.py",
-    "files.py",
-    "fulltext.py",
-    "hook.py",
-    "ipc.py",
-    "limits.py",
-    "observer.py",
-    "privacy.py",
-    "protocol.py",
-    "records.py",
-    "scheduling.py",
-    "sessions.py",
-    "sidecar.py",
-    "targets.py",
-    "tasks.py",
-    "transcript.py",
-    "plugin.json",
-    "hooks.json",
-    "sidecars/bridge/sidecar.json",
-]
 # 仅接受代码中显式列出的完整历史布局，不接受任意子集、并集或清单自报路径。
 # 旧布局只引用冻结的历史集合，新增模块不得连带改写既有布局。
 WHITELIST_BASELINE = frozenset({
@@ -142,6 +116,37 @@ WHITELIST_R3 = frozenset({
 WHITELIST_M1 = WHITELIST_R3 | {"fulltext.py", "records.py"}
 WHITELIST_M2 = WHITELIST_M1 | {"scheduling.py"}
 WHITELIST_M3 = WHITELIST_M2 | {"sessions.py"}
+WHITELIST_M4 = frozenset({
+    "__main__.py",
+    "cli.py",
+    "hook.py",
+    "ipc.py",
+    "limits.py",
+    "privacy.py",
+    "protocol.py",
+    "sidecar.py",
+    "upstream/__init__.py",
+    "upstream/agentapi.py",
+    "upstream/conversations.py",
+    "upstream/targets.py",
+    "runtime/__init__.py",
+    "runtime/dispatch.py",
+    "runtime/sessions.py",
+    "runtime/tasks.py",
+    "observation/__init__.py",
+    "observation/decision.py",
+    "observation/evidence.py",
+    "observation/observer.py",
+    "observation/scheduling.py",
+    "storage/__init__.py",
+    "storage/files.py",
+    "storage/fulltext.py",
+    "storage/records.py",
+    "storage/transcript.py",
+    "plugin.json",
+    "hooks.json",
+    "sidecars/bridge/sidecar.json",
+})
 KNOWN_LAYOUTS = {
     "baseline": WHITELIST_BASELINE,
     "r2": WHITELIST_R2,
@@ -149,23 +154,17 @@ KNOWN_LAYOUTS = {
     "m1": WHITELIST_M1,
     "m2": WHITELIST_M2,
     "m3": WHITELIST_M3,
+    "m4": WHITELIST_M4,
 }
+WHITELIST_PLUGIN = sorted(WHITELIST_M4)
 MANIFESTS = ("plugin.json", "hooks.json", "sidecars/bridge/sidecar.json")
-
-
-def package_dirs() -> tuple[str, ...]:
-    found: set[str] = set()
-    for rel in WHITELIST_PLUGIN:
-        parent = Path(rel).parent
-        while parent.as_posix() != ".":
-            found.add(parent.as_posix())
-            parent = parent.parent
-    return tuple(sorted(found, key=lambda item: len(Path(item).parts), reverse=True))
-
-
-PACKAGE_DIRS_REMOVE = package_dirs()
-PACKAGE_DIRS = set(PACKAGE_DIRS_REMOVE)
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def package_dirs(files: Iterable[str]) -> set[str]:
+    """按对应版本的白名单推导目录，旧版安装不拥有新版新增的目录。"""
+    return {parent.as_posix() for rel in files for parent in Path(rel).parents
+            if parent.parts}
 
 
 def fail(message: str, code: int = 1):
@@ -346,6 +345,10 @@ def validate_source() -> None:
     if (src_stat is None or stat.S_ISLNK(src_stat.st_mode)
             or not stat.S_ISDIR(src_stat.st_mode)):
         fail("源码插件目录不可用。")
+    for rel in sorted(package_dirs(WHITELIST_PLUGIN)):
+        st = lstat_or_none(PLUGIN_SRC / rel)
+        if st is None or not stat.S_ISDIR(st.st_mode):
+            fail(f"源码插件子目录缺失或类型异常: {rel}")
     for rel in MANIFESTS:
         path = PLUGIN_SRC / rel
         try:
@@ -469,10 +472,9 @@ def inspect_plugin_tree(plugin_dir: Path) -> tuple[set[str], set[str]]:
 
 def validate_installed_tree_for_upgrade(plugin_dir: Path, manifest: dict) -> None:
     dirs, files = inspect_plugin_tree(plugin_dir)
-    if dirs != PACKAGE_DIRS:
-        extra = len(dirs - PACKAGE_DIRS)
-        missing = len(PACKAGE_DIRS - dirs)
-        if extra:
+    expected_dirs = package_dirs(manifest["files"])
+    if dirs != expected_dirs:
+        if dirs - expected_dirs:
             fail("已安装插件目录包含非本项目子目录，拒绝覆盖。")
         fail("已安装插件目录缺少必需子目录，拒绝覆盖。")
     expected_files = set(manifest["files"]) | {MARKER_NAME, MANIFEST_NAME}
@@ -869,7 +871,7 @@ def uninstall() -> int:
                 pass
         unlink_regular_owned(plugin_dir / MARKER_NAME)
         unlink_regular_owned(plugin_dir / MANIFEST_NAME)
-        for rel_dir in PACKAGE_DIRS_REMOVE:
+        for rel_dir in sorted(package_dirs(manifest["files"]), reverse=True):
             path = plugin_dir / rel_dir
             st = lstat_or_none(path)
             if (st is not None and not stat.S_ISLNK(st.st_mode)

@@ -30,13 +30,13 @@
 | CLI | 提供六个子命令，读取标准输入、生成请求 ID、转换本机协议、格式化结果和映射退出码。不保存任务状态或 Server 凭据 |
 | 共享协议 | `protocol.py` 集中 v1 格式常量、ID/任务/模型/请求校验、默认值、模型别名和稳定错误文案。CLI 与服务端各自校验，不把客户端预检当作信任边界 |
 | Sidecar 路由与生命周期 | `sidecar.py` 只处理本机连接、单实例锁、握手与信封、依赖组装和停止清理；不承载完整派发流程或目标枚举 |
-| Sidecar 会话适配器 | 通过随附文档列出的 `ListConversations`、`GetConversation`、`CreateConversation` 管理目标。续发只运行随附 `agentapi send-message --as-user` |
-| 目标查找 | `targets.py` 的 `TargetService` 负责项目配置读取（在线程中执行，不阻塞事件循环）、列表查询与跨页回退、精确环境校验和会话归属；`CursorStore` 按 Sidecar 实例管理不透明游标，不设模块级默认仓库 |
-| 派发层 | `dispatch.py` 组合目标核实、资源预留、创建窗口、单次上游写入、状态查询与回执收口；异步目标核实返回后以及取得共享读信号量后、启动阻塞读取前立即复核预占；任务登记、回执提交、回滚和占位变更仍调用 `TaskManager` 的同步方法 |
-| 任务管理器 | `tasks.py` 是任务事实和结果快照的唯一发布权威，提供同步登记、回执、回滚、类型化观察提交和等待者管理。内部的 `ResultBudget` 为在途任务预留空间，发布结果时按 UTF-8 字节数计入实际用量 |
-| 会话登记 | `sessions.py` 的 `SessionRegistry` 由任务管理器同步调用，维护预占、创建窗口、已知会话、占位版本和续发证明。每个活动会话最多一个占位和观察循环。释放占位后，管理器负责回收预留、唤醒等待者并清理观察协程 |
-| 记录读取器 | `transcript.py` 增量读取主记录、按需核对后台取消通知，`records.py` 解析各类消息。`fulltext.py` 按会话维护全文步骤偏移、长度与摘要索引；追加时校验旧前缀并只解析新增行，相同文件身份与证明/可信摘要集合的前缀结果有界复用，超限拒绝且候选未确认时随索引回滚；不保留整文件内容，只向任务管理器返回必要字段 |
-| 观察与调度 | `observer.py` 读取候选事实、复核版本并提交决策。`scheduling.py` 独立计算轮询和复查时间、判断是否需要查询上游，不直接读取文件或调用 RPC |
+| Sidecar 会话适配器 | `upstream/conversations.py` 调用随附文档列出的 `ListConversations`、`GetConversation`、`CreateConversation`。`upstream/agentapi.py` 通过随附的 `agentapi send-message --as-user` 续发 |
+| 目标查找 | `upstream/targets.py` 的 `TargetService` 在线程中读取项目配置，处理列表查询、跨页回退、环境校验和会话归属核实。`CursorStore` 为每个 Sidecar 实例单独管理不透明游标 |
+| 派发层 | `runtime/dispatch.py` 负责核实目标、预留资源、管理创建窗口、单次上游写入、状态查询与回执处理。异步核实目标返回后立即复核预占，取得共享读信号量后、启动阻塞读取前再次复核。登记、提交、回滚和占位变更均调用 `TaskManager` 的同步方法 |
+| 任务管理器 | `runtime/tasks.py` 中的 `TaskManager` 统一发布任务状态和结果快照，处理同步登记、回执、回滚、类型化观察提交和等待者管理。`ResultBudget` 为在途任务预留空间，发布结果时按 UTF-8 字节数计入实际用量 |
+| 会话登记 | `runtime/sessions.py` 的 `SessionRegistry` 由任务管理器同步调用，维护预占、创建窗口、已知会话、占位版本和续发证明。每个活动会话最多一个占位和观察循环。释放占位后，管理器负责回收预留、唤醒等待者并清理观察协程 |
+| 记录读取器 | `storage/files.py` 提供文件访问，`storage/transcript.py` 增量读取主记录、按需核对后台取消通知，`storage/records.py` 解析消息。`storage/fulltext.py` 按会话维护全文步骤偏移、长度与摘要索引，不保留整文件内容。追加时校验旧前缀，只解析新增行。文件身份及证明或可信摘要集合相同时可在预算内复用校验结果，超限拒绝，候选未确认时随索引回滚 |
+| 观察与调度 | `observation/observer.py` 读取候选事实、复核版本并提交决策。同包的 `evidence.py` 累积证据，`decision.py` 判断终态，`scheduling.py` 计算轮询和复查时间、判断是否需要查询上游。调度模块不直接读取文件或调用 RPC |
 | Stop Hook | 在执行循环结束时向 Sidecar 通知会话 ID、根会话 ID、`fullyIdle` 和 `terminationReason`。丢弃其余内容，始终放行 |
 
 P2 的 `observation.py` 已在 R2 拆分为 `evidence.py`、`decision.py`、`observer.py` 和 `tasks.py`；R3 再拆出 `protocol.py` 与 `dispatch.py`。观察版本复核通过后才提交候选证据；版本冲突时丢弃候选、回滚本次候选全文索引、前缀缓存与证明并重放，不推进已发布状态。任务终态或释放后不再保留历史基线全文见证。
@@ -46,7 +46,7 @@ P2 的 `observation.py` 已在 R2 拆分为 `evidence.py`、`decision.py`、`obs
 ### 1.1 安装、发现与权限
 
 - 在 Server 所在主机安装全局插件，由用户在 App 启用。插件包含 `plugin.json`、`hooks.json` 和 `sidecars/<名称>/sidecar.json`。运行命令指向受信任的安装位置。同一发行包提供 `agy-bridge` 可执行入口。终端、Codex、Pi 均在 Server 主机上调用它，远程桌面无需额外网络端口。
-- 安装器按 `scripts/install.sh` 的白名单复制运行文件，升级或卸载时精确核对完整布局。各版本文件数见[实施现状](implementation/README.md#实施现状)。混合、残缺或带额外文件的布局拒绝操作，不覆盖用户修改。
+- `scripts/install.sh` 按白名单复制运行文件。现有安装清单必须完整匹配一个[已知版本](implementation/README.md#实施现状)。升级按该版本核对目录、文件和摘要，拒绝覆盖额外内容或本地修改。卸载只清理该版本拥有且未修改的文件及其空目录。
 - 首版每个操作系统用户只绑定一个目标 Server。CLI、Hook 和 Sidecar 按同一用户的主目录定位私有运行目录，不根据当前项目目录选择套接字。Sidecar 持有单实例文件锁后才可替换自己目录中的遗留套接字。第二实例启动失败时不抢占，不自动选择其他 Server。
 - 目录权限 `0700`，套接字 `0600`。双方通过 `SO_PEERCRED` 核对 UID，拒绝符号链接和属主不符的路径。同 UID 进程处于同一信任域。Hook 用单独的通知套接字，不能经该入口派发。只接受已知操作、限长 JSON 和合法 ID，不透传 URL、方法名、命令或文件路径。
 - 插件禁用或套接字被沙箱阻止时，CLI 返回可操作的连接错误，不自行启动第二个 Sidecar 或修改权限。停用时关闭监听、唤醒等待者并释放锁，保留桌面任务。卸载只移除本插件和自己的运行文件。

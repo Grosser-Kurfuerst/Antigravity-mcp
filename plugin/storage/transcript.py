@@ -9,13 +9,13 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-import files
 import ipc
 import limits
-from evidence import EvidenceState
-from fulltext import FileWitness, FullTextReader
 from hook import conversation_id
-from records import TranscriptError, canceled_task_id, canonical_row_digest, needs_full_row
+from observation.evidence import EvidenceState
+from storage import files
+from storage.fulltext import FileWitness, FullTextReader
+from storage.records import TranscriptError, canceled_task_id, canonical_row_digest, needs_full_row
 
 MESSAGE_NAME = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json")
 

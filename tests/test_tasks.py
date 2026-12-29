@@ -9,12 +9,12 @@ from helpers import (ReplayHarness, append_rows, isolated_env, make_reply,
                      make_tool_planner, make_user_input, simple_history,
                      write_long_rounds, write_project_config, write_transcript)
 
-import conversations
 import sidecar
-import tasks
 from hook import Stop
-from observer import StopInbox
-from transcript import Baseline, ClearWitness, FileWitness, TranscriptCursor
+from observation.observer import StopInbox
+from runtime import tasks
+from storage.transcript import Baseline, ClearWitness, FileWitness, TranscriptCursor
+from upstream import conversations
 
 
 def req(number: int) -> str:

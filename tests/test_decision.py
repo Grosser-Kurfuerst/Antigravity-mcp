@@ -2,9 +2,10 @@ import dataclasses
 import unittest
 
 import helpers  # noqa: F401
-from decision import (DecisionPolicy, Evidence, RECHECK_CANCEL, RECHECK_MISSING,
-                      RECHECK_POLL, RECHECK_STOP, RECHECK_UNKNOWN, Activity,
-                      decide, whole_session_clear)
+from observation.decision import (
+    DecisionPolicy, Evidence, RECHECK_CANCEL, RECHECK_MISSING, RECHECK_POLL,
+    RECHECK_STOP, RECHECK_UNKNOWN, Activity, decide, whole_session_clear,
+)
 
 
 def base(**overrides) -> Evidence:

@@ -18,9 +18,8 @@ from helpers import (
     write_project_config,
 )
 
-import conversations
 import sidecar
-import targets
+from upstream import conversations, targets
 
 
 def config(pid, name="", environments=None):

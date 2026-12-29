@@ -16,15 +16,15 @@ from typing import TYPE_CHECKING
 
 import limits
 import privacy
-from decision import Activity, EVENT_GAP
 from hook import Stop
-from sessions import CreateWindow, Reservation, SessionRegistry, SessionSlot
-from transcript import Baseline, ClearWitness
+from observation.decision import Activity, EVENT_GAP
+from runtime.sessions import CreateWindow, Reservation, SessionRegistry, SessionSlot
+from storage.transcript import Baseline, ClearWitness
 
 if TYPE_CHECKING:
-    from observer import StopInbox
+    from observation.observer import StopInbox
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = logging.getLogger("tasks")
 
 ACTIVE_TASK_STATES = frozenset({
     "dispatching", "accepted", "running", "needs_input", "verifying", "uncertain",

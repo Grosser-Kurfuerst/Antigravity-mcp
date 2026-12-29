@@ -26,14 +26,13 @@ from helpers import (
     write_transcript,
 )
 
-import agentapi
-import conversations
 import ipc
 import sidecar
-import tasks
 from hook import Stop
-from decision import Activity
-from transcript import Baseline, TranscriptError
+from observation.decision import Activity
+from runtime import tasks
+from storage.transcript import Baseline, TranscriptError
+from upstream import agentapi, conversations
 
 
 def req(number: int) -> str:

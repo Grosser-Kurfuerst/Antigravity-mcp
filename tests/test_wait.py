@@ -9,10 +9,10 @@ from helpers import (fast_observation, ControlledClock, append_full_rows, append
                      append_rows, isolated_env, make_reply, make_user_input,
                      simple_history, write_project_config, write_transcript)
 
-import conversations
 import ipc
 import sidecar
 from hook import Stop
+from upstream import conversations
 
 
 def req(number: int) -> str:

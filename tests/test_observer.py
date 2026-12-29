@@ -13,12 +13,12 @@ from helpers import (fast_observation, MockUpstream, append_rows, isolated_env, 
                      wait_sidecar_ready, write_agentapi_script,
                      write_project_config, write_transcript)
 
-import conversations
 import sidecar
-import transcript
 from hook import Stop
-from observer import StopInbox
-from decision import Activity, Evidence, DecisionPolicy, decide
+from observation.decision import Activity, Evidence, DecisionPolicy, decide
+from observation.observer import StopInbox
+from storage import transcript
+from upstream import conversations
 
 
 def req(number: int) -> str:
@@ -1242,7 +1242,7 @@ class ObserverScenarioTests(unittest.IsolatedAsyncioTestCase):
                 make_user_input(0, "超限"), make_reply(1, "123456")])
             with fast_observation():
                 with isolated_env(home):
-                    from tasks import Limits
+                    from runtime.tasks import Limits
                     app = self.make_app(home, limits=Limits(max_result_bytes=5))
                     task = await app.dispatch("start", {
                         "project_id": "p1", "environment_id": "w1",

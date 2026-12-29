@@ -22,12 +22,10 @@ from helpers import (
     write_transcript_parts,
 )
 
-import files
-import fulltext
 import ipc
 import limits
-import transcript
-from records import extract_user_request
+from storage import files, fulltext, transcript
+from storage.records import extract_user_request
 
 
 SAMPLE = [

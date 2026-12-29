@@ -11,18 +11,18 @@ from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 import limits
-from decision import Activity, Decision, EVENT_GAP, Evidence, decide
-from evidence import EvidenceState
 from hook import Stop
-from records import needs_full_row
-from scheduling import ObservationSchedule
-from tasks import (
+from observation.decision import Activity, Decision, EVENT_GAP, Evidence, decide
+from observation.evidence import EvidenceState
+from observation.scheduling import ObservationSchedule
+from runtime.tasks import (
     KEEP,
     ObservationCommit,
     TERMINAL_TASK_STATES,
     wait_for_deadline,
 )
-from transcript import (
+from storage.records import needs_full_row
+from storage.transcript import (
     Baseline,
     ClearWitness,
     TranscriptCursor,
@@ -30,7 +30,7 @@ from transcript import (
     cursor_from_baseline,
 )
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = logging.getLogger("observer")
 
 MAX_PENDING_EVENTS = limits.MAX_PENDING_EVENTS
 MAX_SEEN_EVENTS = limits.MAX_SEEN_EVENTS

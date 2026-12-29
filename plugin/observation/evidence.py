@@ -7,7 +7,7 @@ from typing import Callable
 
 import limits
 import privacy
-from records import (
+from storage.records import (
     background_task_id, extract_user_request, finished_task_id,
     resolved_shape, row_shape, trusted_model,
 )

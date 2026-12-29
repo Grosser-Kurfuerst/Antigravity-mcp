@@ -11,7 +11,7 @@ from unittest import mock
 
 from helpers import MockUpstream, isolated_env, make_env, write_capabilities
 
-import conversations
+from upstream import conversations
 
 
 def base_conversation() -> dict:

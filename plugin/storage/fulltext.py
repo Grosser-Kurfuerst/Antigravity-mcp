@@ -11,10 +11,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
-import files
 import ipc
 import limits
-from records import TranscriptError, canonical_row_digest, trusted_model
+from storage import files
+from storage.records import TranscriptError, canonical_row_digest, trusted_model
 
 OMISSION_MARKER = "…"
 PREFIX_VERIFY_CACHE_LIMIT = 16

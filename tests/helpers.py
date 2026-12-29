@@ -682,9 +682,9 @@ class ReplayHarness:
                  initial_full: list[dict] | None = None,
                  clock: ControlledClock | None = None, limits=None,
                  activity_source_factory=None):
-        import conversations
         import sidecar
-        import transcript
+        from storage import transcript
+        from upstream import conversations
 
         self.home = Path(home)
         self.cid = cid
@@ -752,7 +752,7 @@ class ReplayHarness:
         return self._probe_reader_class(cid, root=self.home)
 
     async def _get(self, cid: str):
-        import conversations
+        from upstream import conversations
         self.get_calls.append(cid)
         self._notify()
         return conversations.Conversation(
@@ -760,7 +760,7 @@ class ReplayHarness:
 
     async def _create(self, project_id: str, prompt: str, *, environment_id,
                       title, model):
-        import conversations
+        from upstream import conversations
         entry = {
             "call": len(self.create_calls) + 1,
             "project_id": project_id,
@@ -780,7 +780,7 @@ class ReplayHarness:
                 self.run_state, ()))
 
     def _observer_factory(self, record, slot, inbox):
-        import observer
+        from observation import observer
         try:
             reader = self.app._reader_factory(record.conversation_id)
         except Exception:
@@ -817,7 +817,7 @@ class ReplayHarness:
         return task
 
     def _wrap_manager(self):
-        import tasks
+        from runtime import tasks
         manager = self.app.manager
         original_commit = manager.commit_observation
         original_release = manager.release_slot
@@ -1035,7 +1035,7 @@ def write_long_rounds(home: Path, rounds: int, *, cid: str = "c1",
 
 @contextmanager
 def _measure_file_reads(paths: dict[str, Path]):
-    import files as files_mod
+    from storage import files as files_mod
     tracked = {Path(path).resolve(): name for name, path in paths.items()}
     sizes = {name: Path(path).stat().st_size for name, path in paths.items()}
     counters = {
@@ -1109,7 +1109,7 @@ def _measure_file_reads(paths: dict[str, Path]):
 def cold_start_read_metrics(rounds: int, *, cid: str = "c1") -> dict:
     """在临时 HOME 中写入 §5.2 样本并测量一次冷启动 baseline() 的真实文件读取。"""
     import tempfile
-    import transcript
+    from storage import transcript
 
     with tempfile.TemporaryDirectory() as td:
         home = Path(td)

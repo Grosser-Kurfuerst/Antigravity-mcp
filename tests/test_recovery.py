@@ -13,10 +13,10 @@ from helpers import (fast_observation, BIN, MockUpstream, append_rows, isolated_
                      stop_process, wait_sidecar_ready, write_agentapi_script,
                      write_project_config, write_transcript)
 
-import conversations
 import sidecar
-import tasks
 from hook import Stop
+from runtime import tasks
+from upstream import conversations
 
 
 def req(number: int) -> str:
