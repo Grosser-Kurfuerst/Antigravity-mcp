@@ -330,14 +330,8 @@ class Sidecar:
             try:
                 async with asyncio.timeout(2):
                     frame = await read_frame(reader, STOP_LIMIT)
-            except (IpcError, OSError, TimeoutError):
-                return
-            if set(frame) != {"conversation", "root", "fully_idle",
-                              "reason", "started_ns", "event_id"}:
-                return
-            try:
                 stop = Stop(**frame)
-            except (TypeError, ValueError):
+            except (IpcError, OSError, TimeoutError, TypeError, ValueError):
                 return
             self.receive_stop(stop)
         finally:

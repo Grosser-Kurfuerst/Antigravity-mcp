@@ -22,7 +22,7 @@ def snapshot(ev: EvidenceState) -> dict:
         "model_steps": tuple(ev.model_steps),
         "input_first_seen": ev.input_first_seen,
         "latest_input_step": ev.latest_input_step,
-        "input_steps": ev.input_steps,
+        "input_steps": tuple(ev._inputs),
         "last_canceled_step": ev.last_canceled_step,
         "after_canceled_activity": ev.after_canceled_activity,
         "reply_step": ev.reply_step,
@@ -55,20 +55,12 @@ def apply_rows(ev: EvidenceState, main_rows: list[dict],
         step = row.get("step_index")
         if needs_full_row(row):
             full = full_by_step.get(step)
-            if late_full or full is None:
-                ev.apply_full_error(row, "result_incomplete")
-            else:
-                ev.apply_row(row, resolved=full)
+            ev.apply_row(row, resolved=None if late_full else full)
         else:
             ev.apply_row(row)
     if late_full:
         for pending in ev.pending_reads():
-            full = full_by_step.get(pending.step)
-            if full is None:
-                ev.apply_pending_error(pending.kind, pending.step,
-                                       "result_incomplete")
-            else:
-                ev.apply_resolved_pending(pending.kind, pending.step, full)
+            ev.resolve_pending(pending, full_by_step.get(pending.step))
 
 
 def full_map(full_rows: list[dict]) -> dict[int, dict]:
@@ -237,7 +229,7 @@ class EvidenceReplayTests(unittest.TestCase):
         apply_rows(ev, main, full_map(full), late_full=True)
         self.assertEqual(ev.reply_step, 2)
         self.assertEqual(ev.reply_text, "新的回复")
-        self.assertNotIn(1, ev.reply_unresolved)
+        self.assertNotIn(1, ev.unresolved["reply"])
         for real_pending in ev.pending_reads():
             self.assertNotEqual((real_pending.kind, real_pending.step),
                                 ("reply", 1))
@@ -260,11 +252,51 @@ class EvidenceReplayTests(unittest.TestCase):
         ev = EvidenceState(cid, input_matcher=self._matcher(prompt))
         apply_rows(ev, main, full_map(full), late_full=True)
         self.assertEqual(ev.input_step, 0)
-        self.assertEqual(ev.input_steps, (0,))
+        self.assertEqual(tuple(ev._inputs), (0,))
         self.assertEqual(ev.pending, set())
         self.assertEqual(ev.last_notice_step, 2)
         self.assertEqual(ev.reply_step, 3)
         self.assertFalse(hasattr(ev, "full_undo"))
+
+    def test_second_truncated_input_invalidates_stop_in_both_modes(self):
+        for matcher in (None, self._matcher("first")):
+            with self.subTest(history=matcher is None):
+                ev = EvidenceState(self.cid, input_matcher=matcher)
+                ev.apply_row(make_user_input(0, "first"))
+                transition = ev.apply_row(make_truncated_row(make_user_input(1, "next"), k=4))
+                self.assertEqual(transition.invalidate_at, 1)
+                self.assertEqual(ev.history_changed, matcher is None)
+                self.assertEqual(ev.ambiguous_input, matcher is not None)
+                self.assertFalse(ev.pending_reads())
+
+    def test_cancel_continuation_survives_only_independent_activity(self):
+        for continued in (False, True):
+            with self.subTest(continued=continued):
+                ev = EvidenceState(self.cid, input_matcher=self._matcher("first"))
+                ev.apply_row(make_user_input(0, "first"))
+                ev.apply_row(make_canceled_tool(1))
+                if continued:
+                    ev.apply_row(make_foreground_done(2))
+                full = make_reply(ev.last_step + 1, "late reply content")
+                ev.apply_row(make_truncated_row(full, k=4), resolved=full)
+                candidate = ev.copy()
+                candidate.invalidate_full_events()
+                self.assertEqual(candidate.after_canceled_activity, continued)
+                self.assertTrue(ev.after_canceled_activity)
+                self.assertIsNone(candidate.reply_text)
+                self.assertEqual(ev.reply_text, full["content"])
+                candidate.resolve_pending(candidate.pending_reads()[0], full)
+                self.assertEqual(ownership_snapshot(candidate), ownership_snapshot(ev))
+
+    def test_ordinary_steps_do_not_accumulate_replay_history(self):
+        ev = EvidenceState(self.cid, input_matcher=self._matcher("first"))
+        ev.apply_row(make_user_input(0, "first"))
+        for step in range(1, 1001):
+            ev.apply_row(make_tool_planner(step) if step % 2 else make_foreground_done(step))
+        self.assertEqual(ev.last_step, 1000)
+        self.assertEqual(tuple(ev._inputs), (0,))
+        self.assertEqual(ev.model_steps, [(1, "gemini-4-neon-high")])
+        self.assertFalse(ev._background or ev._full or ev._after_cancel or ev.pending_reads())
 
     def test_full_invalidation_restores_activity_facts_without_old_undo_log(self):
         cid = self.cid
@@ -289,21 +321,20 @@ class EvidenceReplayTests(unittest.TestCase):
         self.assertTrue(transition.changed)
         self.assertEqual(ev.input_step, None)
         self.assertTrue(ev.input_unverified)
-        self.assertEqual(set(ev.input_unresolved), {0})
-        self.assertEqual(set(ev.background_unresolved), {1})
-        self.assertEqual(set(ev.notice_unresolved), {2})
+        self.assertEqual(set(ev.unresolved["input"]), {0})
+        self.assertEqual(set(ev.unresolved["background"]), {1})
+        self.assertEqual(set(ev.unresolved["notice"]), {2})
         self.assertEqual(ev.pending, set())
         self.assertIsNone(ev.last_notice_step)
         self.assertTrue(ev.result_incomplete)
         # 重新按原步骤解析仍可恢复同样事实。
         for pending in list(ev.pending_reads()):
-            ev.apply_resolved_pending(pending.kind, pending.step,
-                                      full_map(full)[pending.step])
+            ev.resolve_pending(pending, full_map(full)[pending.step])
         self.assertEqual(ev.input_step, 0)
         self.assertEqual(ev.pending, set())
         self.assertEqual(ev.last_notice_step, 2)
         self.assertEqual(ev.reply_text, reply)
-        self.assertTrue(ev.reply_source_row is not None)
+        self.assertEqual(ev._full[3].row, main[3])
         self.assertFalse(ev.result_incomplete)
         carried = EvidenceState(cid, initial_pending=frozenset({"c1/task-init"}))
         original = make_background_start(cid, 0)
@@ -312,8 +343,8 @@ class EvidenceReplayTests(unittest.TestCase):
         transition = carried.invalidate_full_events()
         self.assertTrue(transition.changed)
         self.assertEqual(carried.pending, {"c1/task-init"})
-        self.assertEqual(set(carried.background_unresolved), {0})
-        carried.apply_resolved_pending("background", 0, original)
+        self.assertEqual(set(carried.unresolved["background"]), {0})
+        carried.resolve_pending(carried.pending_reads()[0], original)
         self.assertEqual(carried.pending, {"c1/task-init", "c1/task-0"})
 
 
@@ -329,10 +360,17 @@ class EvidenceIncrementalPerformanceTests(unittest.TestCase):
                 2 * index + 1, f"增量回复 {index}",
                 model="model-a" if index % 2 == 0 else "model-b"))
         ev = EvidenceState(self.cid, input_matcher=lambda text: text == "增量输入")
-        with mock.patch.object(EvidenceState, "_recompute",
-                               side_effect=AssertionError("不应全量回放历史")), \
-                mock.patch.object(EvidenceState, "_recompute_inputs",
-                                  side_effect=AssertionError("不应重算全部输入")), \
+
+        class NoReplay(dict):
+            def __iter__(self):
+                raise AssertionError("顺序追加不应遍历历史")
+
+            items = keys = values = __iter__
+
+        ev._inputs = NoReplay()
+        ev._background = NoReplay()
+        with mock.patch.object(EvidenceState, "_recompute_inputs",
+                               side_effect=AssertionError("不应重算全部输入")), \
                 mock.patch.object(EvidenceState, "_recompute_background",
                                   side_effect=AssertionError("不应重算后台集合")):
             for row in rows:
@@ -341,7 +379,7 @@ class EvidenceIncrementalPerformanceTests(unittest.TestCase):
         self.assertEqual(ev.input_first_seen, True)
         self.assertEqual(ev.input_step, 0)
         self.assertEqual(ev.latest_input_step, 2 * rounds - 2)
-        self.assertEqual(ev.input_steps,
+        self.assertEqual(tuple(dict.keys(ev._inputs)),
                          tuple(2 * index for index in range(rounds)))
         self.assertTrue(ev.ambiguous_input)
         self.assertEqual(ev.last_ambiguous_step, 2 * rounds - 2)
@@ -362,10 +400,8 @@ class EvidenceIncrementalPerformanceTests(unittest.TestCase):
         full_by_step = full_map(full)
         ev = EvidenceState(self.cid,
                            input_matcher=lambda text: text == "迟到输入")
-        with mock.patch.object(EvidenceState, "_recompute",
-                               side_effect=AssertionError("不应全量回放历史")), \
-                mock.patch.object(EvidenceState, "_recompute_background",
-                                  side_effect=AssertionError("不应重算后台集合")):
+        with mock.patch.object(EvidenceState, "_recompute_background",
+                               side_effect=AssertionError("不应重算后台集合")):
             apply_rows(ev, main, full_by_step, late_full=True)
             self.assertEqual(ev.input_step, 0)
             self.assertEqual(ev.reply_step, 1)
@@ -373,13 +409,12 @@ class EvidenceIncrementalPerformanceTests(unittest.TestCase):
             self.assertTrue(ev.invalidate_full_events().changed)
             self.assertIsNone(ev.input_step)
             self.assertTrue(ev.input_unverified)
-            self.assertEqual(set(ev.input_unresolved), {0})
-            self.assertIn(1, ev.reply_unresolved)
+            self.assertEqual(set(ev.unresolved["input"]), {0})
+            self.assertIn(1, ev.unresolved["reply"])
             self.assertIsNone(ev.reply_text)
             self.assertTrue(ev.reply_incomplete)
             for pending in list(ev.pending_reads()):
-                ev.apply_resolved_pending(
-                    pending.kind, pending.step, full_by_step[pending.step])
+                ev.resolve_pending(pending, full_by_step[pending.step])
         self.assertEqual(ev.input_step, 0)
         self.assertEqual(ev.reply_step, 1)
         self.assertEqual(ev.reply_text, "这是一段迟到的完整回复正文")
@@ -390,21 +425,19 @@ class EvidenceIncrementalPerformanceTests(unittest.TestCase):
         ev.apply_row(make_user_input(0, "输入"))
         ev.apply_row(make_reply(1, "回复"))
         clone = ev.copy()
-        self.assertIs(clone.events[0], ev.events[0])
-        self.assertIs(clone.events[1], ev.events[1])
-        self.assertIsNot(clone.events, ev.events)
-        self.assertIsNot(clone.model_by_step, ev.model_by_step)
+        self.assertIsNot(clone._inputs, ev._inputs)
+        self.assertIsNot(clone._model_first, ev._model_first)
         self.assertIsNot(clone.pending, ev.pending)
         clone.apply_row(make_user_input(2, "后来输入"))
         self.assertEqual(ev.last_step, 1)
         self.assertEqual(ev.reply_step, 1)
         self.assertEqual(ev.reply_text, "回复")
-        self.assertEqual(ev.input_steps, (0,))
+        self.assertEqual(tuple(ev._inputs), (0,))
         self.assertEqual(clone.last_step, 2)
-        self.assertEqual(clone.input_steps, (0, 2))
+        self.assertEqual(tuple(clone._inputs), (0, 2))
         self.assertIsNone(clone.reply_text)
 
-        # clone 迟到补读模型与待补项时，内层列表和未决字典不得污染原状态。
+        # clone 迟到补读模型与待补项时，模型索引和未决字典不得污染原状态。
         main = [
             make_user_input(0, "待补回复输入"),
             make_truncated_row(
@@ -415,18 +448,21 @@ class EvidenceIncrementalPerformanceTests(unittest.TestCase):
         pending = EvidenceState(self.cid,
                                 input_matcher=lambda text: text == "待补回复输入")
         apply_rows(pending, main, {}, late_full=False)
-        self.assertIn(1, pending.reply_unresolved)
-        self.assertEqual(pending.model_by_step[1], ["model-main"])
+        self.assertIn(1, pending.unresolved["reply"])
+        self.assertEqual(pending._model_first, {"model-main": 1})
         candidate = pending.copy()
-        candidate.apply_resolved_pending("reply", 1, full[1])
-        self.assertEqual(pending.model_by_step[1], ["model-main"])
+        self.assertIs(candidate.unresolved["reply"][1], pending.unresolved["reply"][1])
+        item, = candidate.pending_reads()
+        item.row["model"] = "reader-change"
+        self.assertEqual(pending.unresolved["reply"][1]["model"], "model-main")
+        candidate.resolve_pending(item, full[1])
+        self.assertEqual(pending._model_first, {"model-main": 1})
         self.assertEqual(pending.model_steps, [(1, "model-main")])
-        self.assertIn(1, pending.reply_unresolved)
-        self.assertEqual(candidate.model_by_step[1],
-                         ["model-main", "model-full"])
+        self.assertIn(1, pending.unresolved["reply"])
+        self.assertEqual(candidate._model_first, {"model-main": 1, "model-full": 1})
         self.assertEqual(candidate.model_steps,
                          [(1, "model-main"), (1, "model-full")])
-        self.assertEqual(candidate.reply_unresolved, {})
+        self.assertEqual(candidate.unresolved["reply"], {})
 
 
 if __name__ == "__main__":

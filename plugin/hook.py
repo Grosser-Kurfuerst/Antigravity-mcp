@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import secrets
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from ipc import STOP_LIMIT, connect, parse_json_object, runtime_paths, send_frame
 
@@ -23,6 +23,8 @@ def conversation_id(value: str) -> str:
 
 @dataclass(frozen=True)
 class Stop:
+    """Hook 和 Sidecar 共用的六字段消息，禁止携带原始事件。"""
+
     conversation: str
     root: str
     fully_idle: bool
@@ -54,27 +56,16 @@ def notify(started_ns: int) -> None:
         data = parse_json_object(raw)
         if data.get("hookEventName") != "Stop":
             return
-        root = data.get("rootConversationId", "")
-        if not isinstance(root, str):
-            return
         stop = Stop(
             conversation=data["conversationId"],
-            root=root,
+            root=data.get("rootConversationId", ""),
             fully_idle=data["fullyIdle"],
             reason=data["terminationReason"],
             started_ns=started_ns,
             event_id=secrets.token_hex(16),
         )
-        frame = {
-            "conversation": stop.conversation,
-            "root": stop.root,
-            "fully_idle": stop.fully_idle,
-            "reason": stop.reason,
-            "started_ns": stop.started_ns,
-            "event_id": stop.event_id,
-        }
         with connect(runtime_paths().stop, 0.15) as client:
-            send_frame(client, frame, STOP_LIMIT)
+            send_frame(client, asdict(stop), STOP_LIMIT)
     except Exception:
         # 通知失败不落盘、不重试，也不回显输入或异常正文。
         pass

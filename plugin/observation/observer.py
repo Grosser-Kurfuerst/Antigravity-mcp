@@ -11,9 +11,9 @@ from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 import limits
-from hook import Stop
+from hook import Stop, conversation_id
 from observation.decision import Activity, Decision, EVENT_GAP, Evidence, decide
-from observation.evidence import EvidenceState
+from observation.evidence import EvidenceState, StepTransition
 from observation.scheduling import ObservationSchedule
 from runtime.tasks import (
     KEEP,
@@ -45,53 +45,39 @@ class StopInbox:
 
     def __init__(self, cid: str, *, started_ns: int | None = None,
                  clock=None):
-        from hook import conversation_id
         self.cid = conversation_id(cid)
-        self._clock = (lambda: time.monotonic_ns()) if clock is None else clock
+        self._clock = time.monotonic_ns if clock is None else clock
         start = self._clock() if started_ns is None else started_ns
         if type(start) is not int or start < 0:
             raise ValueError("invalid window start time")
         self.started_ns = start
         self._pending: deque[Activity] = deque()
         self._seen: set[str] = set()
-        self._last_ns: int | None = None
+        self._last_ns = start
         self._gap = False
         self._ready = asyncio.Event()
         self.probe = None
 
-    def _mark_gap(self) -> None:
+    def report_gap(self) -> None:
+        """外部创建窗口或本地收件箱出现缺口，丢弃不完整的一批信号。"""
         self._gap = True
         self._pending.clear()
         self._ready.set()
 
-    def report_gap(self) -> None:
-        """由创建窗口溢出等外部原因显式报告事件缺口。"""
-        self._mark_gap()
-
     def receive(self, stop: Stop) -> bool:
         """同步校验并放入一个窗口内的信号；返回是否入队。"""
-        if not isinstance(stop, Stop):
-            return False
-        if stop.conversation != self.cid:
-            return False
-        if stop.root and stop.root != stop.conversation:
-            return False
-        if stop.event_id in self._seen:
+        if (not isinstance(stop, Stop) or stop.conversation != self.cid
+                or stop.event_id in self._seen):
             return False
         now = self._clock()
-        if type(now) is not int:
-            return False
-        if stop.started_ns > now or stop.started_ns <= self.started_ns:
+        if type(now) is not int or not self.started_ns < stop.started_ns <= now:
             return False
         if len(self._seen) >= MAX_SEEN_EVENTS:
-            self._mark_gap()
+            self.report_gap()
             return False
         self._seen.add(stop.event_id)
-        if self._last_ns is not None and stop.started_ns <= self._last_ns:
-            self._mark_gap()
-            return False
-        if len(self._pending) >= MAX_PENDING_EVENTS:
-            self._mark_gap()
+        if stop.started_ns <= self._last_ns or len(self._pending) >= MAX_PENDING_EVENTS:
+            self.report_gap()
             return False
         self._last_ns = stop.started_ns
         snapshot = None
@@ -121,7 +107,7 @@ class StopInbox:
         if not self._pending:
             return None
         activity = self._pending.popleft()
-        if not self._pending and not self._gap:
+        if not self._pending:
             self._ready.clear()
         return activity
 
@@ -179,7 +165,6 @@ class ObservationState:
             self,
             evidence=self.evidence.copy(),
             stops=list(self.stops),
-            full_witnesses=tuple(self.full_witnesses),
         )
 
     @property
@@ -195,6 +180,8 @@ class ReadCycle:
     version: int
     index_snapshot: tuple
     rows_new: bool = False
+    invalid_rows: bool = False
+    invalidate_at: int | None = None
     checked: bool = False
     stale: bool = False
     run_state: str | None = None
@@ -277,10 +264,11 @@ class Observation:
                 return False
             if value is not True:
                 return False
-        witnesses = tuple(stored)
-        witnesses += tuple(witness for witness in exact if witness not in witnesses)
+        pending = [witness for witness in stored if witness not in exact]
+        if not pending:
+            return True
         trusted: dict[int, str] = {}
-        for witness in witnesses:
+        for witness in stored:
             pairs = witness.step_digests
             if not isinstance(pairs, tuple):
                 continue
@@ -288,9 +276,6 @@ class Observation:
                 if (isinstance(item, tuple) and len(item) == 2
                         and type(item[0]) is int and isinstance(item[1], str)):
                     trusted[item[0]] = item[1]
-        pending = [witness for witness in stored if witness not in exact]
-        if not pending:
-            return True
         try:
             value = await self._reader_call(
                 self.reader.verify_full_prefixes, pending, trusted)
@@ -328,147 +313,76 @@ class Observation:
         if not kept:
             cand.tool_after_stop = False
 
-    @staticmethod
-    def _rows_invalidate_stop_after(rows: list[dict], boundary: int | None,
-                                    row_invalidation: tuple[int | None, bool] | None) -> bool:
-        # (最大失效步骤, 是否因行结构异常无条件失效)
-        max_step, always_invalidate = row_invalidation or (None, False)
-        if always_invalidate:
-            return True
-        if not isinstance(boundary, int):
-            return bool(rows)
-        return max_step is not None and max_step > boundary
-
-    def _incorporate_staged_stops(self, cand: ObservationState, *,
-                                  explicit: bool,
-                                  after_rows: bool = False,
-                                  rows: list[dict] | None = None,
-                                  base_step: int | None = None,
-                                  row_invalidation: tuple[int | None, bool] | None = None) -> None:
+    def _incorporate_staged_stops(self, cycle: ReadCycle, *, explicit: bool,
+                                  after_rows: bool = False) -> None:
+        cand = cycle.candidate
         for item, boundary in self._staged_stops:
             if (boundary is not None) != explicit:
                 continue
-            if explicit:
-                deferred = item.file_state is not None
-                if deferred != after_rows:
-                    continue
+            if explicit and (item.file_state is not None) != after_rows:
+                continue
+            step = boundary if explicit else cand.last_step
             if item.file_state is not None:
+                step = cand.last_step
                 cursor = cand.cursor
                 matches = (isinstance(cursor, TranscriptCursor)
                            and item.file_state == (cursor.dev, cursor.ino,
                                                    cursor.size, cursor.mtime_ns))
-                step = cand.last_step
                 if not matches:
-                    # 取消后不能把旧文件上的普通 Stop 移到新回复所在的步骤。
+                    # 旧文件上的普通 Stop 不能跨过取消、新工具或新输入。
                     if cand.cancel_boundary is not None and item.reason == "NO_TOOL_CALL":
                         continue
-                    old_step = (base_step if base_step is not None
-                                else (boundary if explicit else cand.last_step))
-                    if self._rows_invalidate_stop_after(
-                            rows or [], old_step, row_invalidation):
+                    if cycle.invalid_rows or (cycle.invalidate_at is not None
+                                              and cycle.invalidate_at > self.state.last_step):
                         continue
-            else:
-                step = boundary if explicit else cand.last_step
             if not item.fully_idle:
                 self._invalidate_stops(cand)
-                item = replace(
-                    item, step=step,
-                    generation=cand.execution_generation)
-            else:
-                item = replace(
-                    item, step=step,
-                    generation=cand.execution_generation)
-                if item.reason == "NO_TOOL_CALL":
-                    cand.tool_after_stop = False
-            cand.stops.append(item)
+            elif item.reason == "NO_TOOL_CALL":
+                cand.tool_after_stop = False
+            cand.stops.append(replace(item, step=step, generation=cand.execution_generation))
 
-    def _apply_transition(self, cand: ObservationState,
-                          transition) -> None:
-        if transition is None:
+    def _apply_transition(self, cycle: ReadCycle, transition: StepTransition) -> None:
+        """新行和迟到全文共用同一条失效规则，保留跨版本重放所需的最晚边界。"""
+        step = transition.invalidate_at
+        if step is None:
             return
-        if transition.stop_invalidation_step is not None:
-            self._invalidate_stops(
-                cand, before_step=transition.stop_invalidation_step)
-        event = transition.event
-        if event is None:
+        if cycle.invalidate_at is None or step > cycle.invalidate_at:
+            cycle.invalidate_at = step
+        cand = cycle.candidate
+        if transition.cause == "cancel":
+            # 取消仅阻止旧文件上的 Stop 迁移，已收到的信号仍交给决策层。
             return
-        if event.kind == "reply_tool":
-            if cand.stops:
-                boundary = cand.stops[-1].step
-                if boundary is None or event.step > boundary:
-                    self._invalidate_stops(cand, before_step=event.step)
-                    if not cand.stops:
-                        cand.tool_after_stop = True
+        if transition.cause == "tool":
+            if not cand.stops:
+                return
+            boundary = cand.stops[-1].step
+            if boundary is not None and step <= boundary:
+                return
+            self._invalidate_stops(cand, before_step=step)
+            if not cand.stops:
+                cand.tool_after_stop = True
+        else:
+            self._invalidate_stops(cand, before_step=step)
 
-    async def _apply_rows(self, cand: ObservationState,
-                          rows: list[dict]) -> tuple[int | None, bool]:
-        previous = self.state.last_step
-        max_invalidation: int | None = None
-
-        def mark(step: int) -> None:
-            nonlocal max_invalidation
-            if max_invalidation is None or step > max_invalidation:
-                max_invalidation = step
-
+    async def _apply_rows(self, cycle: ReadCycle, rows: list[dict]) -> None:
+        cand = cycle.candidate
+        facts = cand.evidence
+        cycle.rows_new = bool(rows)
         for row in rows:
-            if not isinstance(row, dict):
-                cand.history_changed = True
-                return max_invalidation, True
-            idx = row.get("step_index")
-            if type(idx) is not int or idx != previous + 1:
-                cand.history_changed = True
-                return max_invalidation, True
-            previous = idx
-            if needs_full_row(row):
-                full, error = await self._read_full_row(row)
-                if error is not None:
-                    transition = cand.evidence.apply_full_error(row, error)
-                else:
-                    transition = cand.evidence.apply_row(row, resolved=full)
-            else:
-                transition = cand.evidence.apply_row(row)
-            if transition.stop_invalidation_step is not None:
-                mark(transition.stop_invalidation_step)
-            event = transition.event
-            if event is not None and event.kind in ("reply_tool", "canceled"):
-                mark(idx)
-            self._apply_transition(cand, transition)
-        return max_invalidation, False
+            step = row.get("step_index") if isinstance(row, dict) else None
+            if type(step) is not int or step != facts.last_step + 1:
+                cand.history_changed = cycle.invalid_rows = True
+                break
+            full, error = (await self._read_full_row(row) if needs_full_row(row)
+                           else (None, None))
+            self._apply_transition(cycle, facts.apply_row(row, resolved=full, error=error))
 
-    @staticmethod
-    def _pending_still(evidence: EvidenceState, kind: str, step: int) -> bool:
-        mapping = {
-            "input": evidence.input_unresolved,
-            "reply": evidence.reply_unresolved,
-            "background": evidence.background_unresolved,
-            "notice": evidence.notice_unresolved,
-        }
-        return step in mapping.get(kind, {})
-
-    async def _resolve_pending(self, cand: ObservationState) -> tuple[bool, int | None]:
-        changed = False
-        max_invalidation: int | None = None
-        for item in cand.evidence.pending_reads():
-            if not self._pending_still(cand.evidence, item.kind, item.step):
-                continue
+        facts.advance_boundary(cand.last_step)
+        for item in facts.pending_reads():
             full, error = await self._read_full_row(item.row)
-            if error is not None:
-                transition = cand.evidence.apply_pending_error(
-                    item.kind, item.step, error)
-            else:
-                transition = cand.evidence.apply_resolved_pending(
-                    item.kind, item.step, full)
-            if transition.stop_invalidation_step is not None:
-                if (max_invalidation is None
-                        or transition.stop_invalidation_step > max_invalidation):
-                    max_invalidation = transition.stop_invalidation_step
-            event = transition.event
-            if event is not None and event.kind == "reply_tool":
-                if max_invalidation is None or item.step > max_invalidation:
-                    max_invalidation = item.step
-            self._apply_transition(cand, transition)
-            changed = changed or transition.changed
-        return changed, max_invalidation
+            transition = facts.resolve_pending(item, full, error)
+            self._apply_transition(cycle, transition)
+            cycle.rows_new |= transition.changed
 
     async def _check_conversation(self, cycle: ReadCycle) -> None:
         cand = cycle.candidate
@@ -524,9 +438,7 @@ class Observation:
         cand = self.state.copy()
         cycle = ReadCycle(cand, version, fulltext.capture_full_index())
         fulltext.reset_full_witnesses()
-        self._incorporate_staged_stops(cand, explicit=True)
-        rows: list[dict] = []
-        row_invalidation: tuple[int | None, bool] = (None, False)
+        self._incorporate_staged_stops(cycle, explicit=True)
         try:
             result = await self._reader_call(self.reader.refresh, self.state.cursor)
         except TranscriptError as exc:
@@ -544,14 +456,7 @@ class Observation:
         cand.partial_line = has_cursor and not result.complete
         if has_cursor:
             cand.cursor = result.cursor
-            rows = list(result.rows)
-            row_invalidation = await self._apply_rows(cand, rows)
-            cand.evidence.advance_boundary(cand.cursor.last_step)
-            resolved, invalidated = await self._resolve_pending(cand)
-            cycle.rows_new = bool(rows) or resolved
-            previous, unbounded = row_invalidation
-            if invalidated is not None and (previous is None or invalidated > previous):
-                row_invalidation = (invalidated, unbounded)
+            await self._apply_rows(cycle, result.rows)
             if not await self._cursor_stable(cand):
                 fulltext.restore_full_index(cycle.index_snapshot)
                 return None
@@ -563,9 +468,7 @@ class Observation:
         new_cancel = cand.canceled_background - self.state.canceled_background
         await self._check_conversation(cycle)
         for explicit in (False, True):
-            self._incorporate_staged_stops(
-                cand, explicit=explicit, after_rows=True, rows=rows,
-                base_step=self.state.last_step, row_invalidation=row_invalidation)
+            self._incorporate_staged_stops(cycle, explicit=explicit, after_rows=True)
         if new_cancel:
             # 同批读到的回复也可能是取消前的进度，迟到的普通 Stop 同样受此边界约束。
             cand.cancel_boundary = cand.last_step
@@ -573,13 +476,8 @@ class Observation:
             cand.stops = [s for s in cand.stops if cand.keep_after_cancel(s)]
         current_witnesses = fulltext.full_witnesses()
         if current_witnesses:
-            merged = list(cand.full_witnesses)
-            for witness in current_witnesses:
-                if witness not in merged:
-                    merged.append(witness)
-            cand.full_witnesses = tuple(merged)
-        if not await self._verify_full_witnesses(
-                current_witnesses, tuple(cand.full_witnesses)):
+            cand.full_witnesses = tuple(dict.fromkeys(cand.full_witnesses + current_witnesses))
+        if not await self._verify_full_witnesses(current_witnesses, cand.full_witnesses):
             self._discard_full_candidate(cand)
             fulltext.restore_full_index(cycle.index_snapshot)
         if cycle.checked and cand.canceled_background:
@@ -599,11 +497,7 @@ class Observation:
         facts = cand.evidence
         if facts.input_step is None:
             return []
-        models: list[str] = []
-        for step, model in facts.model_steps:
-            if step >= facts.input_step and model not in models:
-                models.append(model)
-        return models
+        return [model for step, model in facts.model_steps if step >= facts.input_step]
 
     def _evidence(self, cycle: ReadCycle, *, budget_failed: bool,
                   observed_mismatch: bool) -> Evidence:
@@ -688,29 +582,24 @@ class Observation:
             cand, allowed=not (receipt_pending or target_blocked or evidence.history_changed),
             stale=cycle.stale)
         verified_target = None if cycle.stale else cycle.verified_target
-        result_text = None
-        reply_step = None
-        if decision.state == "completed":
-            if (decision.candidate_reply_step is not None
-                    and decision.candidate_reply_step == facts.reply_step
-                    and facts.reply_text is not None):
-                result_text = facts.reply_text
-                reply_step = decision.candidate_reply_step
-        release = bool(decision.release_slot)
+        deliver = (decision.state == "completed" and facts.reply_text is not None
+                   and facts.reply_step is not None
+                   and decision.candidate_reply_step == facts.reply_step)
+        release = decision.release_slot
         pending = cand.pending
-        published_input_step = (None if (
-            target_blocked or facts.ambiguous_input or evidence.history_changed)
-            else facts.input_step)
+        # 目标冲突清空已发布的步骤。其他缺失或歧义保留已核实的边界。
+        input_step = KEEP
+        if target_blocked:
+            input_step = None
+        elif not (facts.ambiguous_input or evidence.history_changed) and facts.input_step is not None:
+            input_step = facts.input_step
         needs_commit = (
             release
             or decision.state != self.record.state
             or decision.reason != self.record.reason
             or decision.delivery != self.record.delivery
-            or (published_input_step is not None
-                and self.record.input_step != published_input_step)
-            or (target_blocked
-                and not terminal
-                and self.record.input_step is not None)
+            or (input_step is not KEEP and self.record.input_step != input_step
+                and not (target_blocked and terminal))
             or actual_model != self.record.actual_model
             or observed_models != self.record.observed_models
             or warnings != self.record.warnings
@@ -722,12 +611,12 @@ class Observation:
             or self.record.run_state != cycle.run_state
             or self.record.stale != cycle.stale
             or self.state.execution_generation != cand.execution_generation
-            or tuple(self.state.stops) != tuple(cand.stops)
+            or self.state.stops != cand.stops
             or cycle.rows_new
         )
         if not needs_commit:
             return None
-        clear_boundary = None
+        clear_boundary = KEEP
         if (release and decision.activity == "clear"
                 and isinstance(cand.cursor, TranscriptCursor)):
             clear_boundary = ClearWitness(
@@ -738,39 +627,28 @@ class Observation:
                 full_witnesses=cand.full_witnesses,
                 ending=decision.reason or decision.state,
             )
-        actual_field = (
-            actual_model if (
-                actual_model is not None
-                or decision.state in ("completed", "canceled", "failed",
-                                      "uncertain"))
-            else KEEP)
-        if target_blocked:
-            commit_input_step = None
-        elif published_input_step is not None:
-            commit_input_step = published_input_step
-        else:
-            commit_input_step = KEEP
+        if (actual_model is None and decision.state != "uncertain"
+                and decision.state not in TERMINAL_TASK_STATES):
+            actual_model = KEEP
         return ObservationCommit(
             state=decision.state,
             reason=decision.reason,
             activity=decision.activity,
             delivery=decision.delivery,
-            input_step=commit_input_step,
-            reply_step=reply_step if reply_step is not None else KEEP,
-            result_text=result_text if result_text is not None else KEEP,
+            input_step=input_step,
+            reply_step=facts.reply_step if deliver else KEEP,
+            result_text=facts.reply_text if deliver else KEEP,
             observed_models=tuple(observed_models),
-            actual_model=actual_field,
+            actual_model=actual_model,
             warnings=tuple(warnings),
             pending_background=len(pending),
-            verified_target=(verified_target
-                             if verified_target is not None else KEEP),
+            verified_target=verified_target if verified_target is not None else KEEP,
             background=frozenset(pending),
             last_notice_step=facts.last_notice_step,
             run_state=(cycle.run_state if cycle.run_state is not None else KEEP),
             stale=cycle.stale,
             release=release,
-            clear_witness=(clear_boundary
-                           if clear_boundary is not None else KEEP),
+            clear_witness=clear_boundary,
             slot_version=cycle.version,
         )
 
